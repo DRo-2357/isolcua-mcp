@@ -1,0 +1,35 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "isolcua": {
+        "type": "local",
+        "command": [
+          "uv",
+          "run",
+          "isolcua-mcp",
+          "serve"
+        ],
+        "cwd": ".",
+        "codemode": false,
+        "environment": {
+          "PYTHONUTF8": "1",
+          "WMIS_LOG_LEVEL": "INFO",
+          "WMIS_PREVIEW_FPS": "10",
+          "WMIS_PREVIEW_MIN_FPS": "1",
+          "WMIS_PREVIEW_GRACE_MS": "400",
+          "WMIS_PREVIEW_JPEG_QUALITY": "70",
+          "WMIS_BROWSER_CDP": "auto",
+          "WMIS_PREVIEW_RESOLUTION": "1080p",
+          "WMIS_MONITOR": "on",
+          "WMIS_MONITOR_DEBUG": "0",
+          "WMIS_CONTROL_CONSENT_SECONDS": "10"
+        },
+        "timeout": {
+          "startup": 34000,
+          "catalog": 30000
+        }
+      }
+    }
+  }
+}

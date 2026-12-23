@@ -1,0 +1,1038 @@
+# 详细完整落地方案：IsolCUA（isolcua-mcp）
+
+- **日期**：2026-12-22
+- **状态**：M0–M4 已实现并通过自动化测试（2026-12-22，第二轮增加按需全屏预览 / 最低 1 fps 保障 / 预览端接管操控，见 §12）；第三轮增强（原生监控窗口、1080p、AI 指针、Windows-MCP 式控制同意）已实现，见 §13；M5 为可选上游同步维护项。实施中与本文档略有差异的地方已同步更新（双单向管道、Worker 串行处理、CDP 浏览器支持等）
+- **依据**：`docs/feasibility-analysis.md`（调研结论与实测数据）
+- **已拍板前提**：
+  1. 定位是**一份独立的新 MCP**：借用 Windows-MCP 的内容，但**不影响、不修改 Windows-MCP 本体**；
+  2. 技术栈为 Python 3.14 + FastMCP 独立包；
+  3. 运行环境为 Windows 11 家庭版 Build 26200.9168，不做 VM、不重装系统。
+
+---
+
+## 1. 目标、边界与验收
+
+### 1.1 产品目标
+
+构建独立的新 MCP Server `isolcua-mcp`（对外名称 IsolCUA）：
+
+1. AI 在**隐藏 Win32 桌面**（`CreateDesktop`）内操作应用，默认桌面上的窗口、截图、鼠标键盘、前台焦点不受影响；
+2. 用户在本地预览页面查看 AI 桌面的实时合成画面，并可 **Pause / Resume / Stop**；
+3. 对外提供与 Windows-MCP 对齐的工具名与参数语义，尽量复用已有的提示词和工作流；
+4. **绝不修改、不依赖已安装的 Windows-MCP 本体**。
+
+### 1.2 技术边界
+
+- 本机：Windows 11 家庭版 Build 26200.9168，无 child session / RDP 宿主。
+- 不采用：虚拟机、重装系统、升级 Pro、RDPWrap、虚拟显示器。
+- 隐藏桌面不是沙盒：同账号、同文件系统、同网络。
+- 输入不是真实键鼠，而是 **UIA Patterns → 窗口消息 → 浏览器 CDP**。
+- 不支持的应用或操作必须显式返回错误，**不允许静默回退到用户默认桌面**。
+- MVP 不提供 `PowerShell` / `FileSystem` / `Registry` / `Process` / `Scrape` / `Notification` 等主机级工具，这些继续由原版 windows-mcp 提供。
+
+### 1.3 验收标准
+
+| 编号 | 验收项 | 判定方式 |
+|---|---|---|
+| A1 | 不影响用户 | AI 操作期间默认桌面光标位置、前台窗口 HWND/标题、剪贴板序列号保持不变；静态检查 worker 不含禁止 API |
+| A2 | 可预览 | 预览页持续收到合成帧（默认 1–3 fps，可配到 5 fps）；画面随 AI 操作变化 |
+| A3 | 可暂停/停止 | Pause 后新的 mutating 工具立即被拒；Resume 恢复；Stop 后 worker 与隐藏桌面清理干净 |
+| A4 | 不破坏本体 | `windows-mcp` 安装目录、`windows-mcp.exe`、relay、全局 OpenCode 配置无任何变化；本项目 `.venv` 不含 `windows-mcp` 发行包 |
+| A5 | 不静默回退 | 不支持的窗口/应用/交互返回明确错误码与原因，工具不得返回“假成功” |
+| A6 | 可维护 | 上游代码借用有台账；MCP 协议、门控、路由、标签解析均有自动化测试 |
+
+---
+
+## 2. 总体架构
+
+### 2.1 进程与组件图
+
+```text
+OpenCode
+   │ stdio MCP
+   ▼
+┌─────────────────────────────────────────────────────────────┐
+│ controller：isolcua-mcp（用户默认桌面）                     │
+│                                                             │
+│  ├─ FastMCP Server（工具注册、参数校验、工具错误映射）       │
+│  ├─ IsolationSession（状态机、串行执行、门控、超时）         │
+│  ├─ WorkerManager（CreateDesktop / CreateProcess / Job）     │
+│  ├─ SnapshotCache（label ↔ 元素/坐标、snapshot epoch）       │
+│  ├─ Preview Server（Starlette + Uvicorn + WebSocket）        │
+│  │    127.0.0.1 随机端口，token 保护，静态页面无外链          │
+│  └─ Bridge（命名管道客户端/服务端、RPC、二进制帧）           │
+└──────────────────────────┬──────────────────────────────────┘
+                           │ 命名管道 IPC
+                           ▼
+┌─────────────────────────────────────────────────────────────┐
+│ worker：windows_mcp_isolated.runtime.worker                 │
+│ 运行在隐藏桌面 WinSta0\WmIsolated-<pid>-<session>           │
+│                                                             │
+│  ├─ Win32 封装（ctypes，显式 argtypes/restype）              │
+│  ├─ WindowRegistry（EnumWindows、Z 序、PID、类名、标题）     │
+│  ├─ CaptureComposer（PrintWindow + 内存 DC + 合成画布）      │
+│  ├─ UiaService（STA 线程，comtypes，树遍历、元素定位）       │
+│  ├─ InputRouter（UIA Pattern → PostMessage → CDP）           │
+│  ├─ AppLauncher（CreateProcess、UWP 拒绝、浏览器 profile）   │
+│  └─ PrivateClipboard（进程内文本剪贴板）                     │
+└─────────────────────────────────────────────────────────────┘
+
+原版 windows-mcp 0.9.1（独立进程、独立安装目录、独立配置条目）
+```
+
+### 2.2 线程模型
+
+**Controller：**
+
+- 主线程 / FastMCP：处理 MCP 请求与工具调用，sync 工具由 FastMCP 线程池执行；
+- `IsolationSession` 用互斥锁串行化 mutating 操作，读操作可并发但受门控与超时约束；
+- Bridge 读线程：读管道响应、分发给对应 request future；写操作加锁；
+- Preview 线程：Uvicorn 事件循环，通过 `loop.call_soon_threadsafe` 接收帧和状态广播；
+- 不把 Windows 命名管道强行接进 asyncio（Windows asyncio 对命名管道支持有限），用阻塞管道 + 线程队列更稳。
+
+**Worker：**
+
+- `ui` 线程：STA，初始化 COM/UIA，串行处理窗口枚举、UIA、输入、启动、Wait 探测等；
+- `capture` 线程：按需或周期执行 `PrintWindow` 合成，避免预览截帧长期占用 UI 线程；
+- `pipe` 读线程：读取请求并投递到 ui 队列；
+- 所有跨进程 `SendMessage` 必须使用 `SendMessageTimeoutW`（如 500–2000 ms，`SMTO_ABORTIFHUNG`），绝不无限阻塞。
+
+### 2.3 会话状态机
+
+```text
+Idle
+ │ start / 首次桌面工具调用
+ ▼
+Starting ──失败──▶ Failed
+ │ 成功
+ ▼
+Running ◀──resume── Paused
+ │  pause            ▲
+ └───────────────────┘
+ │ stop / controller 退出 / 致命错误
+ ▼
+Stopping ──▶ Stopped
+```
+
+- `Paused`：立即拒绝所有 mutating 工具（`IsolationPausedError`）；已开始的单步最多执行到完成，随后不再开启新操作；预览显示最近一帧并标记 `stale`。
+- `Stop`：取消在途请求 → 通知 worker 退出 → 超时则杀进程 → 关闭管道 → 关闭桌面句柄 → 清理 `.runtime` 中会话临时文件（浏览器 profile 可配置保留/清理）。
+- 默认单 worker 会话；同一 MCP 进程内并发请求串行执行，避免输入竞态。
+
+---
+
+## 3. 模块与文件落点
+
+在现有骨架上扩展为以下布局：
+
+```text
+src/windows_mcp_isolated/
+├─ __init__.py                 # 版本、UPSTREAM_BASELINE
+├─ __main__.py                 # CLI：serve / doctor / --version
+├─ config.py                   # Settings（环境变量 WMIS_*）
+├─ errors.py                   # WMISError + 错误码 + FastMCP 映射
+├─ models.py                   # SessionState、Frame、WindowInfo、Snapshot、ToolResult
+├─ server.py                   # build_server，instructions
+├─ tools/
+│  ├─ __init__.py              # register_all
+│  ├─ isolation.py             # IsolationStatus / IsolationControl
+│  ├─ snapshot.py              # Screenshot / Snapshot
+│  ├─ input.py                 # Click / Type / Scroll / Move / Shortcut / Wait / WaitFor
+│  ├─ app.py                   # App
+│  ├─ display.py               # DisplayInventory
+│  ├─ multi.py                 # MultiEdit / MultiSelect
+│  └─ clipboard.py             # Clipboard（私有虚拟剪贴板）
+├─ controller/
+│  ├─ session.py               # 状态机、execute(method, params, mutating)
+│  ├─ worker_manager.py        # CreateDesktopW / CreateProcessW / Job Object
+│  ├─ gate.py                  # 门控状态与暂停标志
+│  └─ snapshot_cache.py        # label → 元素/坐标，epoch 校验
+├─ bridge/
+│  ├─ protocol.py              # 帧格式、消息 schema、编解码
+│  ├─ pipe.py                  # 命名管道 server/client
+│  └─ rpc.py                   # request id、超时、取消、事件
+├─ runtime/
+│  ├─ worker.py                # worker 入口与主循环
+│  ├─ desktop_api.py           # ctypes Win32 封装
+│  ├─ windows.py               # 窗口枚举、Z 序、过滤、窗口注册表
+│  ├─ capture.py               # PrintWindow + DIBSection + 合成
+│  ├─ uia.py                   # comtypes UIA 树/元素/patterns
+│  ├─ input_router.py          # 输入路由与回读
+│  ├─ launch.py                # 应用启动、UWP 拒绝、浏览器 profile
+│  ├─ clipboard.py             # 私有剪贴板
+│  └─ cdp.py                   # [M4] Chromium/Electron CDP
+├─ preview/
+│  ├─ server.py                # Starlette app、WS、token 校验、控制 API
+│  └─ static/index.html        # 内嵌 CSS/JS，零外链
+└─ compat/
+   ├─ snapshot_format.py       # 借/改上游响应格式、缩放、region 处理
+   ├─ input_args.py            # _as_loc / _as_bool / 参数校验
+   ├─ wait_for.py              # WaitFor 条件匹配
+   ├─ screenshot_file.py       # save_path 保存逻辑
+   └─ text.py                  # 文本清洗（代理字符/私有区字符）
+
+tests/
+├─ fixtures/win32_test_app.py  # 纯 ctypes 标准控件测试窗口
+├─ unit/                       # 协议、门控、路由选择、解析、预览鉴权
+├─ integration/                # 隐藏桌面生命周期、截帧、工具闭环、A1–A4
+└─ test_smoke.py
+
+third_party/windows-mcp/       # 上游 LICENSE、UPSTREAM.md 借用台账
+scripts/upstream_diff.py       # [M5] 可选：只读对比上游版本
+```
+
+### 3.1 新增依赖规划
+
+- 运行依赖：`comtypes`（UIA）、`Pillow`（合成/缩放/编码）、`starlette` + `uvicorn`（预览）、必要时显式声明 `websockets`；
+- 开发依赖：`pytest-asyncio`（如需）；
+- **禁止加入**：`dxcam`、`mss`、`windows-mcp`、`fuzzywuzzy`（不需要）；
+- `pywin32` 若 fastmcp 传递依赖已有，不主动使用其全局输入/剪贴板 API；Win32 调用以 ctypes 为主。
+
+---
+
+## 4. 关键技术设计
+
+### 4.1 Worker 生命周期（WorkerManager）
+
+1. 生成 `session_id`（8 位随机 hex）和唯一桌面名 `WmIsolated-<controller_pid>-<session_id>`；
+2. `CreateDesktopW` 创建隐藏桌面（只申请本会话需要的访问权限，不调用 `SwitchDesktop`）；
+3. 创建两条单向命名管道 `\\.\pipe\wm-isolated-<pid>-<session_id>-c2w`（controller→worker）与 `-w2c`（worker→controller），服务端由 controller 创建、首实例模式；原因：Windows 同步（非 OVERLAPPED）管道句柄上同一句柄的并发 ReadFile/WriteFile 会互相阻塞，拆成两条单向管道后读线程常驻阻塞也不会阻塞写；
+4. 创建 Job Object，设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`（嵌套 Job 失败时记录并降级为管道 EOF 监控 + 显式 kill）；
+5. 用 ctypes `CreateProcessW` 启动：
+   - 可执行：项目 `.venv\Scripts\python.exe`（或 `sys.executable`）；
+   - 参数：`-m windows_mcp_isolated.runtime.worker --read-pipe ... --write-pipe ... --token ... --session-id ... --desktop-name ... --runtime-dir ...`；
+   - `STARTUPINFOW.lpDesktop = WmIsolated-...`；
+   - 标志：`CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT`；
+   - 环境块：最小白名单（`SYSTEMROOT`、`WINDIR`、`PATH`、`TEMP`、`TMP`、`USERPROFILE`、`LOCALAPPDATA`、`APPDATA`、`PROGRAMFILES` 等），不把无关密钥变量传给 worker 及它启动的应用；
+6. 等待 worker 通过管道发 `hello`（启动超时 15s）：校验 token、协议版本、返回 PID/桌面尺寸/DPI/能力列表；
+7. 全部失败路径必须：杀进程、关管道、关桌面、删除临时文件、记录 `last_error`。
+
+**Worker 启动初始化顺序：**
+
+1. 设置 DPI 感知：`SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`；
+2. 校验自身桌面名（`GetThreadDesktop` + `GetUserObjectInformation`）等于期望值，防止误落默认桌面；
+3. 连接管道、发送 hello；
+4. 启动 pipe 读线程；worker 主线程初始化为 STA，所有 RPC（窗口/UIA/输入/启动/截帧）在主线程串行处理，保证输入顺序与 COM 线程安全；
+5. 收到 shutdown 或管道 EOF 退出，退出时 `CoUninitialize`、关闭所有窗口/句柄。
+
+### 4.2 命名管道协议
+
+**帧格式：**
+
+```text
+[4 字节大端长度][1 字节类型：1=JSON / 2=二进制][payload]
+```
+
+- JSON 帧：UTF-8 JSON；
+- 二进制帧：payload 前带 4 字节 JSON 长度 + JSON 元数据（`id`、`width`、`height`、`origin_x/y`、`scale`、窗口列表等）+ PNG/JPEG 字节；
+- 单帧上限：JSON 8 MiB、二进制 32 MiB，超限断开并报错。
+- `PipeTransport` 支持分离的 read/write 句柄；关闭时先调用 `CancelIoEx` 取消阻塞读，再 `CloseHandle`，避免 stop 时卡在关句柄。
+
+**消息类型：**
+
+| 类型 | 格式 | 说明 |
+|---|---|---|
+| hello | `{type:"hello", protocol:1, token, pid, session_id, capabilities}` | 握手 |
+| request | `{id, method, params, timeout_ms, mutating}` | controller → worker |
+| response | `{id, ok, result}` 或 `{id, ok:false, error:{code,message,details,retryable}}` | worker → controller |
+| cancel | `{id, cancel:true}` | 协作取消 |
+| event | `{event:"state"/"frame_meta"/"log", data}` | 可选事件 |
+| binary | `{id, meta, bytes}` | 截图/预览帧 |
+
+**主要 RPC 方法：**
+
+- `ping`
+- `session.info` / `session.shutdown`
+- `display.inventory`
+- `windows.list`
+- `capture.compose {display?, region?, scale?, max_image_size?}`（CDP 已附加时自动叠加浏览器页面截图）
+- `uia.snapshot {window_ids?, include_tree, max_nodes, timeout_ms, use_dom?}`（`use_dom=True` 返回浏览器 DOM 元素）
+- `input.click {x,y,button,clicks,window_hint?}`
+- `input.type {x,y,text,clear,caret_position,press_enter,window_hint?}`
+- `input.scroll {x,y,type,direction,wheel_times,window_hint?}`
+- `input.move {x,y,drag,from_loc?,duration?}`
+- `input.shortcut {shortcut,window_hint?}`
+- `state.probe {condition,text?,window_name?,use_dom?}`（供 WaitFor 轮询）
+- `app.launch {name?|executable?,args?,cwd?}`
+- `app.control {mode:"switch"|"resize", window_id, window_loc?, window_size?}`
+- `clipboard.get` / `clipboard.set`
+- `cdp.status` / `cdp.attach` / `cdp.detach`（浏览器启动后自动附加）
+
+### 4.3 窗口枚举与截帧合成
+
+**窗口枚举（worker 内）：**
+
+- 仅 `EnumWindows`，天然只枚举 worker 所在隐藏桌面；
+- 过滤：`IsWindowVisible` 为 false、`GetWindowRect` 宽高 ≤ 0、`DwmGetWindowAttribute(DWMWA_CLOAKED)` 为 true；
+- 采集：HWND、窗口标题、类名、PID、进程路径（`QueryFullProcessImageNameW`）、`GetWindowRect`、是否最小化、Z 序索引；
+- 维护 `window_id`（会话内稳定编号）与 HWND 映射；每次请求前验证 HWND 仍存在且属于本桌面；
+- 最小化窗口保留在列表但默认不参与合成，并在结果中标记 `minimized: true`。
+
+**合成算法：**
+
+1. 计算隐藏桌面虚拟屏：`SM_XVIRTUALSCREEN`、`SM_YVIRTUALSCREEN`、`SM_CXVIRTUALSCREEN`、`SM_CYVIRTUALSCREEN`（本机单屏 2560×1600，只读，不改显示设置）；
+2. 按 `EnumWindows` 返回的 Z 序（顶层在前）逐窗：
+   - `CreateCompatibleDC` + `CreateDIBSection`（32 位 top-down）；
+   - `PrintWindow(hwnd, hdcMem, PW_RENDERFULLCONTENT)`；失败时尝试不带 `PW_CLIENTONLY` 的其他标志组合；
+   - 用 Pillow 从 BGRA buffer 生成图像，按 `rect - origin` 贴到画布；
+3. 输出 PNG；若某窗失败，继续合成其他窗口并在元数据返回 `failed_windows`；若所有窗口都失败或输出全黑/全白但桌面存在窗口，报 `CaptureUnavailableError`（不回退 DXGI/mss/ImageGrab）；
+4. 支持 `region` 裁剪与 `display` 选择；返回 `origin`、`scale` 与像素尺寸，保证 label/坐标换算成立；
+5. 空桌面（没有可见窗口）返回空白画布 + `windows: []`，视为合法结果。
+
+**避免踩坑：**
+
+- 所有 Win32 函数在 `desktop_api.py` 中显式设置 `argtypes` / `restype`，64 位句柄用 `ctypes.c_void_p`；
+- 不使用 `BitBlt(GetDC(NULL))`、`GetDC(NULL)` 截屏、`ImageGrab`、`dxcam`、`mss`；
+- 截帧线程与 UI 线程通过 `window_registry` 共享只读快照，mutating 操作后触发一次刷新。
+
+### 4.4 UIA 与输入路由
+
+**UIA 服务（`runtime/uia.py`）：**
+
+- 在 STA 线程中 `comtypes.client.GetModule("UIAutomationCore.dll")` 并创建 `CUIAutomation`；
+- 对每个顶层窗口调用 `ElementFromHandle(hwnd)`，按树遍历收集：
+  - 交互元素：Button、Edit、ComboBox、CheckBox、RadioButton、MenuItem、TabItem、ListItem、Hyperlink、TreeItem、Slider 等；
+  - 文本节点：用于 `WaitFor(text_exists)` 与 Snapshot 文本摘要；
+  - 属性：`Name`、`AutomationId`、`ClassName`、`ControlType`、`BoundingRectangle`、`IsEnabled`、`IsOffscreen`、`ValuePattern.CurrentValue`；
+- 过滤不可见/离屏/无尺寸元素；每个窗口限制节点数（如交互元素 ≤ 200、文本节点 ≤ 100），限制总超时；
+- 失败重试仅针对 `UIA_E_ELEMENTNOTAVAILABLE`、`RPC_E_CALL_REJECTED`，最多 2 次，退避 100–300 ms；
+- 返回节点携带内部 `runtime_id` 或路径，便于后续定位元素，不直接把 COM 指针跨进程传递。
+
+**输入路由（`InputRouter`，按优先级）：**
+
+1. **UIA Patterns**
+   - Click：`InvokePattern.Invoke`、`TogglePattern.Toggle`、`SelectionItemPattern.Select`、`ExpandCollapsePattern.Expand/Collapse`；
+   - Type：`ValuePattern.SetValue`，必要时 `TextPattern` / `TextEdit`；
+   - Scroll：`ScrollPattern.SetScrollPercent` / `Scroll`；
+   - Selection：`SelectionItemPattern`、`SelectionPattern`。
+2. **窗口消息**
+   - 坐标点击：解析目标 HWND（`WindowFromPoint` → `ChildWindowFromPointEx` 递归 / UIA `ElementFromPoint`），向目标 `PostMessage`：`WM_MOUSEMOVE`、`WM_LBUTTONDOWN/UP`、`WM_RBUTTONDOWN/UP`、`WM_MBUTTONDOWN/UP`，`lParam` 用客户区坐标，`wParam` 带 MK 标志；
+   - 双击：按下/抬起后间隔 50–100 ms 再发送一次；
+   - 输入：`WM_SETTEXT`、`EM_REPLACESEL`、逐字符 `WM_CHAR`；必要时发送 `WM_KEYDOWN/UP` 做导航/删除；
+   - 滚动：`WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL`（注意 wParam 高位为带符号 delta，lParam 为屏幕坐标）；
+   - 拖拽：`WM_LBUTTONDOWN` → 若干 `WM_MOUSEMOVE(MK_LBUTTON)` → `WM_LBUTTONUP`，中间加短暂 sleep；
+   - 快捷键：解析 `ctrl+shift+esc` 为修饰键+VK，向逻辑焦点窗口 `PostMessage(WM_KEYDOWN/UP)`；`Win`/`Alt+Tab`/`Win+R`/`Win` 等 shell 全局快捷键直接返回 `UNSUPPORTED_INTERACTION`。
+3. **浏览器 CDP 兜底（M4）**
+   - 仅针对 worker 自己启动并持有 `--remote-debugging-port=0` + 独立 `--user-data-dir` 的 Chromium/Edge/Electron 实例；
+   - 读取 `DevToolsActivePort` 文件建立回环 WebSocket；
+   - 点击/输入/滚动/截图走 `Input.dispatchMouseEvent`、`Input.insertText`、`Input.dispatchKeyEvent`、`Page.captureScreenshot`。
+4. **其余情况**：返回 `UnsupportedInteractionError`，包含目标进程、类名、控件类型与原因；不做系统级输入注入，不切回默认桌面。
+
+**输入回读：**
+
+- `Type`：执行后用 UIA `ValuePattern` 或 `WM_GETTEXT` / `GetWindowTextW` 读取目标控件值；若可读且不包含输入文本 → 报 `INPUT_NOT_VERIFIED`；不可读 → 返回 `verified: "unverifiable"` 并附警告，不伪造成功；
+- `Click`：校验目标窗口仍存在/未崩溃，并记录命中 HWND；
+- `Scroll`：可读取滚动条位置时校验位置变化，否则标记未校验；
+- `Move`/拖拽：通过截帧前后对比可选校验。
+
+### 4.5 应用启动、浏览器与私有剪贴板
+
+**`App` 工具模式与隐藏桌面适配：**
+
+- `launch_executable`：严格按绝对路径启动，校验文件存在、`.exe`，禁止 `ShellExecute`/`cmd /c start`/`explorer.exe` 方式启动；
+- `launch`（按名称）：只允许解析到经典 exe 路径（PATH 或注册表 `App Paths`），无法解析或指向打包应用时返回 `UNSUPPORTED_APPLICATION`；不做 Start Menu/Shell 激活；
+- 识别并拒绝：路径在 `\WindowsApps\` 下、`%LOCALAPPDATA%\Microsoft\WindowsApps\` 下的执行别名（重解析点）、`explorer.exe`；返回预期“可能落到用户桌面”的说明；
+- 启动后轮询隐藏桌面窗口（按 PID/标题）直到超时（默认 15s）；超时或进程已退出 → 结束进程树并报 `APPLICATION_LAUNCH_FAILED`；
+- `resize`：对隐藏桌面内 HWND 用 `MoveWindow`/`SetWindowPos`；
+- `switch`：隐藏桌面无真正前台概念，用内部“逻辑活动窗口”+ `SetWindowPos(HWND_TOP)` 调整 Z 序，并记录为逻辑焦点；
+- 浏览器启动：为 Chrome/Edge/Brave 附加 `--user-data-dir=<runtime>/profiles/persistent-<browser>`（跨会话保留）、`--remote-debugging-port=0`、`--no-first-run`、`--no-default-browser-check`、`--new-window about:blank`；启动后读取 profile 下 `DevToolsActivePort` 并连接回环页面 WebSocket（`runtime/cdp.py`）。profile 位于 `.runtime` 下，Stop 时重试清理该 session 的 profile 目录；
+- 单实例应用若把新窗口送到已有用户实例（默认桌面）：隐藏桌面超时检测不到窗口 → 结束子进程并报错，不接管默认桌面窗口。
+
+**CDP 集成：**
+
+- `capture.compose`：若 CDP 已附加且浏览器窗口位于 Z 序顶层，抓取 `Page.captureScreenshot` 并按 `window.screenX/screenY/outerHeight-innerHeight/devicePixelRatio` 计算物理内容区，叠加到 PrintWindow 合成画布上；Edge 实测与浏览器顶栏对齐；
+- `Snapshot(use_dom=True)`：返回页面 DOM 交互/文本元素（屏幕物理坐标已按内容区+DPr 换算），label 可用于 Click/Type/Scroll；
+- 输入：点落在浏览器内容区时，Click/Type/Scroll/Move 走 CDP `Input.dispatchMouseEvent`/`Input.insertText`；Type 通过 `document.activeElement` 回读验证；
+- `WaitFor(use_dom=True)`：通过 CDP `document.body.innerText`、元素名/值与 `activeElement` 判断条件。
+
+**私有剪贴板：**
+
+- worker 内存对象，仅支持 Unicode 文本（MVP）；`Clipboard get/set` 工具描述明确写明“这是隔离桌面的私有剪贴板，不是 Windows 系统剪贴板”；
+- `Type` 不调用系统剪贴板：优先 UIA `ValuePattern.SetValue`，其次 `WM_SETTEXT`/`EM_REPLACESEL`/逐字符 `WM_CHAR`，浏览器走 CDP `Input.insertText`；
+- 应用自己的 Ctrl+C/Ctrl+V 菜单操作仍可能触及系统剪贴板，此限制写入文档。
+
+### 4.6 Snapshot / label / WaitFor 兼容层
+
+**`Snapshot`：**
+
+1. 调用 worker `capture.compose` + `uia.snapshot`；
+2. controller 使用 Pillow 在截图上绘制元素框与 label（复用/改编上游 `tools/_snapshot_helpers.py` 的响应构建、缩放、`region`、grid line 逻辑到 `compat/snapshot_format.py`）；
+3. 返回格式与 Windows-MCP 保持一致：图像 + 文本摘要（窗口列表、交互元素、滚动元素、文本元素、坐标）；工具描述说明隐藏桌面下 UIA 可能较慢、不支持应用可能缺失；
+4. 每次成功 `Snapshot` 整体替换 label 缓存并递增 `snapshot_epoch`；当前实现对已失效/不存在的 label 返回 `LABEL_NOT_FOUND`（提示重新 Snapshot），`LABEL_STALE` 为错误码预留；
+5. label → 坐标使用原始未缩放画布坐标；对图像缩放/裁剪通过 `origin` 与 `scale` 换算，保持与上游 “image pixel → screen coordinate” 说明一致。
+
+**`WaitFor`：**
+
+- 保持上游参数：`condition`（`text_exists` / `active_window` / `element_exists` / `element_enabled` / `focused_element`）、`text`、`window_name`、`timeout`、`interval`、`use_dom`；
+- controller 循环调用 worker `state.probe`（或 `uia.snapshot` 精简查询），每次轮询前检查门控状态和取消标志；
+- 条件匹配逻辑借用上游 `_matches_wait_condition` 思路放到 `compat/wait_for.py`；
+- `use_dom=True` 在无 CDP 时返回明确错误 `UNSUPPORTED_INTERACTION`；浏览器 CDP 已附加时走 DOM 快照/页面文本；不假装成功。
+
+### 4.7 预览与门控
+
+**Preview Server：**
+
+- 启动于 `127.0.0.1` 随机空闲端口（`port=0`），仅回环；
+- 每次进程启动生成 32 字节随机 token；访问需要 `?token=` 或 `X-Preview-Token`；
+- 启动后把完整 URL 输出到 stderr，并写入 `.runtime/preview-url.txt`；`IsolationStatus` 只返回 `preview_ready`、`preview_port`，不把 token 暴露进模型工具结果；
+- 端点：
+  - `GET /?token=...` → 内嵌单页 HTML（无 CDN/外链）；
+  - `WS /ws?token=...` → 文本事件（state/action/frame_meta）+ 二进制 JPEG 帧；
+  - `POST /api/control`（`X-Preview-Token`）→ `pause | resume | stop`；
+- 帧率：默认 2 fps（`WMIS_PREVIEW_FPS`，范围 1–10）；Running 时周期截帧，Paused 显示最后一帧并标记 stale，Idle/Stopped 显示状态占位；
+- 页面内容：画面 img、状态徽标、最近 50 条动作记录（时间、工具、参数摘要、结果、耗时）、Pause/Resume/Stop 按钮、帧元信息（含 stale）；不显示敏感 token 之外的秘密。
+
+**「接管」的范围：**
+
+- MVP：只提供 `Pause / Resume / Stop`（暂停 AI、停止、恢复）；
+- 未实现（可选增强）：预览页面在 Paused 状态下的“页面内接管”；当前只提供 Pause / Resume / Stop，不切换用户桌面、不捕获物理键鼠。
+
+### 4.8 错误体系、超时与配置
+
+**错误码（`errors.py`）：**
+
+```text
+ISOLATION_NOT_STARTED
+ISOLATION_PAUSED
+ISOLATION_STOPPED
+ISOLATION_BUSY
+WORKER_START_FAILED
+WORKER_CRASHED
+IPC_TIMEOUT
+IPC_PROTOCOL_ERROR
+UNSUPPORTED_APPLICATION
+UNSUPPORTED_INTERACTION
+CDP_UNAVAILABLE
+CAPTURE_UNAVAILABLE
+UIA_UNAVAILABLE
+ELEMENT_NOT_FOUND
+LABEL_NOT_FOUND
+LABEL_STALE
+WINDOW_NOT_FOUND
+INPUT_NOT_VERIFIED
+APPLICATION_LAUNCH_FAILED
+TIMEOUT
+INVALID_ARGUMENT
+```
+
+- 统一抛出 `WMISError(code, message, details=None, retryable=False)`，在工具层转换为 FastMCP `ToolError`，消息格式 `Error[CODE]: ...`；
+- 校验类错误保留 `ValueError` 兼容上游（如 loc/label 同时缺失、clicks < 0）。
+
+**默认超时/配置（环境变量前缀 `WMIS_`）：**
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `WMIS_TRANSPORT` | `stdio` | MCP transport |
+| `WMIS_PREVIEW` | `on` | 预览开关 |
+| `WMIS_PREVIEW_PORT` | `0` | 0 = 随机空闲端口 |
+| `WMIS_PREVIEW_FPS` | `2` | 1–10 |
+| `WMIS_PREVIEW_MAX_WIDTH` | `1280` | 预览帧最大宽度（px） |
+| `WMIS_CAPTURE_TIMEOUT` | `15s` | 单次合成截帧 |
+| `WMIS_UIA_TIMEOUT` | `30s` | 单次 UIA 快照 |
+| `WMIS_STEP_TIMEOUT` | `30s` | 单次 mutating 工具 |
+| `WMIS_LAUNCH_TIMEOUT` | `15s` | 启动后等待窗口 |
+| `WMIS_IDLE_STOP_SECONDS` | `0` | 预留（当前会话不会自动空闲停止） |
+| `WMIS_SCREENSHOT_SCALE` | `1.0` | 对应上游截图缩放，但使用自有前缀避免污染原版 |
+| `WMIS_MAX_IMAGE_SIZE` | `1920x1080` | 图像上限 |
+| `WMIS_BROWSER_CDP` | `auto` | `off/auto/on` |
+| `WMIS_RUNTIME_DIR` | `.runtime` | 日志/临时文件/浏览器 profile |
+| `WMIS_LOG_LEVEL` | `INFO` | 日志级别 |
+
+---
+
+## 5. 工具面详细规划
+
+### 5.1 隔离管理工具
+
+| 工具 | 参数 | 行为 |
+|---|---|---|
+| `IsolationStatus` | 无 | 只读：阶段、状态、worker PID、桌面尺寸/DPI、preview 端口、最近错误、能力矩阵、上游基线、`upstream_body_modified: false` |
+| `IsolationControl` | `action: start \| pause \| resume \| stop \| cleanup` | 驱动状态机并返回状态快照；与预览按钮共用同一会话对象 |
+
+### 5.2 Windows-MCP 兼容工具
+
+| 工具 | 参数（对齐上游） | 隐藏桌面实现 | 明确不支持/降级 |
+|---|---|---|---|
+| `Screenshot` | `use_annotation`, `width_reference_line`, `height_reference_line`, `display`, `region`, `save_path` | worker 合成帧；controller 保存文件/返回图像 | 空白/不可渲染窗口返回 `failed_windows` 元数据 |
+| `Snapshot` | `use_vision`, `use_dom`, `use_annotation`, `use_ui_tree`, `width_reference_line`, `height_reference_line`, `display`, `region`, `save_path` | 合成帧 + UIA 树 + label 缓存 | `use_dom=True` 无 CDP 时明确报错；有 CDP 时走 DOM |
+| `Click` | `label`, `loc`, `button`, `clicks` | UIA Pattern → 窗口消息 | 无法接受消息的 GPU/特殊控件报 `UNSUPPORTED_INTERACTION` |
+| `Type` | `text`, `loc`, `label`, `clear`, `caret_position`, `press_enter` | UIA Value → `WM_SETTEXT`/`EM_REPLACESEL`/`WM_CHAR`，回读校验 | 无可用输入/回读不符明确报错 |
+| `Scroll` | `loc`, `label`, `type`, `direction`, `wheel_times` | UIA ScrollPattern → 滚轮消息 | 无滚动接口的窗口报错 |
+| `Move` | `loc`, `label`, `drag`, `from_loc`, `duration` | 逻辑指针消息 / 消息拖拽 | 依赖真实光标的 hover/drag 报错或标记未校验 |
+| `Shortcut` | `shortcut` | 应用级快捷键消息 / UIA；维护逻辑焦点 | `win+r`、`win`、`alt+tab`、`ctrl+shift+esc` 等全局快捷键报错 |
+| `Wait` | `duration` | controller 侧等待，可取消 | — |
+| `WaitFor` | `condition`, `text`, `window_name`, `timeout`, `interval`, `use_dom` | 轮询 worker `state.probe`，每次检查门控 | 无 CDP 时 `use_dom` 报错；有 CDP 时走 DOM |
+| `App` | `mode`, `name`, `window_loc`, `window_size`, `executable`, `args`, `cwd` | worker 内启动/调整窗口/逻辑切换 | `launch` 无法解析或 UWP/Store/explorer → 明确报错 |
+| `DisplayInventory` | 无 | 返回隐藏桌面显示器/虚拟屏/DPI 元数据 | — |
+| `MultiEdit` | `locs`, `labels` | 组合 `Type`，逐步检查门控与回读 | 任一步失败即返回失败并说明已完成步骤 |
+| `MultiSelect` | `locs`, `labels`, `press_ctrl` | 组合点击 / UIA 选择 | 同上 |
+| `Clipboard` | `mode: get\|set`, `text` | **私有虚拟剪贴板**；描述明确写非系统剪贴板 | 不支持富文本/文件格式 |
+
+**不镜像的工具**：`ControlStatus`（所有权语义不同，由隔离管理工具取代）；`PowerShell` / `FileSystem` / `Registry` / `Process` / `Scrape` / `Notification`。
+
+---
+
+## 6. 与 Windows-MCP 的借用与同步机制
+
+### 6.1 借用原则
+
+- 本项目是**独立发行包**，不导入已安装的 `windows_mcp`，不从原安装目录运行时加载任何模块；
+- 只选择性移植“纯逻辑/接口定义/响应格式/参数校验”，不搬运依赖默认桌面的桌面服务、输入注入、截屏后端和控制钩子代码；
+- 每个借用文件在 `third_party/windows-mcp/UPSTREAM.md` 台账记录：上游路径、版本、本地目标、改动说明；
+- 复制文件头部/目录保留 MIT 版权声明，`third_party/windows-mcp/LICENSE.md` 保留上游 LICENSE。
+
+### 6.2 具体借用映射
+
+| 上游文件（0.9.1） | 本地目标 | 处理方式 |
+|---|---|---|
+| `tools/_snapshot_helpers.py` | `compat/snapshot_format.py` | 保留 scale、MAX_IMAGE_SIZE、region、grid line、响应文本结构；去掉 `Desktop/DesktopState` 依赖和遥测 |
+| `tools/input.py` 的 `_as_loc`/`_as_bool`/WaitFor 校验与匹配 | `compat/input_args.py`、`compat/wait_for.py` | 提取纯函数；`desktop` 调用替换为 `IsolationSession` 路由 |
+| `tools/snapshot.py` 工具签名/描述 | `tools/snapshot.py` | 保持工具名、参数名与 schema；说明隐藏桌面限制 |
+| `tools/input.py`、`tools/app.py`、`tools/multi.py`、`tools/display.py` 工具描述/参数 | 对应 `tools/*.py` | 重写执行体，保留对外契约 |
+| `desktop/screenshot_file.py` | `compat/screenshot_file.py` | 沿用 save_path 规则（不覆盖已有文件等） |
+| `desktop/utils.py` 文本清洗 | `compat/text.py` | 提取无依赖纯函数 |
+| `tree/service.py` | `runtime/uia.py` | **仅作为 UIA 遍历/过滤/节点裁剪的参考思路**，按 worker 环境重写，不直接整文件复制 |
+| `desktop/service.py`、`uia/core.py`、`desktop/screenshot.py`、`control*.py` | `runtime/*` | **不复制**，由隐藏桌面实现替代 |
+| `tools/clipboard.py` | `tools/clipboard.py` | 保留模式，但执行改为私有剪贴板 |
+
+### 6.3 上游更新流程（M5）
+
+1. 固定 `UPSTREAM_BASELINE = "windows-mcp 0.9.1"`；
+2. 上游新版发布时，由 `scripts/upstream_diff.py`（可选）把指定 tag 源码只读到系统临时目录（不安装、不覆盖原版），对比基线与新版；
+3. 人工判断是否影响借用模块或工具 schema；
+4. 手工移植改动到 `compat/` 或 `tools/`，更新台账并跑兼容测试；
+5. 通过后更新 `UPSTREAM_BASELINE` 与 `UPSTREAM.md`，提交独立 commit；
+6. 原版 windows-mcp 的安装目录、可执行文件、relay、全局配置永远不在操作范围内。
+
+---
+
+## 7. 分里程碑落地方案
+
+### M0 — 工作区骨架（已完成）
+
+已具备：Git 仓库、`pyproject.toml`、uv 环境、FastMCP server、`IsolationStatus`、冒烟测试、`third_party` 来源记录、`opencode.json`（新 MCP 条目 `disabled: true`）。
+
+### M1 — 隐藏桌面运行时与生命周期探针（已完成）
+
+**任务：**
+
+1. `errors.py`、`models.py`、`config.py`；
+2. `bridge/protocol.py` + `bridge/pipe.py`：长度前缀帧、JSON/二进制帧、服务端/客户端；
+3. `controller/worker_manager.py`：ctypes `CreateDesktopW` + `CreateProcessW(lpDesktop)` + Job Object + 管道握手；
+4. `runtime/desktop_api.py`、`runtime/worker.py`、`runtime/windows.py`；
+5. `runtime/capture.py` 最小版：单窗 `PrintWindow` + 整屏合成；
+6. 扩展 `IsolationStatus` / 新增 `IsolationControl(start/stop)`；
+7. CLI `doctor --probe`：在隐藏桌面启动 worker，合成一帧写 `.runtime/probe.png`，输出诊断 JSON；
+8. `tests/fixtures/win32_test_app.py`：纯 ctypes 创建含 `STATIC`、`EDIT`、`BUTTON`、`LISTBOX` 的标准 Win32 窗口；
+9. 单测 + 集成测试：协议编解码、worker 生命周期、默认桌面隔离不变量。
+
+**验收：**
+
+- `doctor --probe` 成功：worker 运行在隐藏桌面，默认桌面 `FindWindowW` 找不到测试窗口；
+- 默认桌面光标/前台窗口在探针期间不变；
+- 合成图非空、尺寸正确；
+- `stop`、controller 异常退出、worker 被杀三种路径均无残留进程/桌面句柄；
+- `.venv` 中不存在 `windows_mcp` 包。
+
+### M2 — 最小可用 POC（已完成）
+
+**任务：**
+
+1. `runtime/uia.py`：STA UIA 树、元素属性、节点裁剪、超时/重试；
+2. `runtime/input_router.py` 基础路由：UIA Patterns + 窗口消息（Click/Type/WaitFor 所需）；
+3. `controller/snapshot_cache.py` + `compat/snapshot_format.py` + `compat/input_args.py` + `compat/wait_for.py`；
+4. 工具：`Screenshot`、`Snapshot`、`Click`、`Type`、`Wait`、`WaitFor`；
+5. `preview/server.py` + `preview/static/index.html` + `controller/gate.py`；
+6. `IsolationControl` 的 pause/resume/stop 接入门控与预览 API；
+7. 集成测试：对 `win32_test_app.py` 完成“启动测试窗口 → Snapshot → label 点击 → Type 输入 → 回读 → WaitFor”闭环；
+8. 预览测试：WebSocket 收到帧、Pause 拒绝后续操作、Stop 清理。
+
+**验收：**
+
+- 自建 Win32 测试窗口全流程通过；
+- 预览页 1–3 fps 展示测试窗口画面与动作日志；
+- 默认桌面 A1 不变量采样全部通过；
+- 所有不支持路径返回 `WMISError`，不出现静默成功。
+
+### M3 — Windows-MCP 兼容工具面 MVP（已完成）
+
+**任务：**
+
+1. 补齐 `Scroll`、`Move`（含消息拖拽尝试）、`Shortcut`、`App`、`DisplayInventory`、`MultiEdit`、`MultiSelect`、`Clipboard`；
+2. `runtime/launch.py`：可执行启动、App Paths/PATH 解析、UWP/Store/`WindowsApps`/执行别名/explorer 拒绝、启动后窗口等待与失败回收；
+3. `runtime/clipboard.py`：私有剪贴板；`Type` 私有输入路径完成；
+4. 错误码全接入，日志与 `.runtime/logs`，工具描述写清限制；
+5. `third_party/windows-mcp/UPSTREAM.md` 补齐借用台账；
+6. 测试矩阵：自建测试窗口、简单 WinForms/Win32 第三方程序、Explorer 本地文件夹、不可支持应用（预期显式失败）；
+7. 项目级 `opencode.json` 的 `isolcua` 条目在验收通过后启用，并在 README 给出配置方式（仅项目级，不部署到全局）。
+
+**验收：**
+
+- 工具名/参数与目标列表一致；模型可通过 `Snapshot` label 完成交互；
+- 不支持应用/操作全部有明确错误码；
+- 系统剪贴板序列号在 `Type`/`Clipboard` 操作期间不变；
+- `App launch` 不会使用 Shell/Start Menu，Store 应用被提前拒绝；
+- 原版 windows-mcp 仍可按原方式独立工作。
+
+### M4 — 浏览器 CDP、硬化与生产化（已实现，可选增强未做）
+
+**任务：**
+
+1. `runtime/cdp.py`：Chromium/Edge 独立 profile 启动、读取 `DevToolsActivePort`、回环 WebSocket 连接、截图/点击/输入/滚动/快捷键；
+2. `capture.py`/`Snapshot` 集成：对已连接 CDP 的浏览器页面可用 CDP 截图/输入；无 CDP 时维持显式降级；
+3. 稳定性：请求取消、超时、worker 崩溃恢复、Job Object 兜底、并发压力、内存/帧率预算；
+4. 预览增强：动作时间线、stale 状态、可选页面内接管（Paused 下经同一输入路由）、断线重连；
+5. 安全：最小环境变量、token、日志脱敏、`.runtime` 清理策略、异常输入校验；
+6. 性能与长稳：重复 start/stop、长时间预览、多窗口合成、UIA 慢应用超时；
+7. 打包与文档：`uv build`、`uv tool install` 独立安装验证、README/使用说明/兼容矩阵/故障排查；
+8. 可选 `scripts/upstream_diff.py` 与基线同步说明。
+
+**验收：**
+
+- Edge/Chromium 在独立 profile 下完成页面点击、输入、滚动、截图；
+- 连续运行与异常路径无残留进程、无管道泄漏、无默认桌面输入；
+- 预览 1–10 fps 稳定，Pause/Resume/Stop 响应及时；
+- 全部自动化测试通过，A1–A6 验收通过。
+
+### 时间估算汇总
+
+- M1：1–2 天
+- M2：4–7 天
+- M3：5–8 天
+- M4：1–2 周
+- 总计约 **4–6 周**（单人，与调研结论 3–6 周一致）
+
+---
+
+## 8. 测试与验收方案
+
+### 8.1 单元测试
+
+- 协议：帧编解码、半包/粘包、超长帧拒绝、二进制帧元数据；
+- RPC：request id 对应、超时、取消、worker 崩溃；
+- 门控：状态迁移表、Pause 立即拒新请求、在途操作结束、Stop 幂等；
+- SnapshotCache：label 解析、epoch 失效、缩放/裁剪坐标换算；
+- 输入参数：`_as_loc`、`_as_bool`、WaitFor 参数校验与条件匹配；
+- 应用解析：WindowsApps、执行别名、App Paths、禁止 Shell 启动；
+- 预览：token 校验、仅 127.0.0.1、控制 API token 校验；
+- 静态检查：AST/字符串扫描 `runtime/`/`bridge/` 不含 `SetCursorPos`、`mouse_event`、`keybd_event`、`SendInput`、`BitBlt` 禁配调用。
+
+### 8.2 集成测试
+
+测试用 `tests/fixtures/win32_test_app.py`（纯 ctypes Win32 标准控件）作为回归基线：
+
+1. **隐藏桌面隔离**：启动 worker 和测试窗口；从默认桌面进程 `FindWindowW` 查不到；默认桌面光标、前台 HWND/标题、剪贴板序列号在操作前后不变；
+2. **截帧**：测试窗口包含按钮/编辑框/列表，合成图像素非空且窗口区域颜色/尺寸符合预期；
+3. **闭环**：`Snapshot` → 拿 label → `Click` → `Type` → 读回 → `WaitFor(text_exists)`；
+4. **预览**：连接 WebSocket 收帧事件/二进制帧；POST `/api/control` pause 后下一次 `Click` 返回 `ISOLATION_PAUSED`；resume 后恢复；stop 后 worker 退出；
+5. **清理**：正常 stop、controller 进程被强制结束、worker 进程被结束三种场景，检查无残留 `windows_mcp_isolated.runtime.worker` 进程，连续 5 次 start/stop 正常；
+6. **独立**：确认 `.venv` 无 `windows-mcp` 发行包；原版安装目录文件清单/核心文件哈希前后不变；
+7. **MCP stdio 端到端**：用 FastMCP `Client(StdioTransport)` 启动 `isolcua-mcp serve`，调用工具并校验返回结构与错误码。
+
+### 8.3 手工验收矩阵
+
+| 类别 | 示例 | 预期 |
+|---|---|---|
+| 自建标准控件窗口 | 按钮/编辑框/列表/滚动条 | 全部工具通过（回归基线） |
+| 经典 Win32/WinForms | 第三方小工具、对话框 | 支持范围内通过 |
+| 资源管理器 | 打开文件夹、选择、查看菜单 | 基础操作通过；部分 shell 交互报错 |
+| Edge/Chrome | 独立 profile 页面 | M4 通过 CDP 支持 |
+| 记事本/WPF/Store 应用 | 实测判定 | 可用则通过；不可用或可能落到用户桌面则明确报错，不影响用户 |
+| 游戏/GPU/Canvas | 不投入支持 | 明确 `UNSUPPORTED_INTERACTION` |
+
+### 8.4 性能与资源目标
+
+- Worker 启动（含隐藏桌面 + 握手）：目标 < 3 s；
+- 自建测试窗口 `Screenshot` 合成：目标 < 500 ms（2560×1600 单窗口可接受至 1.5 s）；
+- UIA `Snapshot`（小测试窗口）：目标 < 5 s；硬超时 30 s；
+- 预览帧率：默认 2 fps，最大 5 fps，帧宽限制 ≤ 1280 px；
+- Worker 空闲内存：目标 < 150 MB（不含启动的应用与浏览器 profile）。
+
+---
+
+## 9. 风险清单与应对
+
+| 风险 | 影响 | 应对 |
+|---|---|---|
+| 隐藏桌面不渲染 WPF/UWP/GPU 窗口 | 截图空白、无元素 | 明确兼容矩阵；`PrintWindow` 多标志尝试；检测异常帧并报错；浏览器走 CDP；不静默降级 |
+| UIA 在隐藏桌面慢/超时 | Snapshot/输入慢 | 节点裁剪、缓存、超时、有限重试；避免对整树无限重试 |
+| 窗口消息输入与真实键鼠差异 | 菜单/拖拽/快捷键失败 | 分控件/应用选择路由；操作后回读；失败报错并提示不支持 |
+| Store/UWP/单实例应用落到用户桌面 | 破坏隔离承诺 | 启动前识别路径并拒绝；`CreateProcess` 直接启动，不用 ShellExecute；启动后只接受隐藏桌面内窗口，超时清理进程 |
+| `SendMessage` 被无响应窗口阻塞 | worker 卡死 | 一律 `SendMessageTimeoutW`；UI 操作串行 + 总超时 + 取消 |
+| 预览服务内存/端口泄露 | 资源占用 | 随机回环端口 + token；单页零外链；停止时关闭 server；帧尺寸限制 |
+| 16 GB 内存偏紧 | 与用户应用争资源 | worker 轻量；浏览器按需；Stop 彻底回收；长稳内存测试 |
+| 隐藏桌面不是沙盒 | 安全误判 | 文档明示同账号/文件/网络；不暴露主机级工具；最小环境变量；后续可加应用/目录白名单 |
+| 与上游 Windows-MCP 语义漂移 | 提示词/工作流失效 | 固定基线 + 借用台账 + 工具契约测试；上游更新只做选择性移植 |
+| 同时启用两个 MCP 引起模型混用 | 操作对象混淆 | 两个 server 名称不同、作用桌面分离；MVP 前新 MCP 保持禁用；文档建议同一任务只用其一 |
+
+---
+
+## 10. 默认选择
+
+以下按推荐默认确定，如有不同可在进入 M1 前调整：
+
+1. **单 worker 会话**：一个 controller 进程内同一时间只服务一个隐藏桌面会话，mutating 操作串行；
+2. **OpenCode 启用**：M2/M3 验收通过后，已把项目级 `opencode.json` 中的 `isolcua` 启用（去掉 `disabled`）；
+3. **浏览器 CDP**：已在 M4 实现 Edge/Chromium 独立 profile + CDP 截图叠加/DOM/输入；
+4. **不把 `PowerShell`/`FileSystem` 等主机工具搬进新 MCP**：继续由原版 windows-mcp 提供，减少新 MCP 的安全面；
+5. **默认预览端口随机、帧率 2 fps**：URL 写 `.runtime/preview-url.txt` 并输出到 stderr，不把 token 暴露进工具返回值；
+6. **直接在现有 `main` 上按里程碑提交**：每个里程碑单独 commit，便于回滚。
+
+---
+
+## 11. 实施结果（2026-12-22）
+
+**已完成（M0–M4）**
+
+- Git 仓库与文档、OpenCode V2 项目配置（新 MCP 条目已启用）、项目 `AGENTS.md`、`third_party` 上游许可证与借用台账；
+- `bridge/`：长度前缀 JSON/二进制帧、双单向命名管道（c2w/w2c）、RpcClient 超时/关闭处理（CancelIoEx）；
+- `controller/`：隐藏桌面 `CreateDesktopW`、`CreateProcessW(lpDesktop)`、Job Object、WorkerHandle 清理与 profile 回收、门控状态机、隔离会话、Snapshot label 缓存；
+- `runtime/`：Win32 ctypes 封装、隐藏桌面窗口枚举、`PrintWindow` 合成（含 Z 序与 region/scale/标注）、UIA（comtypes/FindAll）、输入路由（UIA Pattern → 窗口消息 → CDP）、应用启动与 UWP/Store/explorer 拒绝、私有剪贴板、浏览器 CDP；
+- `preview/`：127.0.0.1 随机端口 + token、WebSocket 帧流（JPEG）、动作时间线、Pause/Resume/Stop API、静态页面（零外链）；
+- `tools/`：16 个 MCP 工具（IsolationStatus/Control、Screenshot/Snapshot、Click/Type/Scroll/Move/Shortcut/Wait/WaitFor、App、DisplayInventory、MultiEdit/MultiSelect、Clipboard）；
+- `__main__.py`：`serve`（可选预览/`--no-preview`）、`doctor --probe`（隐藏桌面探针写 `.runtime/probe.png`）；
+- 自动化测试：`tests/unit` + `tests/integration` 共 18 项通过，覆盖协议、门控、缓存、快照格式、静态禁止 API 检查、隐藏桌面隔离/截帧、MCP 工具闭环/Pause、预览鉴权与 WS 帧、Edge CDP 快照/截图/点击/输入、profile 清理；
+- 原版 windows-mcp（0.9.1）、relay、全局 OpenCode 配置与系统设置保持未改动；本项目 `.venv` 不含 `windows_mcp`。
+
+**未做 / 可选维护项（M5 及增强）**
+
+- M5：`scripts/upstream_diff.py` 只读上游 diff 辅助脚本与系统化同步流程；
+- 预览页 Paused 状态下的“页面内接管”UI；
+- 更多应用兼容矩阵实测与更细的按应用输入路由；
+- 空闲自动停止（`WMIS_IDLE_STOP_SECONDS` 当前仅保留配置字段）。
+
+
+---
+
+## 12. 第二轮预览与监控改造（已实现，2026-12-22）
+
+### 12.1 目标
+
+1. 监控只在**前端可见且在线**时渲染；无查看者/标签页隐藏时不截帧、不推流；
+2. 前端在线期间保持目标帧率（默认 2 fps，可配 1–10），任何情况下不低于下限 1 fps；
+3. 监控端永远显示**完整虚拟屏幕**（所有窗口按 Z 序合成），不是单窗口裁剪；
+4. 监控端可**接管并操控**虚拟桌面：鼠标移动/点击/拖拽/滚轮/键盘/中文 IME 文本，接管期间 AI 操作暂停；
+5. 不修改原版 windows-mcp；现有工具与测试回归通过。
+
+### 12.2 实际架构
+
+```text
+预览页（可见性上报 + 输入捕获）
+  │ WS：viewer.active / input(pointer/wheel/key/text)
+  │     state / action / frame_meta / 完整屏幕 JPEG
+  ▼
+PreviewServer + PreviewBroker（controller）
+  ├─ ViewerRegistry：viewerId→active；仅 active>0 时启动管线，宽限 400ms 后停止
+  ├─ Capture 线程：循环 session.preview_capture（超时 0.5–0.9s），保存最新帧
+  ├─ Emit 线程：绝对时间调度按目标 fps 广播；无新帧时重发最近成功帧（stale=true）保底 ≥1 fps
+  └─ Input 队列线程：仅在 control_owner=user/state=paused 时调用 session.preview_input
+        │ preview.start/stop/capture（独立队列，不占 AI 工具 RPC 锁）
+        ▼
+Worker
+  ├─ PreviewCaptureThread：fullscreen compose_frame（region=None）→ JPEG（960 宽等比）
+  ├─ CDP 后台读线程 + Page.startScreencast/stopScreencast：最新页面帧缓存，不再轮询 captureScreenshot
+  ├─ 主 UI 线程：preview.input → InputRouter（CDP 页面或 UIA/窗口消息）
+  └─ 每窗 Z 序合成：PrintWindow 底图 + 该浏览器窗口自己的 CDP 页面图层
+```
+
+### 12.3 按需渲染与帧率保障
+
+- `PreviewServer.start()` 不再启动常驻帧循环；仅写 URL、启动 HTTP/WS；
+- 前端 WS 连接后发送 `{"type":"viewer","active": <document.visibilityState==="visible">}`；
+- `PreviewBroker` 在 `active_count==0` 时：`rendering=false`，不调用 `session.preview_capture`，停止 CDP screencast，清除缓存帧；
+- 第一个 active viewer 到达时：创建 capture/emit 线程；capture 线程先调用 `preview.start`；
+- emit 线程以绝对截止时间每 `1/WMIS_PREVIEW_FPS` 发送一帧：有新帧则 `stale=false`，没有则重发上一帧并标记 `stale=true`（`seq` 不变），因此即使 capture 慢/失败也持续达到目标帧率且 ≥1 fps；
+- 最后一个 active viewer 隐藏/断开后宽限 `WMIS_PREVIEW_GRACE_MS`（默认 400ms）再停止管线；
+- 预览 capture 请求走 worker 独立 `preview.*` 队列与 `PreviewCaptureThread`，不进主线程工具队列、不占 `Session._rpc_lock`；worker reader 对堆积的 `preview.capture` 做队列上限保护（qsize≥2 丢弃新的，由 stale 兜底）。
+
+### 12.4 完整屏幕与 CDP screencast
+
+- `compose_frame` 新增 `window_overlays: {hwnd: {data, rect}}`：逐窗从底到顶绘制，先贴 PrintWindow 底图，再在同一 Z 位置贴该窗口的 CDP 页面帧；不再在所有窗口之后统一贴 overlay，也不再有 `z_index==0` 限制；
+- `preview.capture` 固定 `region=None, display=None`，输出 JPEG：`fullscreen=true, origin_x/y, capture_width/height, width/height`，宽高比与原虚拟屏一致；
+- `CdpSession` 改为后台 WebSocket 读线程 + pending 响应表：命令超时不阻塞连接与后续命令（旧响应按 id 忽略）；`Page.screencastFrame` 事件解码后缓存最新 JPEG 并回 Ack；`Page.captureScreenshot` 仅工具按需调用且超时缩短为 2.5–3s；
+- 浏览器启动增加 `--disable-backgrounding-occluded-windows`、`--disable-renderer-backgrounding`、`--disable-background-timer-throttling`、`--disable-features=CalculateNativeWinOcclusion`；
+- `_browser_window(geo)` 按与 CDP 页面内容区的最大重叠选择浏览器主窗口，避免选中同进程空白辅助窗口。
+
+### 12.5 接管与预览输入
+
+- `IsolationSession` 新增 `control_owner`（`ai`/`user`）、`takeover()`、`release_control()`：
+  - `takeover`：保存原状态，切 `Paused + owner=user`；AI mutating 工具返回 `ISOLATION_USER_TAKEOVER`；`pause/resume` 在接管期间同样拒绝；
+  - `release`：`owner=ai` 并恢复接管前状态（Running/Paused）；
+  - 非接管时 `preview_input` 返回 `ISOLATION_TAKEOVER_REQUIRED`；
+- HTTP `POST /api/control` 支持 `pause|resume|stop|cleanup|takeover|release`；
+- WS 上行协议：
+  - `{"type":"viewer","active":bool}`
+  - `{"type":"input","action":"pointer","event":"down|move|up","nx":0..1,"ny":0..1,"button":...,"buttons":...,"clicks":...,"modifiers":[...]}`
+  - `{"type":"input","action":"wheel","nx":...,"ny":...,"dx":...,"dy":...}`
+  - `{"type":"input","action":"key","event":"down|up","key":"Enter","code":"Enter","modifiers":[...]}`
+  - `{"type":"input","action":"text","text":"上海海事大学"}`
+  - 下行：`input_ack` / `input_error`（pointer move 不返回 ack 以减少干扰）；
+- 坐标：前端发送相对完整帧的归一化 [0,1] 坐标；worker 用隐藏桌面虚拟屏物理 metrics 映射；
+- 前端：`contain` 等比定位 `img`（不裁剪），指针捕获拖拽、右键/中键、滚轮、隐藏 textarea 捕获 IME 组合输入，`compositionend`/`input` 发送最终文本；「接管控制」「释放控制」按钮；
+- Worker `InputRouter.preview_input`：
+  - 点落 CDP 页面内容区 → CDP `Input.dispatchMouseEvent`/`KeyEvent`/`insertText`/`mouseWheel`；
+  - 经典窗口 → `PostMessage`（mouse/key/WM_CHAR）或 `WM_SETTEXT` 文本回读校验（经典 Edit 验证通过）；
+  - 记录动作时间线：`Preview:pointer`、`Preview:text`、`Preview:key`、`Preview:wheel`。
+
+### 12.6 新增配置
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `WMIS_PREVIEW_FPS` | `2` | 目标帧率 1–10 |
+| `WMIS_PREVIEW_MIN_FPS` | `1` | 在线期间最低帧率（自动夹到 ≤ 目标帧率） |
+| `WMIS_PREVIEW_MAX_WIDTH` | `960` | 完整屏幕预览帧最大宽度 |
+| `WMIS_PREVIEW_JPEG_QUALITY` | `70` | 预览 JPEG 质量 30–95 |
+| `WMIS_PREVIEW_GRACE_MS` | `400` | 最后查看者隐藏/断开后的停止宽限 |
+
+### 12.7 新增/更新测试（共 21 项）
+
+- `tests/unit/test_preview_broker.py`：无查看者不采集；active 后快速出帧；capture 失败时 stale 重发保持 ≥1 fps；隐藏后停止；
+- `tests/integration/test_isolated_runtime.py::test_preview_on_demand_fps_fullscreen_and_controls`：无查看者/未上报 active 不出帧；active 4 秒内 ≥1 fps 且最大帧间隔 ≤1.05s；JPEG 全屏 640×400（capture 2560×1600，非单窗口裁剪）；隐藏后停止出帧；Pause/Resume/Stop 与 403 鉴权；
+- `test_preview_takeover_and_input_classic_window`：未接管拒绝输入；接管后 AI 返回 `ISOLATION_USER_TAKEOVER`；预览指针点击测试按钮、点击输入框并键入中文 `上海海事大学` 回读验证；释放控制后状态恢复且动作时间线含 `Preview:pointer`/`Preview:text`；
+- `test_browser_cdp_preview_fps_and_takeover_input`：Edge 预览 4.5 秒 ≥1 fps 且最大间隔 ≤1.05s；全屏元数据；接管后通过预览点击页面按钮并输入中文，释放后 DOM 文本 `Clicked`、输入框值 `上海海事大学`；
+- 其余单元/集成/冒烟测试回归通过（协议、门控、缓存、快照格式、静态禁止 API 扫描、隐藏桌面生命周期/隔离、MCP 工具闭环、CDP）。
+
+**未做的可选增强**：预览页仅在页面可见时渲染已实现；空闲自动停止（`WMIS_IDLE_STOP_SECONDS`）与 M5 上游 diff 脚本仍为可选项。
+
+
+## 13. 第三轮增强：原生监控窗口、1080p、AI 指针与控制同意（已实现，2026-12-23）
+
+> 本节记录最新实现；与 §4.7、§12 中“960 宽 / 秒级租约 / Paused 接管”等旧描述冲突时，以本节为准。
+
+### 13.1 目标与验收
+
+1. 预览默认 **1080p**（保持 16:10，2560×1600 → 1728×1080），可手动切换 720p（1152×720）/ 480p（768×480），不裁剪、不变形。
+2. 目标帧率 10 fps（`WMIS_PREVIEW_FPS`，1–10）；在 Edge + CDP 页面下实测 1080p 约 10.0 fps、平均单帧合成 34 ms（静态）/ 56 ms（动态），约 95%+ 帧为新鲜帧；不足时仍以 `stale` 帧保底 ≥1 fps。
+3. 监控界面改为**独立的 PySide6 原生窗口 + 系统托盘**，不再是浏览器标签页：
+   - 虚拟桌面启动时自动弹出（`WMIS_MONITOR=on`，默认开启）；
+   - 关闭窗口仅隐藏到托盘，托盘可重新唤起；单实例（`QLocalServer` named pipe，第二次启动只通知已有窗口）；
+   - 窗口内「关闭虚拟桌面」与托盘菜单唯一的「退出」项先确认，停止会话后窗口与托盘整体退出（运行/暂停时托盘退出不再只关托盘图标；窗口隐藏到托盘时确认框为置顶顶层窗口，确保可见）；关闭监控窗口 X 只隐藏到托盘、保持虚拟桌面与服务运行且可由托盘恢复；未运行时托盘「退出」直接退出监控；外部停止会话或连接断开时自动退出；
+   - 主窗口默认只保留画面与工具（控制状态、允许/拒绝、接管、分辨率、关闭虚拟桌面）；FPS/seq/timings/pointer 调试信息仅在 `WMIS_MONITOR_DEBUG=1` 时出现诊断开关且默认隐藏；日志仅写 `.runtime/logs/monitor-<port>.log`，不弹控制台。
+4. AI 持有控制权时在监控窗口叠加**逻辑指针**（箭头 + 点击波纹 + “AI”标签），坐标为隐藏桌面虚拟屏坐标，只在客户端绘制，不写入截图；用户持有控制权时隐藏。
+5. 控制权改成与 Windows-MCP 真实桌面一致的**控制同意（consent）模型**：
+   - 虚拟桌面启动后默认 `control_owner=user`；
+   - AI 调用 `IsolationControl(action='request_control', reason='...')` 申请；监控窗口显示原因、倒计时（`WMIS_CONTROL_CONSENT_SECONDS`，默认 10 秒）、允许/拒绝；
+   - 用户允许立即生效；倒计时结束且用户没有拒绝、也没有在预览画面中操作桌面时，**默认自动允许 AI 接管**（`last_end_reason=request_timeout_grant`）；若用户在倒计时期间操作了桌面，则自动放行取消，控制权继续归用户；
+   - **AI 控制没有租约、不会超时**，长期保持直到用户 `takeover` 或会话结束；
+   - 人工接管后 AI 再次操作返回 `CONTROL_REQUIRED`，必须重新申请；`release` 不会自动把控制权交还 AI；
+   - 批准/拒绝只能由本地受 token 保护的窗口接口触发，AI 工具无法自行批准；AI 的 `request_control` 不接收可操纵的时长参数。
+
+### 13.2 架构变化
+
+```text
+PreviewServer（controller，127.0.0.1）
+  ├─ GET /, /api/status；POST /api/control（新增 approve_control / deny_control / set_resolution / stop）
+  ├─ WS：viewer / input / resolution / frame_meta / 二进制 JPEG / state
+  └─ 会话进入 running 时以 DETACHED_PROCESS 启动独立 monitor 进程：
+       stdin/stdout/stderr = DEVNULL；WMIS_MONITOR_PORT/TOKEN 经环境变量传入；
+       单会话只启动一次；会话停止/服务停止时终止遗留进程。
+
+monitor（PySide6，独立进程，用户默认桌面）
+  ├─ client.py：websockets.sync 回环客户端（自动重连、队列发送输入）、urllib 控制请求
+  ├─ app.py：VideoWidget（JPEG 显示、AI 指针 QPainter 叠加、鼠标/滚轮/键盘/IME 路由）
+  │          MonitorWindow（工具条、倒计时、托盘图标与菜单、关闭到托盘、退出逻辑）
+  └─ __main__.py：文件日志、单实例 QLocalServer、应用入口
+
+worker（隐藏桌面）
+  ├─ InputRouter：AI 逻辑指针状态（x/y/down/seq/press_seq/press_ts/action/source）+ 预览输入
+  ├─ CaptureResult.pointer → 帧元数据 pointer
+  ├─ 预览按档位 max_image_size（1920×1080 / 1280×720 / 854×480）等比适应
+  └─ CDP 叠加层：OpenCV imdecode/resize/cvtColor + 最近一帧缓存；窗口粘贴与 JPEG 编码用 Pillow
+```
+
+### 13.3 关键实现点
+
+- **1080p 合成热路径**：`compose_frame` 按输出分辨率直接合成；窗口底图/缩放结果缓存；CDP 叠加层用 OpenCV（`INTER_AREA` 下采样）解码缩放，按 `data` 对象身份与目标尺寸缓存最近结果，静态页面不再重复解码；JPEG 编码保留 Pillow（实测比 OpenCV 编码快）。Windows 上 OpenCV 默认线程池开销大，不启用 `setNumThreads(1)` 反而更快。
+- **分辨率切换**：WS `{"type":"resolution","resolution":"720p"}` 或 HTTP `set_resolution`；会话更新 `preview_resolution`，下一帧 `preview.capture` 使用新边界框；帧元数据带 `resolution` 与实际宽高；浏览器调试页与原生窗口下拉框同步。
+- **AI 指针**：`InputRouter._pointer_update()` 在 AI 的 click/type/scroll/move/drag 中更新；click 用 `try/finally` 清除按下态；拖拽逐步更新；`ai_pointer_state()` 随预览帧返回。监控窗口只在 `control_owner=ai` 时显示。
+- **控制申请状态**：`IsolationSession` 维护 `owner ∈ {user, ai}`、`pending_request {id, reason, requested_at, expires_mono, user_active}`、`last_end_reason`、`control_timer`；`_refresh_control_locked()` 在到期时执行“自动允许 / 用户活跃则不放行”；定时器与 `status()` 双重刷新，定时器总是广播权威状态。
+- **用户输入与自动允许**：`preview_input` 在用户操作时把 `pending_request.user_active` 置真，确保倒计时结束不抢走控制；用户点击窗口按钮不经过隐藏桌面输入。
+- **多窗口 CDP 跟随**：`_browser_window()` 无 geo 时改为选择 z 序最顶层无 owner 浏览器窗口；新增 `_switch_cdp_to_active_window()`（`App switch` 同步调用）与 `InputRouter.cdp_follow_window`（AI CDP 路由发现顶层为另一浏览器窗口时先切换目标），修复双 Edge 窗口切换后 CDP 仍操作旧窗口页面的问题。
+- **AI Computer Use 窗口选择**：AI `_click_action` / `move(drag)` 复用窗口命中测试（标题栏拖动/双击最大化/最小化/最大化/关闭按钮）、点击可见区域置前激活；新增 `_cdp_ai_point` 在 CDP 路由前校验最顶层窗口避免跨窗口穿透；`App(mode='switch')` 恢复最小化窗口并支持 `window_id` 精确选择；实测 AI 通过 MCP 工具完成拖动、最小化、恢复、重叠窗口切换。
+- **窗口手动操控**：`InputRouter` 通过 `WM_NCHITTEST` 识别标题栏/边框/系统按钮，实现预览内窗口拖动、边框缩放、双击标题栏最大化/还原、最小化/最大化/关闭按钮处理；点击背景窗口自动置前激活；新增预览输入 `window` 动作（activate/minimize/maximize）支持监控窗口下拉列表还原最小化窗口（隐藏桌面无任务栏）。`show_monitor` 显式清除最小化状态并临时置顶带前，修复托盘/任务栏恢复不可见。
+活动标签页跟随只在 worker 请求队列空闲时执行（间隔 ≥1.5s、UIA 超时 0.2s），不再在 `preview.input` 热路径同步调用 UIA；预览服务端输入队列只合并无按键的悬停 move，拖拽 move（`buttons != 0`）全部保序送入 worker；双窗口 + 每 50ms 连续移动 20 次后点击 ack 延迟实测平均 46.7 ms、最大 98.2 ms（修复前秒级）。人工接管补充：CDP 页面几何在浏览器窗口矩形变化/超时后刷新；带标题浏览器气泡不再按模态弹窗拦截；UIA 回退支持地址栏/工具栏聚焦与 ValuePattern 文本/退格输入；`takeover` 时重置预览输入手势状态。
+- **多标签/多窗口渲染管线**：主线程每 ~1 秒用 UIA `selected_tab_name` 读取当前选中标签页标题并与 CDP target 匹配，自动切换到活动目标；同一浏览器进程的多个无 owner 顶层窗口全部缓存底图（修复第二个窗口每帧 `PrintWindow` 约 50 ms 导致 1080p 掉到 4 fps）；捕获超时立即开始下一次捕获而非空睡一个间隔；监控 FPS 仅统计新画面帧。
+- **CDP 稳定输入**：`CdpSession` 增加独立 writer 线程与出站队列，reader 线程不再同步发送 `Page.screencastFrameAck`，避免发送阻塞导致所有命令超时；输入命令超时从 4s 缩短到 1.8s 并触发重连（`InputRouter._cdp_retry` → `WorkerRuntime._reconnect_cdp` 重新附着页面目标后重试一次）。
+- **实时帧率**：监控窗口工具条始终显示最近 1 秒实际收到的帧数（`帧率 xx.x fps`）；此前该指标属于隐藏调试信息，按用户要求改为常显。
+- **协议健壮性**：`encode_json_frame` / `encode_binary_frame` 递归替换 UIA 文本中偶发的孤立 UTF-16 代理项，避免偶发 UIA 名称导致 JSON 编码失败。
+- **错误码**：`CONTROL_REQUIRED`、`CONTROL_PENDING`、`CONTROL_REQUEST_NOT_FOUND`；移除租约到期错误。
+- **配置**：新增 `WMIS_PREVIEW_RESOLUTION`（默认 `1080p`）、`WMIS_MONITOR`（默认 `on`）、`WMIS_MONITOR_DEBUG`（默认 `0`）、`WMIS_CONTROL_CONSENT_SECONDS`（默认 `10`）；`WMIS_PREVIEW_MAX_WIDTH` 默认改为 `0`（不限制，仅可选上限）；移除租约相关配置。
+- **依赖**：新增 `PySide6-Essentials`（原生窗口/托盘）、`opencv-python-headless` + `numpy`（叠加层加速）。
+
+### 13.4 测试与实测（50 项）
+
+- `tests/unit/test_control_consent.py`（8 项）：默认用户持有、申请不自动授权、AI 控制无超时、倒计时空闲自动允许、用户操作时不自动允许、拒绝/错误 id、人工接管后重新申请、分辨率校验、预览悬停不取消自动允许而真实输入会取消。
+- `tests/unit/test_monitor.py`（5 项，offscreen）：默认只显示工具且无诊断入口、调试面板默认隐藏、VideoWidget 绘制/隐藏 AI 指针、`PreviewServer` 每个会话只启动一次 monitor 且传参/禁用正确、PreviewClient 正确解包 `frame_meta.meta`（含 pointer）。
+- `tests/integration/test_isolated_runtime.py`：新增 `test_preview_default_1080p_resolution_switch_and_ai_pointer`，校验默认输出 1728×1080、AI 点击后帧元数据指针坐标、切换 720p 后输出 1152×720；既有按需预览/接管/CDP/弹窗/细窄浮层回归全部通过。
+- 监控窗口冒烟补充：Edge 卡住场景（输入 CDP 超时）修复后，监控工具条显示 `帧率 10.0–11.0 fps`。
+- 1080p 10 fps 实测（Edge + 本地页面，10 秒目标，60 帧采样）：
+  - 静态页：平均合成 34.4 ms/帧，avg_fps≈10.0，stale 3/69（含启动首帧与一次底图刷新），max_gap≈0.109 s；
+  - 持续 DOM 重绘页：平均合成 56.4 ms/帧，avg_fps≈10.0，stale 3/69，max_gap≈0.123 s，720p 切换后下一帧 1152×720。
+- 监控窗口手动冒烟：自动弹出；点击“允许”后 `control.owner=ai`；点击“接管控制”后 `control.owner=user, last_end_reason=takeover`；关闭窗口后 WS viewer 变 inactive 且进程驻留托盘；再次执行 monitor 单实例只通知已有窗口显示；停止会话后 monitor 进程退出。
+
+---
+
+## 14. 第四轮：渲染管线重构（已实现，2026-12-23）
+
+> 本节记录渲染管线重构；与 §12/§13 中“每帧全量 PrintWindow / preview.capture 轮询 / 单管道传输”冲突时，以本节为准。
+
+### 14.1 起因（日志与代码证据）
+
+- 旧日志（`.runtime/logs/`）中 10 次 `capture.compose` 耗时 **15.34–15.45 s**（控制器 15 s 已超时，worker 仍卡在 `PrintWindow`）；
+- `PrintWindow` 无超时/无预检/无隔离；工具捕获跑在 worker 主 STA 线程，一次挂死即让所有工具与接管输入停摆；
+- 预览线程在发送异常时静默死亡且不恢复，之后 `preview.capture` 被静默丢弃，预览永久失效；
+- 每帧对所有可见窗口重采集、每帧 4+ 次全量枚举（含每窗口 `OpenProcess`）、两次整幅拷贝；
+- 采集使用枚举时的旧矩形 → 窗口切换/缩放/弹窗瞬间撕裂、错位、拉伸；CDP overlay 几何变化时整层消失；
+- 大帧与工具响应共用一条管道（队头阻塞、无写超时）；监控端在 GUI 线程同步解码、Qt 队列无上限；
+- 预览帧此前完全没有日志，无法测量。
+
+### 14.2 目标架构
+
+```text
+worker（隐藏桌面）
+ ├─ 主 STA 线程：UIA / 输入 / 生命周期 / 短 RPC        ← 永不执行 PrintWindow
+ ├─ CaptureService：预检 + 请求 helper + 超时杀进程重拉 + 窗口隔离退避 + 槽位管理
+ ├─ RenderPipeline：快照 diff → 脏判定/遮挡剔除/预算调度 → numpy 合成 → 未变化短路 → 编码
+ ├─ 帧推送线程 ──▶ 独立帧通道（w2c-frames，带写超时）
+ │                    ▲
+ │        命名管道（JSON 控制）+ 共享内存（位图零拷贝）
+ │                    ▼
+ └─ capture_helper（独立进程，隐藏桌面，继承 Job Object，仅 ctypes）
+      校验窗口 → rect(before) → CreateDIBSection(hSection) → PrintWindow → rect(after)
+      before≠after → ok=false(geometry_changed)
+
+controller
+ ├─ FrameChannelReader（后台读线程，只保留最新帧）
+ ├─ PreviewBroker（保留 preview_capture(timeout=1.2) 契约，语义改为“等下一帧”）
+ ├─ PreviewServer（每客户端 size-1 最新帧槽 + 独立 drain 任务）
+ └─ Monitor（FrameDecoder 后台解码 + 最新帧合并 + stale 跳过；GUI 只绘制）
+```
+
+### 14.3 关键实现点
+
+- **采集子进程（`runtime/capture_helper.py` + `capture_ipc.py` + `capture_service.py`）**
+  - helper 由 worker 用 `CreateProcessW(lpDesktop=<隐藏桌面>)` 拉起，继承 Job Object（worker/控制器退出必定回收，无孤儿进程），`CREATE_NO_WINDOW`（不产生会被枚举到的控制台窗口），只依赖 ctypes（启动约 230 ms）。
+  - 位图走共享内存：`CreateDIBSection(hdc, bmi, DIB_RGB_COLORS, &bits, hSection, offset)` 直接把 DIB 建在 section 上（实测 `dib_on_section=true`，零拷贝）；不可用时回退私有 DIB + 一次 `memmove`，协议不变。
+  - 控制走一对命名管道，worker 侧复用 `RpcClient`；单窗口超时（预览 0.25 s / 工具 1.5 s）→ `TerminateProcess` + 后台重拉 + 该窗口**指数退避隔离**（0.5→8 s），隔离期沿用缓存帧并在 meta `degraded_windows` 标注。
+  - 预检 `IsHungAppWindow`（不发消息）；helper 侧同样校验 `IsWindow`/可见/非最小化/未挂死。
+  - **几何一致性**：采集前后各读一次窗口矩形，不一致即 `geometry_changed`（worker 丢弃本次位图、沿用缓存），彻底消除切换/缩放/弹窗瞬间的撕裂与拉伸。
+  - 调试开关 `WMIS_CAPTURE_HELPER=off` 退回进程内 `PrintWindow`（无隔离，仅排障用）。
+- **缓存与调度（`runtime/capture.py::RenderPipeline`）**
+  - 脏判定：新增/几何变化/标题变化/尺寸变化/输入 epoch 变化/年龄超限；被上方不透明窗口完全遮挡且已有缓存的窗口本帧跳过（低频兜底刷新）；单帧时间预算（预览 = 0.6 × 帧间隔）用尽后剩余窗口复用缓存。
+  - 菜单（`#32768`）、tooltip、Chromium owned popup 等瞬态窗口低优先级且失败不计入 `failed_windows`；`SysShadow` 直接跳过。
+  - 自适应：持续超预算时按 `capture_pressure` 放宽后台窗口刷新年龄；几何变化但未及重采时用缓存位图缩放过渡（`WMIS_PREVIEW_ADAPTIVE=off` 可关）。
+  - 合成改为 numpy RGB 画布 + OpenCV 缩放（去掉两次整幅拷贝）；帧签名（窗口指纹 + 位置 + overlay）未变时复用上一帧 JPEG，跳过合成与编码。
+  - CDP overlay 在几何刷新失败时沿用上一帧（最多 1 s）而不是整层消失；预览帧 meta 不再携带 `displays`。
+- **可观测性（`runtime/diagnostics.py`）**：worker 每帧耗时/慢帧/丢弃/采集超时计数与 p50/p95；`preview.diagnostics` RPC；`IsolationStatus.preview.diagnostics` 输出计数器、延迟分位数、helper 状态与隔离窗口列表。
+- **独立帧通道（`bridge/frames.py`）**：worker 在 preview 激活期间按 fps 自主推送帧；`FrameChannelWriter` 写超时即 `CancelIoEx`+`CloseHandle` 自毁（不再无限阻塞 worker 线程）；`FrameChannelReader` 只保留最新帧；`session.preview_capture` 优先消费通道，不可用时自动回退 `preview.capture` RPC。新增 `preview.configure` RPC 让分辨率切换实时下推到推送流；`WMIS_FRAME_CHANNEL=off` 可一键回退。
+- **端到端最新帧**：`PreviewServer` 每客户端 size-1 槽 + 独立 drain 任务（慢客户端不拖累他人）；`Monitor` 新增 `FrameDecoder`（后台线程解码、只保留最新帧），重复 stale 帧跳过解码与重绘；`VideoWidget.set_frame` 保持兼容并新增 `set_image`。
+- **不变量**：禁用 API 守卫（新模块均在 `runtime/`、`bridge/` 顶层）、只用 `EnumWindows`+`PrintWindow`(+CDP)、空桌面合法、全部窗口失败仍 `CAPTURE_UNAVAILABLE`、按需渲染 + 400 ms 宽限 + stale 保底、档位与帧 meta 键不变、预览不占 `Session._rpc_lock`。
+
+### 14.4 测试与实测
+
+- `tests/integration/test_capture_helper.py`（4 项）：隐藏桌面零拷贝采集、挂死窗口超时隔离 + helper 重拉、shutdown 回收 helper 进程、几何不符/超大请求拒绝。
+- `tests/integration/test_render_pipeline.py`（2 项）：完整会话中挂死窗口不阻塞预览与工具路径（并被隔离、helper 存活）；窗口缩放/切换期间帧持续输出。
+- 全量 `uv run pytest -q`：**56 项通过**（单元 43 + 集成 13）。
+- 实测：helper 拉起约 230 ms；`dib_on_section=true`；620×420 窗口单次采集往返平均 24.7 ms；帧通道 3 秒 28 帧（10 fps 目标，单帧 p50 3 ms / p95 44 ms）；静态桌面 20 帧总耗时 80 ms（19 帧命中未变化短路）。
+
+### 14.5 画面周期性闪烁修复（2026-12-23）
+
+**现象**：预览画面在“已有画面”与“更新画面”之间来回跳动，周期 1–2 s。
+
+**复现手段**：完整链路复现脚本（PreviewServer + WS 查看者 + Edge/CDP + 多个窗口 + 每秒一次工具截图），逐帧解码后做图片指纹，检测真正的 `A→B→A` 回跳，并记录叠加层目标、降级窗口、预算推迟与忙帧。
+
+**根因（四个独立缺陷）**：
+
+1. **帧签名使用对象身份**：未变化短路靠“签名与上一帧相同”复用上一帧 JPEG，而 CDP 叠加层签名写的是 `id(data)`。旧 screencast 帧回收后新帧常复用同一内存地址 → 签名相同 → 把更早的 JPEG 当作“未变化”发出；窗口层的 32×18 降采样指纹同样会误判。→ 改为内容校验（CRC32+Adler32，整幅位图约 1 ms；叠加层对原始字节）。
+2. **工具路径与预览共用同一缩放缓存**：每次 `Screenshot` 都让预览层尺寸失配，预算用尽时预览贴出“工具分辨率缩放”的旧位图（`stale_scaled`），与下一次新鲜采集交替出现。→ 按输出几何隔离缓存（layers / overlay cache / JPEG 复用状态各自独立，`MAX_OUTPUT_STATES=4`）。
+3. **冷启动/重置后的缺窗口帧**：`preview.start` 会 `pipeline.reset()` 清空缓存，预算用尽时“还没有缓存层的窗口”被推迟 → 那一帧缺窗口（黑洞），下一帧补齐。→ 无缓存层的窗口不受预算限制（`MAX_MUST_CAPTURES=6`），且 `preview.start` / `preview.configure` 不再清空缓存；缺窗口在 `degraded_windows` 以 `no_bitmap` 标注并计数。
+4. **WS 查看者身份错配**：监控窗口重连复用 `vid=monitor-<port>`，旧连接的 `finally` 会误删新连接的帧状态并调用 `viewer_disconnected`（管线被停 → `preview.stop/start` → 再次触发第 3 点），旧 drain 任务发送失败还会把新连接踢掉，形成断开重连循环（重连退避 0.4–1.5 s，正对应 1–2 s 周期）。→ 帧状态绑定具体 websocket；清理/踢人只作用于自己那条连接；`PreviewBroker.viewer_connected` 在重连时保留查看者可见性状态。
+
+**加固**：CDP 几何刷新失败时不再按 1 s 宽限期丢弃叠加层——只要浏览器窗口仍在且未移动，就持续贴上一帧页面（标记 `stale`），避免页面区域在“实时叠加层”与“PrintWindow 底图（旧页面）”之间切换。
+
+### 14.6 浏览器外框周期性消失（真实根因）与采集质量守卫（2026-12-23）
+
+**现象**：预览画面在「有浏览器外框」与「外框消失」之间来回跳动，周期 1–2 s。
+
+**取证（用户真实会话）**：
+
+- 逐帧分析（WS 只读查看者 + 图片指纹）：整条流只有两张 JPEG 交替（`f4afc027` 有外框 / `bc0acc46` 无外框），翻转间隔 1.0–1.2 s，序列号单调；
+- 差异图：变化区域**只有浏览器外框**（标签栏 + 地址栏 + 工具栏按钮），页面区域完全一致；
+- 连续两次强制采集同一窗口（`Screenshot region=[0,0,2560,140]`）：一次有完整外框，一次**完全空白**。
+
+**根因**：`PrintWindow(PW_RENDERFULLCONTENT)` 在隐藏桌面上对 Chromium 窗口**间歇性返回未合成的空白表面**；管线把它当作正常位图缓存 ~1 s（旧代码是 5 s，所以以前罕见），于是每 ~1 s 翻转一次。这与帧复用、帧签名、WS 投递顺序都无关。
+
+**修复 — 采集质量守卫**（`runtime/capture.py`）：
+
+- 新位图与上一张按**水平 8 分带**比较亮度标准差；某一带从"有结构"（std ≥ 6）掉到 `< 35%` 即判为空白/未合成；
+- 命中后**立即重试一次**；重试仍空白则**保留旧位图**并在 `degraded_windows` 标注 `blank_capture_rejected`，连续 3 次才接受（说明窗口真的变了）；
+- 叠加层窗口（页面由 CDP 实时提供）的底图刷新周期从 1 s 回到 **5 s**；
+- 开关 `WMIS_CAPTURE_QUALITY_GUARD=off` 可关闭（仅用于对照/排障）。
+
+**A/B 实测**（同一脚本、同一浏览器、独立会话、25 s）：
+
+| | 外框翻转 | 可疑空白采集 | 保留旧位图 |
+|---|---|---|---|
+| 守卫 off | **4 次**（5.5 / 10.7 / 15.8 / 20.9 s，周期性） | 不检测 | — |
+| 守卫 on | **1 次**（仅冷启动） | 36 次，全部被重试救回 | 0 |
+
+空白采集率约 43%（84 次尝试中 36 次可疑），说明该现象在隐藏桌面上是常态。
+
+### 14.7 取消最低帧率与帧复用（2026-12-23）
+
+按需求改为：**实际帧率 = 隐藏桌面渲染速度**；下一帧未渲染时监控端保持上一帧（`VideoWidget` 本来就保留 `_pixmap`）。
+
+- `PreviewBroker` 删除 emit 线程与 `stale` 重发；capture 循环**产出即推送**；
+- `WMIS_PREVIEW_MIN_FPS` 保留解析但不再使用（`status().fps_min = 0`、`stale` 恒为 false）；
+- 新查看者连接/激活时**立即收到当前最新一帧**（`PreviewBroker.latest_frame()` + `PreviewServer._send_latest_frame`），避免重开监控窗口时黑屏等待；
+- 监控端工具条在 **2 s 无新帧**时显示 `画面未更新 Ns`，把"渲染卡死"与"画面本来没变"区分开；
+- 连接活性由客户端 2 s 一次 `ping/pong` 保证；
+- 测试契约同步更新：broker 单测改为"capture 失败时不再出帧"；集成测试的帧间隔断言从 ≤1.05 s 放宽到 ≤2.0 s（现在测的是真实渲染间隔）。
+
+**不变量**：按需渲染 + 400 ms 宽限保留；帧 meta 键不变（`stale` 字段保留但恒为 false）；禁用 API 守卫不变。
+
+**验证**：`uv run pytest -q` 全量 66 项通过（单元 51 + 集成 15）。
+
+## 15. 第五轮：单一来源渲染（已实现，2026-12-23）
+
+> 本节取代 §14 中与「CDP 页面叠加层 / 采集质量守卫 / 叠加层窗口 5 s 底图刷新」相关的描述；§14 的其余部分（独立采集子进程、缓存与预算调度、独立帧通道、端到端最新帧、取消帧复用）继续有效。
+
+### 15.1 起因与阶段 0 实验
+
+用户反馈：监控里浏览器只剩网页内容，地址栏/收藏栏整块消失；帧率在 9/10 之间波动且左侧按钮跟着移动；画面仍有问题。
+
+阶段 0 在**独立运行时目录**里起隐藏桌面 + Edge（不碰用户会话），对「启动参数 × 采集前置动作 × `PrintWindow` 标志 × 场景」做矩阵采样：
+
+- **进程内 `PrintWindow(PW_RENDERFULLCONTENT)` 对 Chromium 完全确定**：约 3000 次采集、8 个场景（静止 / 持续重绘 / 空闲 30 s / 导航 / 新建并切换标签 / 移动 / 缩放 / 最小化恢复）× 条件（固定窗口 / 最大化 / CDP screencast / 顶部遮挡窗口 / 共享内存 DIB / 经由 helper 子进程），外框空白 0 次、分带结构骤降 0 次。
+- **`PrintWindow(flags=0)`（legacy `WM_PRINT`）对 Chromium 返回 TRUE，但外框整块空白**（网页区域正常），耗时仅 3–4 ms——这正是「外框消失」的样子。
+- 因此**不需要**软件渲染（`--disable-gpu` 等）或采集前置动作（`RedrawWindow` / `DwmFlush` 等）；浏览器启动参数保持不变。
+
+### 15.2 真实根因：采集子进程的 DIB 槽位缺陷
+
+`capture_helper.DibPool.acquire` 命中已有条目时**没有把该位图重新选入内存 DC**；`PrintWindow` 永远画进「最后创建的那个 DIB」，而 worker 按请求的 `offset` 读另一个槽位，于是读到陈旧或空白像素（首帧、缩放瞬间的纯色）。多槽位 / 多窗口尺寸时必然发生。
+
+- 证据：守卫调试转储显示「第一次尝试」整窗 8 个分带 std ≈ 0.2（纯色），「重试」正常；修复后 `capture_blank_suspected` 从 190/200 降为 **0/60**。
+- 上一轮把它误判为「Chromium 在隐藏桌面上间歇性返回未合成表面」，并用「相对上一张比较 + 连续 3 次空白就接受」的守卫去掩盖；该守卫在真实数据上大量误报（工具路径 190/200），而 `strip2.png` / `baidu-check.png` 里的空白外框正是**读错槽位**的结果。
+
+### 15.3 目标架构与不变量
+
+- **单一来源**：每个像素只来自窗口自己的 `PrintWindow` 位图；没有第二个来源（删除 CDP 网页叠加层）。
+- **失败永不覆盖有效位图**：采集失败即沿用上一张有效位图，并在 `degraded_windows` 标注；降级在监控窗口可见。
+- **内容不做接受/拒绝判断**：没有「连续 N 次就接受」的出口；只有计数观测（`capture_uniform_chromium`）。
+- **工具路径与预览路径同源同校验**：AI 的 `Screenshot`/`Snapshot` 与监控画面来自同一套来源与规则。
+
+### 15.4 实现要点
+
+- `runtime/capture_helper.py`：每次请求把该槽位的 DIB **重新选入**内存 DC，渲染后用 `GetCurrentObject(OBJ_BITMAP)` 自检（不一致返回 `dib_mismatch`）；legacy 回退仅限非 Chromium 窗口（Chromium 的 `WM_PRINT` 表面没有浏览器外框）；reply 增加 `flags_used`；销毁位图前先选入 1×1 占位位图。
+- `runtime/capture_service.py`：计数 `capture_fullcontent_ok` / `capture_legacy_fallback`。
+- `runtime/capture.py`：删除 `window_overlays` / `overlay_max_age` / 叠加层缓存与签名 / `_decode_overlay` / 相对比较守卫 / 3 次放行；所有采集失败统一进 `degraded_windows`（`capture_failed:<reason>`、`geometry_changed`、`gone`、`not_visible`）；顶层窗口年龄 = 0.8 × 帧间隔且**按帧起点计时**（否则一次占满帧间隔的采集会让下一帧被跳过）；后台窗口防饿死下限 1 s；压力信号相对**帧间隔**（`frame_ms`）；`capture_uniform_chromium` 计数（几何未变却整窗纯色，按通道 std 判定）；**刚创建 / 几何刚变化后的纯色采集重试一次**（`capture_uniform_retry`，50 ms 后），重试结果一律采用——既去掉重绘瞬间的空白帧，又不会把真正纯色的窗口永久卡住。
+- `runtime/worker.py`：删除 `_window_overlays` / `_sync_cdp_geometry` / `_stale_overlay` / screencast 启停 / `WMIS_CAPTURE_QUALITY_GUARD`；预览单窗口截止时间 0.25 s → **1.0 s**（实测 p95 ≈ 104 ms、偶发离群 >500 ms，避免误杀 helper 与隔离窗口）；向管线传 `top_max_age` / `frame_ms`。
+- `runtime/cdp.py`：删除 screencast（`start/stop_screencast`、`latest_screencast`、frame ack）、`screenshot_png`、`_send_no_wait`；CDP 仅用于输入、DOM 快照与导航。
+- `controller/session.py` / `worker_manager.py`：能力位 `cdp_screencast` → `single_source_render`；移除守卫相关环境变量透传。
+- `monitor/app.py`：工具条左侧恢复为状态点 → 状态文字 → 允许/拒绝，右侧为窗口选择 → FPS 固定宽度信息区（`帧率 x.x · 新画面 y.y fps` / `画面未更新 Ns` / `降级 N 窗口`，宽度按字体度量一次算定）→ 接管控制/分辨率/关闭；FPS 数字位数变化不移动状态、审批或其他按钮，空白的"画面未更新 / 降级"标签隐藏不占位；降级窗口在画面上画橙色虚线描边与文案；「窗口」下拉框改固定宽度。
+
+### 15.5 测试与实测
+
+- 新增 `tests/unit/test_capture_pipeline.py`（6 项：失败沿用上一张有效位图并标注、几何变化标注、内容不被审判且纯色只计数、几何变化后的纯色采集重试一次、内容签名复用/不复用、叠加层参数已移除）；删除 `tests/unit/test_capture_quality_guard.py`；`tests/unit/test_monitor.py` 增加信息区与降级标记用例；`tests/integration/test_isolated_runtime.py` 的浏览器用例改为单一来源断言；新增 `tests/integration/test_browser_render_stability.py`（Edge + 第二个不同尺寸窗口，20 s 脚本化缩放 / 切换 / 工具截图；浏览器**首次绘制之后**外框空白 0 帧、legacy 回退 0、`PrintWindow` 失败 0，创建/缩放瞬间的纯色帧单独统计）。
+- 实测（隔离运行时，60 s，最大化 Edge 2586×1626）：外框空白 0、失败 0、legacy 0、降级 0；单帧采集 p50 83 ms / p95 104 ms；约 8.7 fps，**每帧都重新采集顶层窗口**；helper 请求 p50 52 ms / p95 64 ms。
+- 双窗口（Edge 顶层 + 被遮挡的测试窗口，30 s）：顶层每帧采集，后台窗口约 0.9 次/秒刷新（防饿死下限生效），无降级。
+- 采集耗时偶发离群（>500 ms，约 0.8% 帧）来自 worker 侧大位图处理而非 `PrintWindow`；因此把预览单窗口截止时间放宽到 1.0 s。

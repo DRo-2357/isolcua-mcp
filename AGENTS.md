@@ -1,0 +1,58 @@
+# 项目约定（IsolCUA / isolcua-mcp）
+
+## 项目定位（硬约束）
+
+- 本项目是一个**独立开源、面向 GitHub 公开发布的 MCP Server**：对外名称 **IsolCUA**，发行名与命令 `isolcua-mcp`，Python 导入包名仍为 `windows_mcp_isolated`。
+- 项目**仍在构建中**（`0.1.0`，接口与行为可能变化）：
+  - **不得把本 MCP 部署到全局环境**：不写入全局 OpenCode 配置、系统级 PATH、`uv tool` 全局安装目录或系统计划任务/启动项；
+  - 仅允许使用项目级 `opencode.json` 与项目 `.venv`；临时隔离环境验证后必须清理；
+  - 不修改已安装的 `windows-mcp` 本体、现有 relay、全局 OpenCode 配置或系统设置。
+- 我们**借用** Windows-MCP（CursorTouch/Windows-MCP，MIT，参考基线 `windows-mcp 0.9.1`）的工具语义与部分实现，但**不是它的 fork、补丁或官方项目**。上游更新只作为参考来源选择性同步，由本项目自己的代码吸收。
+- 新 MCP 在导入与运行时不得依赖已安装的 `windows_mcp` 包，必须能在自己的 `.venv` 中独立运行。
+- 任何从上游移植/改编的代码，必须：记录来源版本与文件、放入本包命名空间、保留 MIT 版权声明；来源与许可证记录在 `third_party/windows-mcp/` 与根目录 `THIRD_PARTY_NOTICES.md`。
+
+## 公开推送项目约定
+
+本项目按**公开仓库**标准维护，所有进入 Git 的内容都视为公开可读：
+
+- 禁止提交本机绝对路径（如 `C:\Users\<name>`、`D:\...`）、个人用户名/邮箱、私有目录与 relay 名称、访问 token、会话日志、截图或 `.runtime/` 运行产物；
+- 文档与代码示例中的路径一律使用相对路径、`~` 或通用占位符；
+- 保持对外名称一致：`IsolCUA` / `isolcua-mcp` / MCP server 名 `isolcua`；MCP 配置示例保持项目级，不引导用户全局部署；
+- 保留根目录 `LICENSE`（MIT）、`THIRD_PARTY_NOTICES.md`、`third_party/windows-mcp/LICENSE.md` 与借用台账；修改借鉴范围时必须同步更新署名；
+- 提交前必须完成脱敏检查（`git grep` 不得命中本机路径/私有名称）、`uv run pytest -q` 与 `uv build` 检查；
+- 公开 Git 历史必须保持干净（当前公开起始提交为清理后的单个提交；本地备份分支不推送）。
+
+## 产品目标与边界
+
+- 目标：让 AI 在**独立的隐藏 Win32 桌面**（`CreateDesktop`）内操作，不影响用户的鼠标、键盘、前台焦点与屏幕画面；用户通过独立的 PySide6 原生监控窗口与系统托盘查看 AI 屏幕、批准控制申请、接管操作、切换预览分辨率并关闭整个虚拟桌面。
+- 两条强制验收：
+  1. **不影响用户使用**：隐藏桌面 worker 中禁止调用 `SetCursorPos`、`mouse_event`、`keybd_event`、`SendInput`、`BitBlt(GetDC(NULL))` 等依赖输入桌面/活动桌面的原语。
+  2. **可预览 AI 屏幕**：预览由隐藏桌面内逐窗 `PrintWindow` 等合成帧提供，不向用户默认桌面注入输入。
+- **绝不静默回退**：不支持的应用/操作（GPU 直绘、部分 WPF、Store/UWP、需要真实指针/输入法的控件等）必须显式返回错误，不允许退回用户默认桌面执行。
+- 隐藏桌面不是安全沙盒：同一账号、同一文件系统与网络；文档中不得把它描述为沙盒。
+- 已验证环境：Windows 11 家庭版 Build 26200.9168（无 child session / RDP 宿主）；不要规划依赖 Pro/Enterprise 或虚拟机的路线。
+
+## 工程约定
+
+- Python `>=3.14`，用 `uv` 管理环境与锁文件（`uv.lock` 提交），源码布局 `src/windows_mcp_isolated/`。
+- 常用命令（项目 `.venv` 内，不全局安装）：
+  - `uv sync` — 安装依赖
+  - `uv run isolcua-mcp serve` — 启动 MCP（stdio，默认开启本地预览）
+  - `uv run isolcua-mcp doctor --probe` — 隐藏桌面探针（写 `.runtime/probe.png`）
+  - `uv run pytest -q` — 运行全部单元/集成测试
+  - `uv build` — 构建 sdist/wheel（检查许可证声明是否打入包内）
+- 当前状态：核心能力与**单一来源渲染**已实现（16 个工具、PySide6 原生监控窗口/托盘、按需完整屏幕预览、默认 1080p 档位、AI 逻辑指针、Windows-MCP 式控制申请/自动允许/人工接管、独立采集子进程 + 单一来源 `PrintWindow` 合成、失败沿用上一张有效位图并标注降级、CDP 仅用于输入/DOM 快照/导航、81 项测试）；项目仍在构建中。
+- 预览约定：仅当预览查看者（原生监控窗口或调试预览页）可见且在线时渲染；**实际帧率 = 隐藏桌面渲染速度**，无最低帧率保底、不复用旧帧（`WMIS_PREVIEW_MIN_FPS` 已废弃，仅保留解析），目标 `WMIS_PREVIEW_FPS` 可配置 1–10（默认 2，项目 `opencode.json` 设为 10）；预览永远是完整虚拟屏（非单窗口），默认 1080p（1080p/720p/480p 可切换）；**每个像素只来自窗口自己的 `PrintWindow` 位图**（无 CDP 叠加层、无内容接受启发式）；控制权默认属于用户，AI 必须经 `IsolationControl(action='request_control')` 申请，用户可允许/拒绝，倒计时（默认 10 秒）结束且用户未拒绝/未操作桌面时自动允许 AI 接管，AI 控制无租约超时，人工接管后需重新申请；原生窗口默认只显示画面、固定宽度信息区（帧率 · 新画面 / 画面未更新 / 降级窗口）与工具，调试信息/日志默认隐藏。
+- MCP 框架为 FastMCP 4.x；工具名与 schema 尽量对齐 Windows-MCP（如 `Screenshot`、`Snapshot`、`Click`、`Type`、`WaitFor`），便于复用既有提示词与工作流。
+- 工具注解要诚实：只读工具标 `readOnlyHint=True`；未实现能力必须返回明确状态或错误，不得伪造成功。
+- 预览与门控只绑定 `127.0.0.1`；运行时产物放 `.runtime/`（已忽略），不要提交密钥、日志或临时帧。
+
+## 文档索引
+
+- `README.md` — 公开项目概览、快速开始、配置与限制
+- `CONTRIBUTING.md` — 开发环境、测试与提交规范
+- `SECURITY.md` — 安全问题报告与边界说明
+- `LICENSE` / `THIRD_PARTY_NOTICES.md` — 本项目 MIT 许可与第三方声明
+- `docs/feasibility-analysis.md` — 调研与可行性分析（历史依据，已脱敏）
+- `docs/implementation-plan.md` — 实施方案与里程碑
+- `third_party/` — 上游来源、许可证与借用记录

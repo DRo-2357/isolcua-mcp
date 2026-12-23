@@ -1,0 +1,1374 @@
+"""PySide6 native monitor window + system tray for the isolated desktop."""
+
+from __future__ import annotations
+
+import logging
+import math
+import threading
+import time
+from collections import deque
+from typing import Any
+
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QAction,
+    QBrush,
+    QCloseEvent,
+    QColor,
+    QHideEvent,
+    QIcon,
+    QImage,
+    QInputMethodEvent,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QShowEvent,
+    QWheelEvent,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QSizeGrip,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+from windows_mcp_isolated.monitor.client import PreviewClient
+
+logger = logging.getLogger("wmis.monitor")
+
+# Frames are never reused any more: after this many seconds without a new frame the
+# toolbar says so, instead of leaving the window looking frozen.
+STALE_PICTURE_SECONDS = 2.0
+
+SPECIAL_KEYS: dict[int, str] = {
+    Qt.Key.Key_Return: "Enter",
+    Qt.Key.Key_Enter: "Enter",
+    Qt.Key.Key_Tab: "Tab",
+    Qt.Key.Key_Escape: "Escape",
+    Qt.Key.Key_Backspace: "Backspace",
+    Qt.Key.Key_Delete: "Delete",
+    Qt.Key.Key_Left: "ArrowLeft",
+    Qt.Key.Key_Right: "ArrowRight",
+    Qt.Key.Key_Up: "ArrowUp",
+    Qt.Key.Key_Down: "ArrowDown",
+    Qt.Key.Key_Home: "Home",
+    Qt.Key.Key_End: "End",
+    Qt.Key.Key_PageUp: "PageUp",
+    Qt.Key.Key_PageDown: "PageDown",
+    Qt.Key.Key_Insert: "Insert",
+    **{getattr(Qt.Key, f"Key_F{i}"): f"F{i}" for i in range(1, 13)},
+}
+
+
+def _make_icon(color: str) -> QIcon:
+    pix = QPixmap(64, 64)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(QPen(QColor("#0b1018"), 3))
+    painter.setBrush(QBrush(QColor(color)))
+    painter.drawEllipse(5, 5, 54, 54)
+    painter.setPen(QPen(QColor("#ffffff"), 4))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawRoundedRect(15, 17, 34, 23, 3, 3)
+    painter.drawLine(23, 47, 41, 47)
+    painter.end()
+    return QIcon(pix)
+
+
+class FrameDecoder(QObject):
+    """Decodes JPEG frames off the GUI thread and keeps only the newest one.
+
+    Decoding a 1728x1080 JPEG on the GUI thread used to make the window fall
+    behind whenever frames arrived faster than they could be painted; the Qt
+    signal queue then grew without bound and the picture lagged further and
+    further behind the hidden desktop.
+    """
+
+    decoded = Signal(dict, object)
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._lock = threading.Lock()
+        self._latest: tuple[dict[str, Any], bytes] | None = None
+        self._event = threading.Event()
+        self._stop = threading.Event()
+        self._dropped = 0
+        self._decoded = 0
+        self._thread = threading.Thread(target=self._run, name="wmis-monitor-decode", daemon=True)
+        self._thread.start()
+
+    def submit(self, meta: dict[str, Any], data: bytes) -> None:
+        with self._lock:
+            if self._latest is not None:
+                self._dropped += 1
+            self._latest = (dict(meta or {}), data)
+        self._event.set()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            if not self._event.wait(0.2):
+                continue
+            self._event.clear()
+            with self._lock:
+                item, self._latest = self._latest, None
+            if item is None:
+                continue
+            meta, data = item
+            try:
+                image = QImage.fromData(data, "JPEG")
+            except Exception:
+                continue
+            if image.isNull():
+                continue
+            self._decoded += 1
+            self.decoded.emit(meta, image)
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {"decoded": self._decoded, "dropped": self._dropped}
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._event.set()
+
+
+class VideoWidget(QWidget):
+    """Displays decoded frames, the AI logical pointer overlay, and routes takeover input."""
+
+    input_message = Signal(dict)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
+        self.setMinimumSize(640, 360)
+        self._pixmap: QPixmap | None = None
+        self._frame_size = QSize()
+        self._meta: dict[str, Any] = {}
+        self._pointer: dict[str, Any] = {}
+        self._degraded_rects: list[tuple[float, float, float, float]] = []
+        self._user_control = False
+        self._show_ai_pointer = True
+        self._mouse_down = False
+        self._button = "left"
+        self._buttons = 0
+        self._click_count = 1
+        self._last_move = 0.0
+        self._last_press_seq = 0
+        self._ripple_started = 0.0
+        self._ripple_timer = QTimer(self)
+        self._ripple_timer.setInterval(33)
+        self._ripple_timer.timeout.connect(self._on_ripple_tick)
+
+        self._toast = QLabel(self)
+        self._toast.setStyleSheet(
+            "background: rgba(17,24,39,235); color:#f9fafb; border:1px solid #374151; "
+            "border-radius:8px; padding:8px 14px; font-size:13px;"
+        )
+        self._toast.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._toast.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._toast.hide()
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._toast.hide)
+
+        self._diag_label = QLabel(self)
+        self._diag_label.setStyleSheet(
+            "background: rgba(0,0,0,180); color:#a7f3d0; border:1px solid #334155; "
+            "border-radius:4px; padding:4px 8px; font-family:Consolas,monospace; font-size:11px;"
+        )
+        self._diag_label.move(10, 10)
+        self._diag_label.hide()
+
+    # ------------------------------------------------------------------ UI helpers
+    def show_message(self, text: str, duration_ms: int = 3200) -> None:
+        self._toast.setText(text)
+        self._toast.adjustSize()
+        self._position_overlay(self._toast)
+        self._toast.show()
+        self._toast.raise_()
+        self._toast_timer.start(duration_ms)
+
+    def _position_overlay(self, label: QLabel) -> None:
+        label.adjustSize()
+        x = max(8, (self.width() - label.width()) // 2)
+        y = max(8, self.height() - label.height() - 22)
+        label.move(x, y)
+
+    def set_diag_visible(self, visible: bool) -> None:
+        self._diag_label.setVisible(bool(visible))
+
+    def set_diag_text(self, text: str) -> None:
+        self._diag_label.setText(text)
+        self._diag_label.adjustSize()
+
+    def set_control_state(self, user_control: bool, show_ai_pointer: bool) -> None:
+        changed = user_control != self._user_control
+        self._user_control = bool(user_control)
+        self._show_ai_pointer = bool(show_ai_pointer)
+        if changed:
+            if self._user_control:
+                self.setCursor(Qt.CursorShape.CrossCursor)
+            else:
+                self.unsetCursor()
+                self._mouse_down = False
+        self.update()
+
+    def content_rect(self) -> QRectF:
+        w, h = float(self.width()), float(self.height())
+        if self._frame_size.width() <= 0 or self._frame_size.height() <= 0:
+            return QRectF(0.0, 0.0, w, h)
+        fw, fh = float(self._frame_size.width()), float(self._frame_size.height())
+        scale = min(w / fw, h / fh)
+        tw, th = fw * scale, fh * scale
+        return QRectF((w - tw) / 2.0, (h - th) / 2.0, tw, th)
+
+    def set_frame(self, meta: dict[str, Any], jpeg: bytes) -> None:
+        """Decode and show one frame (synchronous; used by tests and as a fallback)."""
+        image = QImage.fromData(jpeg, "JPEG")
+        if image.isNull():
+            return
+        self.set_image(meta, image)
+
+    def set_image(self, meta: dict[str, Any], image: QImage) -> None:
+        """Show an already decoded frame; must run on the GUI thread."""
+        if image is None or image.isNull():
+            return
+        self._pixmap = QPixmap.fromImage(image)
+        self._frame_size = image.size()
+        self._meta = dict(meta or {})
+        self._apply_pointer_state()
+        self.update()
+
+    def set_degraded(self, meta: dict[str, Any], hwnds: set[int]) -> None:
+        """Mark windows whose picture is the last valid bitmap (capture failed / quarantined)."""
+        rects: list[tuple[float, float, float, float]] = []
+        if hwnds:
+            capture_w = float(meta.get("capture_width") or 0)
+            capture_h = float(meta.get("capture_height") or 0)
+            origin_x = float(meta.get("origin_x") or 0)
+            origin_y = float(meta.get("origin_y") or 0)
+            if capture_w > 0 and capture_h > 0:
+                for window in meta.get("windows") or []:
+                    try:
+                        hwnd = int(window.get("hwnd") or 0)
+                    except Exception:
+                        continue
+                    if hwnd not in hwnds:
+                        continue
+                    rect = window.get("rect") or {}
+                    left = (float(rect.get("left", 0)) - origin_x) / capture_w
+                    top = (float(rect.get("top", 0)) - origin_y) / capture_h
+                    right = (float(rect.get("right", 0)) - origin_x) / capture_w
+                    bottom = (float(rect.get("bottom", 0)) - origin_y) / capture_h
+                    rects.append((max(0.0, left), max(0.0, top), min(1.0, right), min(1.0, bottom)))
+        if rects != self._degraded_rects:
+            self._degraded_rects = rects
+            self.update()
+
+    def _apply_pointer_state(self) -> None:
+        pointer = self._meta.get("pointer")
+        if isinstance(pointer, dict):
+            self._pointer = pointer
+            press_seq = int(pointer.get("press_seq") or 0)
+            if press_seq != self._last_press_seq:
+                self._last_press_seq = press_seq
+                self._ripple_started = time.time()
+                self._ripple_timer.start()
+
+    def _on_ripple_tick(self) -> None:
+        if time.time() - self._ripple_started > 0.55:
+            self._ripple_timer.stop()
+        self.update()
+
+    def paintEvent(self, event: QEvent) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.fillRect(self.rect(), QColor("#070b12"))
+        target = self.content_rect()
+        if self._pixmap is not None and not self._pixmap.isNull():
+            painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
+        else:
+            painter.setPen(QColor("#64748b"))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "等待虚拟桌面画面…")
+
+        for nx0, ny0, nx1, ny1 in self._degraded_rects:
+            box = QRectF(
+                target.left() + nx0 * target.width(),
+                target.top() + ny0 * target.height(),
+                (nx1 - nx0) * target.width(),
+                (ny1 - ny0) * target.height(),
+            )
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#f59e0b"), 2.0, Qt.PenStyle.DashLine))
+            painter.drawRect(box)
+            painter.setPen(QColor("#f59e0b"))
+            painter.drawText(
+                box.adjusted(6, 4, 0, 0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+                "画面降级（沿用上一张有效画面）",
+            )
+
+        if self._show_ai_pointer and not self._user_control:
+            self._paint_ai_pointer(painter, target)
+        painter.end()
+
+    def _paint_ai_pointer(self, painter: QPainter, target: QRectF) -> None:
+        pointer = self._pointer
+        if not pointer or not pointer.get("visible"):
+            return
+        cw = float(self._meta.get("capture_width") or 0)
+        ch = float(self._meta.get("capture_height") or 0)
+        if cw <= 0 or ch <= 0:
+            return
+        ox = float(self._meta.get("origin_x") or 0)
+        oy = float(self._meta.get("origin_y") or 0)
+        nx = (float(pointer.get("x") or 0) - ox) / cw
+        ny = (float(pointer.get("y") or 0) - oy) / ch
+        nx = max(0.0, min(1.0, nx))
+        ny = max(0.0, min(1.0, ny))
+        x = target.left() + nx * target.width()
+        y = target.top() + ny * target.height()
+
+        # Short click ripple so discrete clicks are visible even at 10 fps.
+        press_ts = float(pointer.get("press_ts") or 0.0)
+        age = time.time() - press_ts
+        if 0.0 <= age < 0.55:
+            progress = age / 0.55
+            radius = 7.0 + progress * 28.0
+            alpha = int(210 * (1.0 - progress))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(255, 180, 60, alpha), 2.6))
+            painter.drawEllipse(QPointF(x, y), radius, radius)
+
+        path = QPainterPath()
+        path.moveTo(x, y)
+        path.lineTo(x, y + 21.0)
+        path.lineTo(x + 5.4, y + 16.0)
+        path.lineTo(x + 9.1, y + 24.0)
+        path.lineTo(x + 12.5, y + 22.4)
+        path.lineTo(x + 8.9, y + 14.8)
+        path.lineTo(x + 15.8, y + 14.6)
+        path.closeSubpath()
+        painter.setPen(QPen(QColor("#0b1018"), 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.setBrush(QBrush(QColor("#ffd166")))
+        painter.drawPath(path)
+
+        # Small "AI" badge attached to the pointer.
+        badge_x = x + 16.0
+        badge_y = y + 19.0
+        badge_w, badge_h = 22.0, 15.0
+        if badge_x + badge_w > target.right() - 2:
+            badge_x = x - badge_w - 4.0
+        if badge_y + badge_h > target.bottom() - 2:
+            badge_y = y - badge_h - 4.0
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(QColor(11, 16, 24, 205)))
+        painter.drawRoundedRect(QRectF(badge_x, badge_y, badge_w, badge_h), 4.0, 4.0)
+        font = painter.font()
+        font.setPixelSize(10)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor("#ffd166"))
+        painter.drawText(QRectF(badge_x, badge_y, badge_w, badge_h), Qt.AlignmentFlag.AlignCenter, "AI")
+
+    # ------------------------------------------------------------------ Qt events
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._position_overlay(self._toast)
+
+    def _normalized(self, pos: QPointF) -> tuple[float, float]:
+        target = self.content_rect()
+        nx = (pos.x() - target.left()) / max(1.0, target.width())
+        ny = (pos.y() - target.top()) / max(1.0, target.height())
+        return max(0.0, min(1.0, nx)), max(0.0, min(1.0, ny))
+
+    @staticmethod
+    def _button_name(button: Qt.MouseButton) -> str:
+        if button == Qt.MouseButton.RightButton:
+            return "right"
+        if button == Qt.MouseButton.MiddleButton:
+            return "middle"
+        return "left"
+
+    @staticmethod
+    def _button_mask(buttons: Qt.MouseButton) -> int:
+        mask = 0
+        if buttons & Qt.MouseButton.LeftButton:
+            mask |= 1
+        if buttons & Qt.MouseButton.RightButton:
+            mask |= 2
+        if buttons & Qt.MouseButton.MiddleButton:
+            mask |= 4
+        return mask
+
+    @staticmethod
+    def _modifier_names(mods: Qt.KeyboardModifier) -> list[str]:
+        result: list[str] = []
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            result.append("ctrl")
+        if mods & Qt.KeyboardModifier.AltModifier:
+            result.append("alt")
+        if mods & Qt.KeyboardModifier.ShiftModifier:
+            result.append("shift")
+        if mods & Qt.KeyboardModifier.MetaModifier:
+            result.append("meta")
+        return result
+
+    def _send_pointer(
+        self,
+        event_name: str,
+        pos: QPointF,
+        *,
+        button: str = "left",
+        buttons: int = 0,
+        clicks: int = 1,
+        modifiers: list[str] | None = None,
+    ) -> bool:
+        if not self._user_control:
+            return False
+        nx, ny = self._normalized(pos)
+        self.input_message.emit(
+            {
+                "type": "input",
+                "action": "pointer",
+                "event": event_name,
+                "nx": round(nx, 5),
+                "ny": round(ny, 5),
+                "button": button,
+                "buttons": int(buttons),
+                "clicks": int(clicks),
+                "modifiers": modifiers or [],
+            }
+        )
+        return True
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        if not self._user_control:
+            event.accept()
+            return
+        self._mouse_down = True
+        self._button = self._button_name(event.button())
+        self._buttons = self._button_mask(event.buttons())
+        self._click_count = 1
+        self._send_pointer(
+            "down",
+            event.position(),
+            button=self._button,
+            buttons=self._buttons,
+            clicks=1,
+            modifiers=self._modifier_names(event.modifiers()),
+        )
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if not self._user_control:
+            event.accept()
+            return
+        self._mouse_down = True
+        self._button = self._button_name(event.button())
+        self._buttons = self._button_mask(event.buttons())
+        self._click_count = 2
+        self._send_pointer(
+            "down",
+            event.position(),
+            button=self._button,
+            buttons=self._buttons,
+            clicks=2,
+            modifiers=self._modifier_names(event.modifiers()),
+        )
+        event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if not self._user_control:
+            return
+        now = time.monotonic()
+        if self._mouse_down:
+            if now - self._last_move < 0.016:
+                return
+            self._last_move = now
+            self._send_pointer(
+                "move",
+                event.position(),
+                button=self._button,
+                buttons=self._button_mask(event.buttons()),
+                clicks=self._click_count,
+                modifiers=self._modifier_names(event.modifiers()),
+            )
+        elif now - self._last_move > 0.05:
+            self._last_move = now
+            self._send_pointer(
+                "move",
+                event.position(),
+                button=self._button_name(event.button()),
+                buttons=0,
+                modifiers=self._modifier_names(event.modifiers()),
+            )
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if not self._user_control or not self._mouse_down:
+            return
+        self._mouse_down = False
+        self._send_pointer(
+            "up",
+            event.position(),
+            button=self._button,
+            buttons=0,
+            clicks=self._click_count,
+            modifiers=self._modifier_names(event.modifiers()),
+        )
+        self._click_count = 1
+        event.accept()
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        if not self._user_control:
+            event.ignore()
+            return
+        nx, ny = self._normalized(event.position())
+        delta = event.angleDelta()
+        dx = float(delta.x())
+        dy = float(-delta.y())
+        if dx or dy:
+            self.input_message.emit(
+                {"type": "input", "action": "wheel", "nx": round(nx, 5), "ny": round(ny, 5), "dx": dx, "dy": dy}
+            )
+        event.accept()
+
+    def _key_name(self, event: QKeyEvent) -> str:
+        key = event.key()
+        if Qt.Key.Key_A <= key <= Qt.Key.Key_Z:
+            return chr(key).lower()
+        if Qt.Key.Key_0 <= key <= Qt.Key.Key_9:
+            return chr(key)
+        text = event.text()
+        if text and text.isprintable():
+            return text
+        return ""
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if not self._user_control:
+            event.accept()
+            return
+        mods = event.modifiers()
+        mod_list = self._modifier_names(mods)
+        special = SPECIAL_KEYS.get(int(event.key()))
+        ctrl_like = bool(
+            mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier)
+        )
+        if special or ctrl_like:
+            key_name = special or self._key_name(event)
+            if key_name:
+                self.input_message.emit(
+                    {
+                        "type": "input",
+                        "action": "key",
+                        "event": "down",
+                        "key": key_name,
+                        "code": "",
+                        "modifiers": mod_list,
+                        "repeat": event.isAutoRepeat(),
+                    }
+                )
+            event.accept()
+            return
+        text = event.text()
+        if text and text.isprintable():
+            self.input_message.emit({"type": "input", "action": "text", "text": text})
+        event.accept()
+
+    def keyReleaseEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if not self._user_control:
+            event.accept()
+            return
+        mods = event.modifiers()
+        special = SPECIAL_KEYS.get(int(event.key()))
+        ctrl_like = bool(
+            mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier)
+        )
+        if (special or ctrl_like) and not event.isAutoRepeat():
+            key_name = special or self._key_name(event)
+            if key_name:
+                self.input_message.emit(
+                    {
+                        "type": "input",
+                        "action": "key",
+                        "event": "up",
+                        "key": key_name,
+                        "code": "",
+                        "modifiers": self._modifier_names(mods),
+                    }
+                )
+        event.accept()
+
+    def inputMethodEvent(self, event: QInputMethodEvent) -> None:  # noqa: N802
+        if self._user_control:
+            text = event.commitString()
+            if text:
+                self.input_message.emit({"type": "input", "action": "text", "text": text})
+        event.accept()
+
+    def inputMethodQuery(self, query: Qt.InputMethodQuery):  # noqa: N802
+        if query == Qt.InputMethodQuery.ImEnabled:
+            return True
+        return super().inputMethodQuery(query)
+
+
+class ElidedStatusLabel(QLabel):
+    """Status label that can shrink to its minimum width and elides long text.
+
+    The toolbar has a fixed-width info cluster; when a pending request plus stale or
+    degraded hints leave little room, this label gives up space instead of forcing
+    neighboring fixed-width widgets to overlap.
+    """
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        hint = super().minimumSizeHint()
+        return QSize(40, hint.height())
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        metrics = self.fontMetrics()
+        rect = self.contentsRect()
+        text = metrics.elidedText(self.text(), Qt.TextElideMode.ElideRight, rect.width())
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        painter.setFont(self.font())
+        painter.drawText(rect, int(self.alignment() | Qt.AlignmentFlag.AlignVCenter), text)
+        painter.end()
+
+
+class MonitorWindow(QMainWindow):
+    def __init__(self, client: PreviewClient, *, debug: bool = False, runtime_dir: str | None = None) -> None:
+        super().__init__()
+        self.client = client
+        self.debug = bool(debug)
+        self.runtime_dir = runtime_dir
+        self._status: dict[str, Any] = {}
+        self._connected = False
+        self._quitting = False
+        self._viewer_active = False
+        self._hidden_notice_shown = False
+        self._owner = "user"
+        self._pending: dict[str, Any] | None = None
+        self._pending_deadline: float | None = None
+        self._resolution = "1080p"
+        self._tray_color = ""
+        self._updating_ui = False
+        self._last_frame_meta: dict[str, Any] = {}
+        self._frame_times: deque[float] = deque(maxlen=240)
+        self._picture_times: deque[float] = deque(maxlen=240)
+        self._degraded_hwnds: set[int] = set()
+        self._info_widths_applied = False
+        self._last_fresh_seq: Any = None
+        self._last_fresh_at: float = 0.0
+        self._last_decoded_seq: Any = None
+        self._window_signature: tuple[Any, ...] = ()
+        self._selected_window_hwnd: int = 0
+        self._decoder: FrameDecoder | None = FrameDecoder(self)
+        if self._decoder is not None:
+            self._decoder.decoded.connect(self._on_decoded)
+
+        self.setWindowTitle("IsolCUA 隔离桌面监控")
+        self.resize(1180, 800)
+        self.setMinimumSize(820, 560)
+        self.setStyleSheet(
+            """
+            QMainWindow { background:#0b1018; }
+            QFrame#toolbar { background:#111827; border-bottom:1px solid #1f2937; }
+            QLabel { color:#e5e7eb; font-size:13px; }
+            QLabel#statusLabel { font-weight:600; }
+            QLabel#fpsLabel { color:#9ca3af; font-size:12px; }
+            QPushButton { background:#1f2937; color:#e5e7eb; border:1px solid #374151; border-radius:6px; padding:6px 12px; font-size:13px; }
+            QPushButton:hover { background:#273449; }
+            QPushButton:pressed { background:#334155; }
+            QPushButton:disabled { color:#6b7280; background:#151b26; border-color:#263041; }
+            QPushButton#primary { background:#2563eb; border-color:#3b82f6; color:#ffffff; font-weight:600; }
+            QPushButton#primary:hover { background:#1d4ed8; }
+            QPushButton#danger { background:#3b1d24; border-color:#7f1d1d; color:#fecaca; }
+            QPushButton#danger:hover { background:#5b1f2a; }
+            QComboBox { background:#1f2937; color:#e5e7eb; border:1px solid #374151; border-radius:6px; padding:5px 10px; min-width:78px; font-size:13px; }
+            QComboBox QAbstractItemView { background:#111827; color:#e5e7eb; selection-background-color:#2563eb; }
+            """
+        )
+        central = QWidget(self)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        toolbar = QFrame(central)
+        toolbar.setObjectName("toolbar")
+        bar = QHBoxLayout(toolbar)
+        bar.setContentsMargins(12, 8, 12, 8)
+        bar.setSpacing(8)
+
+        # Status and approval stay on the left; the FPS info cluster lives on the right
+        # next to the other controls, with fixed widths so changing digits never move
+        # anything else on the toolbar.
+        self.dot = QLabel("●", toolbar)
+        self.dot.setFixedWidth(16)
+        self.dot.setStyleSheet("font-size:15px; color:#6b7280;")
+        bar.addWidget(self.dot)
+
+        self.status_label = ElidedStatusLabel("正在连接虚拟桌面…", toolbar)
+        self.status_label.setObjectName("statusLabel")
+        bar.addWidget(self.status_label)
+
+        self.allow_btn = QPushButton("允许", toolbar)
+        self.allow_btn.setObjectName("primary")
+        self.allow_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.allow_btn.clicked.connect(self._on_allow)
+        bar.addWidget(self.allow_btn)
+
+        self.deny_btn = QPushButton("拒绝", toolbar)
+        self.deny_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.deny_btn.clicked.connect(self._on_deny)
+        bar.addWidget(self.deny_btn)
+
+        bar.addStretch(1)
+
+        self.window_label = QLabel("窗口", toolbar)
+        self.window_label.setToolTip("虚拟桌面中的窗口：选择即可切换并把最小化的窗口还原到前台")
+        bar.addWidget(self.window_label)
+
+        self.window_combo = QComboBox(toolbar)
+        self.window_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # Fixed width: a long window title must not resize the toolbar.
+        self.window_combo.setFixedWidth(200)
+        self.window_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.window_combo.setToolTip("虚拟桌面中的窗口：选择即可切换并把最小化的窗口还原到前台")
+        self.window_combo.activated.connect(self._on_window_activated)
+        self.window_combo.addItem("窗口", 0)
+        bar.addWidget(self.window_combo)
+
+        self.fps_label = QLabel("", toolbar)
+        self.fps_label.setObjectName("fpsLabel")
+        self.fps_label.setToolTip("帧率：最近 1 秒收到的帧数；新画面：其中画面真正发生变化的帧数")
+        bar.addWidget(self.fps_label)
+
+        self.stale_label = QLabel("", toolbar)
+        self.stale_label.setObjectName("fpsLabel")
+        self.stale_label.setToolTip("超过 2 秒没有收到新帧时显示（渲染卡住或画面静止）")
+        self.stale_label.setVisible(False)
+        bar.addWidget(self.stale_label)
+
+        self.degraded_label = QLabel("", toolbar)
+        self.degraded_label.setObjectName("fpsLabel")
+        self.degraded_label.setToolTip("采集失败或被隔离、沿用上一张有效画面的窗口数量（画面中有橙色描边）")
+        self.degraded_label.setVisible(False)
+        bar.addWidget(self.degraded_label)
+
+        self.takeover_btn = QPushButton("接管控制", toolbar)
+        self.takeover_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.takeover_btn.clicked.connect(self._on_takeover)
+        bar.addWidget(self.takeover_btn)
+
+        self.resolution_combo = QComboBox(toolbar)
+        self.resolution_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.resolution_combo.setToolTip("预览分辨率（默认 1080p，可选择更低档位）")
+        for name, label in (("1080p", "1080p"), ("720p", "720p"), ("480p", "480p")):
+            self.resolution_combo.addItem(label, name)
+        self.resolution_combo.currentIndexChanged.connect(self._on_resolution_changed)
+        bar.addWidget(self.resolution_combo)
+
+        self.diag_btn: QPushButton | None = None
+        if self.debug:
+            self.diag_btn = QPushButton("诊断", toolbar)
+            self.diag_btn.setCheckable(True)
+            self.diag_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.diag_btn.toggled.connect(lambda checked: self.video.set_diag_visible(checked))
+            bar.addWidget(self.diag_btn)
+
+        self.close_btn = QPushButton("关闭虚拟桌面", toolbar)
+        self.close_btn.setObjectName("danger")
+        self.close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.close_btn.clicked.connect(self._on_close_desktop)
+        bar.addWidget(self.close_btn)
+
+        root.addWidget(toolbar)
+
+        video_frame = QFrame(central)
+        video_layout = QVBoxLayout(video_frame)
+        video_layout.setContentsMargins(10, 10, 10, 0)
+        self.video = VideoWidget(video_frame)
+        self.video.input_message.connect(self._on_input_message)
+        video_layout.addWidget(self.video, 1)
+        grip_row = QHBoxLayout()
+        grip_row.setContentsMargins(0, 0, 0, 0)
+        grip_row.addStretch(1)
+        grip = QSizeGrip(video_frame)
+        grip.setFixedSize(18, 18)
+        grip_row.addWidget(grip)
+        video_layout.addLayout(grip_row)
+        root.addWidget(video_frame, 1)
+        self.setCentralWidget(central)
+
+        # ---- System tray ----
+        self.tray = QSystemTrayIcon(self)
+        self.tray.setIcon(_make_icon("#6b7280"))
+        self._tray_color = "#6b7280"
+        self.tray.setToolTip("IsolCUA 隔离桌面监控")
+        self.tray_menu = QMenu(self)
+        self.tray_show_action = QAction("打开监控窗口", self)
+        self.tray_show_action.triggered.connect(self.show_monitor)
+        self.tray_menu.addAction(self.tray_show_action)
+        self.tray_menu.addSeparator()
+        self.tray_allow_action = QAction("允许 AI 控制", self)
+        self.tray_allow_action.triggered.connect(self._on_allow)
+        self.tray_menu.addAction(self.tray_allow_action)
+        self.tray_deny_action = QAction("拒绝 AI 请求", self)
+        self.tray_deny_action.triggered.connect(self._on_deny)
+        self.tray_menu.addAction(self.tray_deny_action)
+        self.tray_takeover_action = QAction("接管控制", self)
+        self.tray_takeover_action.triggered.connect(self._on_takeover)
+        self.tray_menu.addAction(self.tray_takeover_action)
+        self.resolution_menu = QMenu("预览分辨率", self)
+        self._resolution_actions: dict[str, QAction] = {}
+        for name in ("1080p", "720p", "480p"):
+            action = QAction(name, self)
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked=False, value=name: self._request_resolution(value))
+            self.resolution_menu.addAction(action)
+            self._resolution_actions[name] = action
+        self.tray_menu.addMenu(self.resolution_menu)
+        self.tray_menu.addSeparator()
+        self.tray_exit_action = QAction("退出", self)
+        self.tray_exit_action.triggered.connect(self._on_tray_exit)
+        self.tray_menu.addAction(self.tray_exit_action)
+        self.tray_menu.aboutToShow.connect(self._update_tray_menu)
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray.show()
+
+        # ---- Client signals ----
+        self.client.state_received.connect(self._on_state)
+        self.client.frame_received.connect(self._on_frame)
+        self.client.input_error.connect(self._on_input_error)
+        self.client.control_error.connect(self._on_input_error)
+        self.client.action_result.connect(self._on_action_result)
+        self.client.connection_changed.connect(self._on_connection_changed)
+
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(200)
+        self._tick_timer.timeout.connect(self._tick)
+        self._tick_timer.start()
+        self._update_controls()
+
+    # ------------------------------------------------------------------ helpers
+    def _finish_quit(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
+        self._tick_timer.stop()
+        if self._decoder is not None:
+            try:
+                self._decoder.stop()
+            except Exception:
+                pass
+        try:
+            self.client.close()
+        except Exception:
+            pass
+        try:
+            self.tray.hide()
+        except Exception:
+            pass
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def _set_tray_state(self, color: str, tooltip: str) -> None:
+        if color != self._tray_color:
+            self._tray_color = color
+            self.tray.setIcon(_make_icon(color))
+        self.tray.setToolTip(tooltip)
+
+    def _set_dot(self, color: str) -> None:
+        self.dot.setStyleSheet(f"font-size:15px; color:{color};")
+
+    def _remaining_text(self, deadline: float | None) -> str:
+        if deadline is None:
+            return ""
+        remaining = max(0.0, deadline - time.monotonic())
+        return f"{int(math.ceil(remaining))}s"
+
+    def _refresh_status_text(self) -> None:
+        if not self._connected and not self._status:
+            text = "正在连接虚拟桌面…"
+            self.status_label.setText(text)
+            self.status_label.setToolTip("")
+            self._set_dot("#6b7280")
+            self._set_tray_state("#6b7280", "隔离桌面 · 连接中")
+            return
+        state = str(self._status.get("state") or "idle")
+        if not self._connected:
+            self.status_label.setText("连接中断，正在重连…")
+            self.status_label.setToolTip("")
+            self._set_dot("#ef4444")
+            self._set_tray_state("#ef4444", "隔离桌面 · 连接中断")
+            return
+        tooltip = ""
+        if state in {"idle", "starting"}:
+            text = "正在启动虚拟桌面…"
+            color, tray_color = "#f59e0b", "#f59e0b"
+        elif state in {"stopped", "stopping"}:
+            text = "虚拟桌面已关闭"
+            color, tray_color = "#6b7280", "#6b7280"
+        elif state == "failed":
+            text = "虚拟桌面不可用"
+            color, tray_color = "#ef4444", "#ef4444"
+        elif self._owner == "ai":
+            text = "AI 控制中"
+            color, tray_color = "#f59e0b", "#f59e0b"
+        elif self._pending is not None:
+            reason = str(self._pending.get("reason") or "").strip()
+            countdown = self._remaining_text(self._pending_deadline)
+            if reason:
+                short = self.status_label.fontMetrics().elidedText(reason, Qt.TextElideMode.ElideRight, 280)
+                text = f"AI 申请控制：{short} · {countdown} 后自动允许"
+                tooltip = f"AI 申请控制：{reason}\n倒计时结束后将允许 AI 控制；点击“拒绝”或在画面中操作可保持你的控制。"
+            else:
+                text = f"AI 申请控制 · {countdown} 后自动允许"
+                tooltip = "倒计时结束后将允许 AI 控制；点击“拒绝”或在画面中操作可保持你的控制。"
+            color, tray_color = "#60a5fa", "#3b82f6"
+        elif state == "paused":
+            text = "虚拟桌面已暂停"
+            color, tray_color = "#94a3b8", "#94a3b8"
+        else:
+            text = "你在控制 · AI 未控制桌面" if self._status.get("control", {}).get("last_end_reason") in {"takeover", "released"} else "你在控制"
+            color, tray_color = "#34d399", "#10b981"
+        self.status_label.setText(text)
+        self.status_label.setToolTip(tooltip)
+        self._set_dot(color)
+        tray_text = "" if state not in {"running", "paused"} else text
+        self._set_tray_state(tray_color, f"IsolCUA 隔离桌面 · {tray_text}" if tray_text else "IsolCUA 隔离桌面监控")
+
+    def _update_controls(self) -> None:
+        state = str(self._status.get("state") or "idle")
+        running = state in {"running", "paused"}
+        pending_visible = self._pending is not None and self._owner != "ai" and running
+        self.allow_btn.setVisible(pending_visible)
+        self.deny_btn.setVisible(pending_visible)
+        self.takeover_btn.setVisible(self._owner == "ai" and running)
+        self.takeover_btn.setEnabled(running)
+        self.resolution_combo.setEnabled(running)
+        self.close_btn.setEnabled(running)
+        self.resolution_combo.blockSignals(True)
+        idx = self.resolution_combo.findData(self._resolution)
+        if idx >= 0:
+            self.resolution_combo.setCurrentIndex(idx)
+        self.resolution_combo.blockSignals(False)
+        has_window = self.window_combo.count() > 0 and bool(self.window_combo.itemData(0))
+        self.window_combo.setEnabled(running and self._owner == "user" and has_window)
+        self.window_label.setVisible(has_window)
+        for name, action in self._resolution_actions.items():
+            action.setChecked(name == self._resolution)
+            action.setEnabled(running)
+        self.video.set_control_state(
+            user_control=running and self._owner == "user",
+            show_ai_pointer=running and self._owner == "ai",
+        )
+
+    def _update_tray_menu(self) -> None:
+        pending = self._pending is not None and self._owner != "ai"
+        self.tray_allow_action.setVisible(pending)
+        self.tray_deny_action.setVisible(pending)
+        self.tray_takeover_action.setVisible(self._owner == "ai")
+        self.tray_allow_action.setEnabled(pending)
+        self.tray_deny_action.setEnabled(pending)
+
+    def _update_fps_label(self) -> None:
+        now = time.monotonic()
+        while self._frame_times and now - self._frame_times[0] > 1.0:
+            self._frame_times.popleft()
+        while self._picture_times and now - self._picture_times[0] > 1.0:
+            self._picture_times.popleft()
+        if not self._connected:
+            self.fps_label.setText("帧率 -- · 新画面 --")
+        else:
+            self.fps_label.setText(
+                f"帧率 {len(self._frame_times):.1f} · 新画面 {len(self._picture_times):.1f} fps"
+            )
+        # Frames are never reused: when the renderer produces nothing, the picture is
+        # simply held. Say so instead of looking frozen.
+        idle = now - self._last_fresh_at if self._last_fresh_at else None
+        stale_text = f"画面未更新 {int(idle)}s" if idle is not None and idle >= STALE_PICTURE_SECONDS else ""
+        self.stale_label.setText(stale_text)
+        self.stale_label.setVisible(bool(stale_text))
+        degraded_text = f"降级 {len(self._degraded_hwnds)} 窗口" if self._degraded_hwnds else ""
+        self.degraded_label.setText(degraded_text)
+        self.degraded_label.setVisible(bool(degraded_text))
+
+    def _apply_fixed_info_widths(self) -> None:
+        """Size the info labels once from the real (polished) font so text never resizes them."""
+        for label, sample in (
+            (self.fps_label, "帧率 00.0 · 新画面 00.0 fps"),
+            (self.stale_label, "画面未更新 000s"),
+            (self.degraded_label, "降级 00 窗口"),
+        ):
+            width = label.fontMetrics().horizontalAdvance(sample) + 16
+            label.setFixedWidth(width)
+
+    def _tick(self) -> None:
+        self._refresh_status_text()
+        self._update_fps_label()
+
+    # ------------------------------------------------------------------ state / frames
+    def _on_state(self, status: dict[str, Any]) -> None:
+        if not isinstance(status, dict) or self._quitting:
+            return
+        self._status = dict(status)
+        self._connected = True
+        control = status.get("control") or {}
+        self._owner = str(control.get("owner") or status.get("control_owner") or "user")
+        pending = control.get("pending_request")
+        self._pending = pending if isinstance(pending, dict) else None
+        if self._pending is not None and self._pending.get("remaining_seconds") is not None:
+            self._pending_deadline = time.monotonic() + max(0.0, float(self._pending["remaining_seconds"]))
+        else:
+            self._pending_deadline = None
+        settings = status.get("settings") or {}
+        preview = status.get("preview") or {}
+        resolution = str(preview.get("resolution") or settings.get("preview_resolution") or "1080p")
+        if resolution in {"1080p", "720p", "480p"}:
+            self._resolution = resolution
+        self._update_controls()
+        self._refresh_status_text()
+        self._update_fps_label()
+        state = str(status.get("state") or "")
+        if state in {"stopped", "failed"}:
+            QTimer.singleShot(250, self._finish_quit)
+
+    def _apply_window_list(self, windows: Any) -> None:
+        if not isinstance(windows, list):
+            return
+        entries: list[tuple[int, str, bool]] = []
+        for item in windows:
+            if not isinstance(item, dict):
+                continue
+            try:
+                hwnd = int(item.get("hwnd") or 0)
+            except Exception:
+                hwnd = 0
+            if not hwnd:
+                continue
+            title = str(item.get("title") or "").strip()
+            if not title:
+                title = str(item.get("process_name") or "").split("\\")[-1] or f"窗口 {hwnd}"
+            entries.append((hwnd, title, bool(item.get("minimized"))))
+        signature = tuple(entries)
+        if signature == self._window_signature:
+            return
+        self._window_signature = signature
+        selected_hwnd = self._selected_window_hwnd
+        self.window_combo.blockSignals(True)
+        self.window_combo.clear()
+        selected_index = -1
+        for index, (hwnd, title, minimized) in enumerate(entries):
+            short = title if len(title) <= 30 else title[:29] + "…"
+            label = f"{short}（已最小化）" if minimized else short
+            self.window_combo.addItem(label, hwnd)
+            self.window_combo.setItemData(index, title, Qt.ItemDataRole.ToolTipRole)
+            if hwnd == selected_hwnd:
+                selected_index = index
+        if selected_index < 0 and entries:
+            selected_index = 0
+            self._selected_window_hwnd = entries[0][0]
+        if selected_index >= 0:
+            self.window_combo.setCurrentIndex(selected_index)
+        self.window_combo.blockSignals(False)
+        state = str(self._status.get("state") or "idle")
+        running = state in {"running", "paused"}
+        self.window_combo.setEnabled(running and self._owner == "user" and bool(entries))
+        self.window_label.setVisible(bool(entries))
+
+    def _on_window_activated(self, index: int) -> None:
+        if index < 0:
+            return
+        hwnd = self.window_combo.itemData(index)
+        try:
+            hwnd_int = int(hwnd or 0)
+        except Exception:
+            hwnd_int = 0
+        if not hwnd_int:
+            return
+        if self._owner != "user":
+            self.video.show_message("请先接管控制，再切换窗口")
+            return
+        self._selected_window_hwnd = hwnd_int
+        self._on_input_message({"type": "input", "action": "window", "op": "activate", "hwnd": hwnd_int})
+        self.video.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _on_frame(self, meta: dict[str, Any], data: bytes) -> None:
+        if self._quitting:
+            return
+        meta = dict(meta or {})
+        if isinstance(meta.get("meta"), dict):
+            meta = dict(meta["meta"])
+        self._last_frame_meta = meta
+        self._apply_window_list(meta.get("windows"))
+        seq = meta.get("seq")
+        stale = bool(meta.get("stale"))
+        fresh = (not stale) and (seq is None or seq != self._last_fresh_seq)
+        if fresh:
+            if seq is not None:
+                self._last_fresh_seq = seq
+            now_mono = time.monotonic()
+            self._frame_times.append(now_mono)
+            self._last_fresh_at = now_mono
+            if not bool(meta.get("unchanged")):
+                self._picture_times.append(now_mono)
+        self._degraded_hwnds = {
+            int(item.get("hwnd") or 0) for item in (meta.get("degraded_windows") or []) if item.get("hwnd")
+        }
+        self.video.set_degraded(meta, self._degraded_hwnds)
+        self._update_fps_label()
+        # A repeated stale frame carries no new picture: skip decode and repaint entirely.
+        if not (stale and seq is not None and seq == self._last_decoded_seq):
+            self._last_decoded_seq = seq
+            if self._decoder is not None:
+                self._decoder.submit(self._last_frame_meta, data)
+            else:
+                self.video.set_frame(self._last_frame_meta, data)
+        if self.debug and self.diag_btn is not None and self.diag_btn.isChecked():
+            timings = self._last_frame_meta.get("timings_ms") or {}
+            pointer = self._last_frame_meta.get("pointer") or {}
+            self.video.set_diag_text(
+                f"seq={self._last_frame_meta.get('seq')} fps={float(self._last_frame_meta.get('fps_actual') or 0):.1f} "
+                f"size={self._last_frame_meta.get('width')}x{self._last_frame_meta.get('height')} "
+                f"stale={bool(self._last_frame_meta.get('stale'))} total_ms={timings.get('total')} "
+                f"pointer=({pointer.get('x')},{pointer.get('y')})"
+            )
+
+    def _on_decoded(self, meta: dict[str, Any], image: Any) -> None:
+        if self._quitting:
+            return
+        self.video.set_image(meta, image)
+
+    def _on_input_message(self, message: dict[str, Any]) -> None:
+        self.client.send_json(message)
+
+    def _on_input_error(self, code: str, message: str) -> None:
+        if self._quitting:
+            return
+        text = str(message or code or "操作失败")
+        if len(text) > 90:
+            text = text[:87] + "…"
+        self.video.show_message(text)
+
+    def _on_connection_changed(self, connected: bool, failures: int) -> None:
+        if self._quitting:
+            return
+        self._connected = bool(connected)
+        if connected:
+            self.client.set_viewer_active(self._viewer_active)
+        else:
+            if failures >= 8:
+                self._finish_quit()
+                return
+        self._update_controls()
+        self._refresh_status_text()
+
+    # ------------------------------------------------------------------ user actions
+    def _short_error(self, data: dict[str, Any]) -> str:
+        message = str(data.get("error") or data.get("message") or "操作失败")
+        if len(message) > 90:
+            message = message[:87] + "…"
+        return message
+
+    def _on_action_result(self, action: str, ok: bool, data: dict[str, Any]) -> None:
+        if self._quitting:
+            return
+        if not ok:
+            self.video.show_message(self._short_error(data))
+            if action == "stop":
+                self.close_btn.setEnabled(str(self._status.get("state") or "") in {"running", "paused"})
+                # If Exit was triggered from the tray while the window was hidden, surface
+                # the error instead of leaving only an invisible toast behind.
+                if not self.isVisible():
+                    self.show_monitor()
+            return
+        if action == "stop":
+            self._finish_quit()
+            return
+        if action in {"approve_control", "deny_control", "takeover", "set_resolution"}:
+            status = data.get("status")
+            if isinstance(status, dict):
+                self._on_state(status)
+            self.video.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _on_allow(self) -> None:
+        if self._pending is None:
+            return
+        self.client.post_control("approve_control", request_id=self._pending.get("id"), timeout=8.0)
+
+    def _on_deny(self) -> None:
+        if self._pending is None:
+            return
+        self.client.post_control("deny_control", request_id=self._pending.get("id"), timeout=8.0)
+
+    def _on_takeover(self) -> None:
+        if self._owner != "ai":
+            return
+        self.client.post_control("takeover", timeout=8.0)
+
+    def _on_resolution_changed(self, index: int) -> None:
+        if self._updating_ui:
+            return
+        value = self.resolution_combo.itemData(index)
+        if value:
+            self._request_resolution(str(value))
+
+    def _request_resolution(self, value: str) -> None:
+        if value == self._resolution:
+            self._update_controls()
+            return
+        self._resolution = value
+        self._update_controls()
+        self.client.post_control("set_resolution", resolution=value, timeout=8.0)
+
+    def _on_tray_exit(self, *_: Any) -> None:
+        """Tray Exit closes the whole virtual desktop, not just the tray icon."""
+        state = str(self._status.get("state") or "idle")
+        if state in {"running", "paused"}:
+            self._on_close_desktop(True)
+        else:
+            self._finish_quit()
+
+    def _on_close_desktop(self, from_tray: bool = False) -> None:
+        state = str(self._status.get("state") or "idle")
+        if state not in {"running", "paused"}:
+            return
+        # When the monitor window is hidden to the tray, a dialog parented to it may open
+        # behind other windows (or never become the foreground window). Use a top-level,
+        # always-on-top confirmation in that case so tray Exit is visibly the same
+        # full close flow as the in-window button.
+        window_visible = bool(self.isVisible() and not self.isMinimized())
+        box = QMessageBox(self if window_visible and not from_tray else None)
+        box.setWindowTitle("关闭虚拟桌面")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText("关闭虚拟桌面将结束其中运行的所有程序，并退出监控窗口和托盘。")
+        cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        confirm = box.addButton("关闭虚拟桌面", QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(cancel)
+        if not window_visible or from_tray:
+            box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+            QTimer.singleShot(0, lambda: self._bring_dialog_to_front(box))
+        box.exec()
+        if box.clickedButton() is not confirm:
+            return
+        self.close_btn.setEnabled(False)
+        self.video.show_message("正在关闭虚拟桌面…", 5000)
+        self.client.post_control("stop", timeout=30.0)
+
+    @staticmethod
+    def _bring_dialog_to_front(box: QMessageBox) -> None:
+        try:
+            box.raise_()
+            box.activateWindow()
+            MonitorWindow._force_hwnd_to_front(int(box.winId()))
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ window / tray
+    def _update_viewer_active(self) -> None:
+        active = bool(self.isVisible() and not self.isMinimized() and not self._quitting)
+        if active != self._viewer_active:
+            self._viewer_active = active
+            self.client.set_viewer_active(active)
+
+    @staticmethod
+    def _force_hwnd_to_front(hwnd: int) -> None:
+        try:
+            import ctypes
+            import sys
+
+            if sys.platform != "win32" or not hwnd:
+                return
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.SetWindowPos.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            user32.SetWindowPos.restype = ctypes.c_int
+            flags = 0x0001 | 0x0002 | 0x0040  # SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
+            user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, flags)  # HWND_TOPMOST
+            user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, flags)  # HWND_NOTOPMOST
+        except Exception:
+            pass
+
+    def _force_to_front(self) -> None:
+        """Bring the window above other apps even when Windows denies foreground activation."""
+        self._force_hwnd_to_front(int(self.winId()))
+
+    def show_monitor(self) -> None:
+        state = self.windowState()
+        minimized = self.isMinimized() or bool(state & Qt.WindowState.WindowMinimized)
+        if minimized:
+            # Clear the minimized flag explicitly; otherwise tray/taskbar activation on
+            # Windows can leave the window stuck in the iconic (invisible) state.
+            self.setWindowState(state & ~Qt.WindowState.WindowMinimized)
+            if self.isMinimized():
+                self.showNormal()
+        self.show()
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self._force_to_front()
+        self.video.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._update_viewer_active()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in {QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick}:
+            self.show_monitor()
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._info_widths_applied:
+            self._info_widths_applied = True
+            self._apply_fixed_info_widths()
+        self._update_viewer_active()
+
+    def hideEvent(self, event: QHideEvent) -> None:  # noqa: N802
+        super().hideEvent(event)
+        self._update_viewer_active()
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._update_viewer_active()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._quitting:
+            event.accept()
+            return
+        event.ignore()
+        self.hide()
+        self._update_viewer_active()
+        if not self._hidden_notice_shown:
+            self._hidden_notice_shown = True
+            try:
+                self.tray.showMessage("IsolCUA 隔离桌面监控仍在运行", "窗口已最小化到托盘，双击托盘图标可重新打开。", QSystemTrayIcon.MessageIcon.Information, 3000)
+            except Exception:
+                pass

@@ -1,0 +1,56 @@
+name: Bug report
+description: Report a reproducible bug in IsolCUA
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please avoid pasting tokens, preview URLs,
+        personal paths, logs, or screenshots without redaction.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What happened and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      placeholder: "e.g. 0.1.0 or commit hash"
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Windows version, Python version, uv version, GPU/desktop scale, apps involved
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs / error codes (redacted)
+      description: Remove tokens, preview URLs, usernames, and personal paths first.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I ran `uv run isolcua-mcp --version` and `uv run pytest -q` against the reported version.
+          required: false
+        - label: I removed tokens, personal paths, and private data from this report.
+          required: true

@@ -1,0 +1,246 @@
+# IsolCUA
+
+**AI Computer Use on an isolated hidden Windows desktop** — an independent
+open-source MCP server (`isolcua-mcp`).
+
+IsolCUA lets an AI agent operate applications inside a **hidden Win32 desktop**
+(`CreateDesktop`) without touching the user's default-desktop mouse, keyboard,
+foreground focus, or screen. A native **PySide6 monitor window / system tray**
+shows the AI desktop in real time, lets the user approve control requests, and
+supports manual takeover.
+
+> **Project status:** `0.1.0`, under active development. APIs, tools, and
+> behavior may change before a stable release.
+
+> **Relationship to Windows-MCP:** IsolCUA borrows tool semantics and selected
+> adapted code from [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)
+> (MIT, baseline `0.9.1`). It is an independent project — **not** a fork, patch,
+> or official edition of Windows-MCP. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Features
+
+- **Hidden desktop runtime:** controller/worker lifecycle, two unidirectional
+  named-pipe channels, independent frame channel, and Job Object cleanup.
+- **Native monitor window + tray:** opens automatically when the virtual
+  desktop starts; closing the window hides it to the tray. The window and the
+  tray "exit" action confirm before stopping the hidden desktop. Debug info is
+  hidden by default (`WMIS_MONITOR_DEBUG=1` enables diagnostics).
+- **On-demand full-screen preview:** rendering only runs while a viewer is
+  visible and connected. `WMIS_PREVIEW_FPS` accepts 1–10; the actual frame rate
+  is the hidden desktop's render speed (no frame reuse or minimum-FPS fallback).
+- **Resolution presets:** default `1080p` (16:10 virtual screen 2560×1600 →
+  1728×1080), switchable to `720p` (1152×720) or `480p` (768×480); always the
+  complete virtual screen, never a cropped single window.
+- **AI logical pointer:** when AI holds control, the monitor draws an AI pointer
+  and click ripple over the frame (client-side only; never written to screenshots).
+- **Control consent (Windows-MCP-style):** the user owns control by default.
+  AI requests control via `IsolationControl(action='request_control', reason=...)`;
+  the monitor shows allow/deny with a countdown (default 10 s). If nobody denies
+  and the user does not interact with the screen, AI is granted control
+  automatically at the end of the countdown. AI control has no lease timeout
+  until the user takes over or the session ends. Manual takeover requires a new
+  request from AI.
+- **Monitor takeover input:** while the user holds control, the monitor frame
+  accepts clicks, drags, wheel, and keyboard input (including IME text). AI
+  desktop actions return `CONTROL_REQUIRED` during manual takeover.
+- **16 MCP tools** aligned with the Windows-MCP tool surface: UIA snapshots /
+  element actions, posted window-message input, and input read-back.
+- **Single-source rendering:** every frame pixel comes from each window's own
+  `PrintWindow(PW_RENDERFULLCONTENT)` bitmap, captured in an independent helper
+  process with shared-memory zero-copy buffers. CDP is used only for input,
+  DOM snapshots, and navigation — never for pixels.
+- **Browser support:** Edge/Chromium launched with a persistent dedicated
+  profile and CDP for input, DOM snapshots, and navigation.
+- **Automatic tests:** `uv run pytest -q` covers protocol, gating, caching,
+  argument coercion, snapshot formatting, control consent, preview scheduling,
+  offscreen monitor window, single-source render pipeline, hidden-desktop
+  isolation/capture, MCP tool loop, preview control, 1080p/pointer, Edge CDP,
+  popup regressions, capture-helper isolation, render pipeline regressions, and
+  browser frame stability.
+
+## 快速开始
+
+要求：**Windows 11**、**Python >= 3.14**、[`uv`](https://docs.astral.sh/uv/)。需要本机可用桌面会话（隐藏桌面不是服务会话）。
+
+```powershell
+uv sync                                        # 安装依赖（FastMCP 4.x + PySide6 + OpenCV 等）
+uv run pytest -q                               # 单元 + 集成测试
+uv run isolcua-mcp doctor --probe              # 启动隐藏桌面、抓一帧到 .runtime/probe.png
+uv run isolcua-mcp serve                       # 启动 MCP（stdio）+ 本地预览服务
+uv run isolcua-mcp serve --no-preview
+```
+
+- 项目级 `opencode.json` 提供了一个 OpenCode 本地 MCP 配置示例：server key 为 `isolcua`，命令为 `uv run isolcua-mcp serve`，环境变量包含 `WMIS_PREVIEW_FPS=10`、`WMIS_PREVIEW_RESOLUTION=1080p`、`WMIS_MONITOR=on`。该文件只作用于本项目，不代表全局安装。
+- 首次启动隐藏桌面（`IsolationControl(action='start')` 或任意桌面工具自动启动）后，监控窗口自动弹出；启动完成后用户默认持有控制权。
+- 监控窗口操作：
+  - AI 发起申请后，顶部显示申请原因、倒计时与 **允许 / 拒绝**；倒计时结束且无人拒绝、用户也未操作画面时自动允许；
+  - **AI 控制中** 时显示橙色状态与 AI 指针；点击 **接管控制** 立即收回控制权，AI 之后的操作被拒绝；
+  - **你在控制** 时可直接操作画面；AI 需要继续操作时会重新申请；
+  - 分辨率下拉框可选 `1080p` / `720p` / `480p`，立即生效；
+  - 窗口 X 只隐藏到托盘（托盘可重新打开，虚拟桌面与监控进程继续运行，不调用停止）；**关闭虚拟桌面** 会先确认，然后停止隐藏桌面并整体退出窗口与托盘；
+  - 托盘图标随状态变色，菜单包含打开窗口、允许/拒绝、接管控制、预览分辨率、**退出**；虚拟桌面运行/暂停时点击「退出」等同关闭整个虚拟桌面（先确认再停止；即使窗口隐藏到托盘，确认框也会置顶显示），未运行时才直接退出监控。
+- 本地回环预览页仍保留作为调试入口，地址写入 `.runtime/preview-url.txt`（需要随机 token，仅绑定 `127.0.0.1`）；正常使用请用原生监控窗口。
+- 用于调研的历史文档仍保留在 `docs/feasibility-analysis.md`。
+
+## 工具列表
+
+| 类别 | 工具 |
+|---|---|
+| 隔离管理 | `IsolationStatus`, `IsolationControl(action=start\|pause\|resume\|stop\|cleanup\|request_control)` |
+| 观察 | `Screenshot`, `Snapshot`（标注 + label 缓存；`use_dom=True` 需已附加 CDP 的浏览器） |
+| 输入 | `Click`, `Type`, `Scroll`, `Move`, `Shortcut`, `Wait`, `WaitFor` |
+| 应用/显示 | `App`（`launch` / `launch_executable` / `resize` / `switch`）, `DisplayInventory` |
+| 批量/剪贴板 | `MultiEdit`, `MultiSelect`, `Clipboard`（隔离桌面私有内存剪贴板，不碰系统剪贴板） |
+
+工作流与 Windows-MCP 对齐：
+
+1. 启动后调用 `IsolationControl(action='request_control', reason='...')`；
+2. 等用户在监控窗口允许，或等倒计时自动允许；用 `IsolationStatus` 确认 `control.owner == 'ai'`；
+3. 先 `Snapshot` 拿标注 label，再用 `label=<id>` 或 `loc=[x,y]` 调用 `Click`/`Type`/`Scroll`。label 仅在下一次 `Snapshot` 前有效。
+
+未获控制时桌面工具返回 `CONTROL_REQUIRED`（无申请）或 `CONTROL_PENDING`（等待批准/倒计时）。**AI 不能自行批准申请**；批准/拒绝只存在于受 token 保护的本地窗口控制接口。
+
+## 工作方式
+
+```text
+OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
+                          ├─ FastMCP 工具层 + 门控状态机（IsolationSession + control_owner / 控制申请）
+                          ├─ PreviewServer + PreviewBroker（按需渲染、帧产出即推送）
+                          │      ▲ 回环 WS + token：帧 / 状态 / 输入 / 分辨率 / 控制结果
+                          │      │
+                          │   PySide6 Monitor（独立进程，用户默认桌面）
+                          │      ├─ 原生窗口：画面 + AI 指针 + 降级描边 + 工具（允许/拒绝、接管、分辨率、关闭虚拟桌面）
+                          │      ├─ 状态与审批在左；右侧固定宽度信息区：帧率 · 新画面 / 画面未更新 / 降级 N 窗口
+                          │      ├─ FrameDecoder：后台线程解码 JPEG、只保留最新帧（GUI 线程只绘制）
+                          │      ├─ 系统托盘：关闭窗口后驻留，可重新唤起；桌面关闭后退出
+                          │      └─ 日志只写 .runtime/logs/monitor-<port>.log，默认界面无调试信息
+                          ├─ 双单向命名管道（c2w / w2c）+ 独立帧通道（w2c-frames）
+                                 │
+                                 ▼
+                          worker（隐藏桌面 WmIsolated-<pid>-<session>）
+                          ├─ 主 UI 线程：UIAutomation（comtypes，STA）、窗口消息、preview.input（不再跑 PrintWindow）
+                          ├─ RenderPipeline：快照 diff → 脏判定/遮挡剔除/预算 → numpy 合成 → 未变化短路 → JPEG
+                           ├─ CaptureService：IsHungAppWindow 预检、超时杀进程重拉、窗口隔离退避
+                           ├─ 帧推送线程：preview 激活期间按 fps 推送帧到帧通道
+                          ├─ CDP（仅输入 / DOM 快照 / 导航；不参与画面）
+                          ├─ 私有剪贴板 / 应用启动（拒绝 UWP/Store/explorer）
+                          └─ 浏览器启动参数禁用遮挡/后台节流（CalculateNativeWinOcclusion 等）
+                                  │ 命名管道（JSON 控制）+ 共享内存（位图零拷贝）
+                                  ▼
+                           capture_helper（独立进程，同一隐藏桌面，继承 Job Object，仅 ctypes）
+                           └─ 校验窗口 → rect(before) → 选入本次请求的 DIB → PrintWindow → 位图自检 → rect(after)
+```
+
+- **截帧（单一来源）**：`PrintWindow(PW_RENDERFULLCONTENT)` 在**独立采集子进程**中执行，位图直接建在共享内存上（零拷贝）；**每次请求都把该槽位的 DIB 重新选入内存 DC，并在渲染后自检当前位图**（不一致返回 `dib_mismatch`）；采集前后校验窗口矩形，不一致即丢弃（杜绝切换/缩放/弹窗瞬间的撕裂与拉伸）。worker 侧按 Z 序合成（下到上），预览按输出分辨率直接合成；窗口位图按窗口缓存，仅在几何/标题/输入/年龄变化时重采；被上方不透明窗口完全遮挡的窗口本帧跳过；帧签名未变化时复用上一帧 JPEG。**没有第二个来源**：浏览器网页与外框都来自同一个 `PrintWindow` 位图。
+- **失败即降级**：采集失败（`PrintWindow` 返回假、几何不一致、槽位自检失败、超时）永不覆盖上一张有效位图；窗口在帧元数据 `degraded_windows` 标注，监控窗口在画面上画橙色虚线描边并在工具条显示"降级 N 窗口"。Chromium 窗口不再回退 legacy `WM_PRINT`（它返回的表面没有浏览器外框）。内容本身**不做**接受/拒绝判断（没有"连续 N 次就接受"的出口）：只有"几何未变却突然整窗变成纯色"会被计数为 `capture_uniform_chromium` 供观测；"刚创建/几何刚变化后的纯色采集"会**重试一次**（`capture_uniform_retry`），重试结果一律采用。
+- **挂死隔离**：单窗口 `PrintWindow` 超时（预览 1.0 s / 工具 1.5 s）即杀掉采集子进程并后台重拉，该窗口进入指数退避隔离（0.5→8 s），期间沿用缓存帧并在帧元数据 `degraded_windows` 标注；`IsHungAppWindow` 预检不发消息。工具捕获不再占用 worker 主线程。
+- **调度**：顶层窗口按目标帧率**每帧**重采（年龄阈值 = 0.8 × 帧间隔，按帧起点计时）；后台/被遮挡窗口按年龄刷新，并保证至少每 1 s 刷新一次（防饿死）；持续超预算时按 `capture_pressure`（相对帧间隔）放宽年龄。
+- **帧通道**：worker 在 preview 激活期间按 fps 自主推送帧到独立管道（写超时即自毁并自动回退 `preview.capture` RPC），控制器不再轮询；`IsolationStatus.preview.diagnostics` 输出帧/采集计数、延迟分位数、helper 状态与隔离窗口列表。
+- **画面稳定性**：帧签名使用**内容校验**（不再用对象身份）；工具路径与预览按输出几何隔离缩放缓存；冷启动不缺窗口；WS 重连不停止/重启管线。详见 [docs/implementation-plan.md §14.5 / §15](docs/implementation-plan.md)。
+- **1080p**：档位表示最大边界框，2560×1600 隐藏桌面等比缩放：1080p → 1728×1080，720p → 1152×720，480p → 768×480；`WMIS_PREVIEW_MAX_WIDTH` 可作额外宽度上限（默认 0 = 不限制）。
+- **AI 指针**：worker 在 AI 的点击/移动/拖拽/滚轮/输入动作时记录虚拟屏坐标；帧元数据携带 `pointer {x,y,visible,down,seq,press_seq,press_ts,action,source}`；监控窗口只在 `control_owner=ai` 时绘制指针与点击波纹，接管后隐藏。
+- **控制申请**：服务端计时，`pending_request` 到期且 `user_active=false` 时自动转为 `owner=ai`；用户点击「拒绝」或倒计时期间在预览画面输入任意桌面操作，都不会自动放行。AI 控制无到期时间；用户 `takeover` 立即收回，`release` 只结束用户输入态，不会把控制权自动交还 AI。
+- **CDP 稳定性与多标签/多窗口跟随**：CDP 收发分离（独立 writer 线程发送，reader 只读响应）；主线程仅在请求队列空闲时（每 ≥1.5 秒、UIA 超时 0.2 秒）读取浏览器当前选中的 TabItem 并自动重连到对应页面目标，输入热路径不再做任何 UIA/切目标查询；服务端只对无按键的悬停 move 做队列合并，拖拽 move（`buttons != 0`）按顺序全部送入 worker，避免长按拖动丢步；输入超时后也会重连当前活动目标并重试一次。
+- **人工接管输入（拖拽/键盘/浏览器外壳）**：页面内点击/拖动/滚轮/键盘走 CDP，并在浏览器窗口移动、缩放、最大化后刷新 CDP 几何缓存；点击页面输入框后普通字符、退格/回车等特殊键与中文输入法提交均正确路由。浏览器地址栏、标签与工具栏通过 UIA 回退聚焦/触发，地址栏与工具栏输入框的文本与退格通过 UI Automation 值写入并回读（首次输入替换地址栏整段内容）；带标题的浏览器气泡（如 Edge「还原页面」）不再被当作模态弹窗吞掉页面点击/移动，弹窗关闭失败时继续正常路由输入，残留的 pointer-swallow/手势状态在新按下、接管时会清理。
+- **多浏览器窗口 CDP 跟随**：同一浏览器进程存在多个顶层窗口时，CDP 活动目标解析按 EnumWindows 的 z 序优先选择最顶层浏览器窗口；`App(mode="switch")` 及 CDP AI 点击发现目标窗口不是当前顶层浏览器窗口时会自动重连到该窗口当前选中的标签页，避免切到另一个 Edge 窗口后仍操作旧窗口的页面。
+- **AI Computer Use 窗口操控**：`Click` / `Move(drag=True)` 与预览输入共用 `WM_NCHITTEST` 非客户区逻辑：AI 可直接点击标题栏最小化/最大化/关闭、双击标题栏最大化/还原、从标题栏拖动窗口、点击被遮挡窗口的可见区域自动置前激活；`App(mode='switch')` 支持按名称或 Snapshot `window_id` 还原已最小化窗口并置前；CDP 点击/输入/滚轮先校验落点最顶层窗口，避免窗口重叠时把输入穿透到后台浏览器的旧页面。
+- **隐藏桌面窗口手动操控**：监控窗口工具栏新增“窗口”下拉列表（来自帧元数据，含已最小化窗口），选择即可把对应窗口还原到前台并激活；在预览画面里拖动窗口标题栏可移动窗口、双击标题栏最大化/还原、拖动边框可调整大小、点击最小化/最大化/关闭按钮直接作用到顶层窗口；点击被遮挡窗口的可见区域会像真实桌面一样把它置前激活。修复监控窗口最小化后无法恢复/无法置前的问题（UI 线程显式清除最小化状态并通过 Win32 置顶再取消置顶把窗口带到前台）。
+- **帧率口径**：监控窗口右侧信息区（窗口选择之后、接管控制之前）显示两个数——`帧率` = 最近 1 秒收到的帧数（`stale=false` 且序号变化），`新画面` = 其中画面真正变化的帧数（`unchanged=false`）；2 s 没有新帧时显示"画面未更新 Ns"；有降级窗口时显示"降级 N 窗口"。状态与审批位于工具栏左侧，信息标签宽度按字体度量一次算定，因此 FPS 数字位数变化不会移动状态、审批或其他按钮；空白的"画面未更新 / 降级"不占位。
+- **输入路由**：UIA Patterns（Invoke/Toggle/Select/Value/Scroll 等）→ `PostMessage/SendMessageTimeoutW` 窗口消息 → 浏览器 CDP。**不使用** `SetCursorPos` / `mouse_event` / `keybd_event` / `SendInput` / 默认桌面截屏/系统剪贴板。
+- **浏览器**：`App` 启动 Chrome/Edge/Brave 时自动附加固定持久化专用 `--user-data-dir=<runtime>/profiles/persistent-<browser>`、`--remote-debugging-port=0` 与抗遮挡/后台节流启动参数（保留 `--disable-sync` 避免账号同步弹窗），通过 `DevToolsActivePort` 连接回环 CDP；跨会话保留 Cookie、登录状态、历史、扩展与保存的密码自动填充，仍不触碰真实 Edge/Chrome 的用户资料目录。`Snapshot(use_dom=True)` 返回页面 DOM 元素，点击/输入/滚动走 CDP；画面不依赖 CDP。
+- **不静默回退**：不支持的应用/操作（GPU 直绘/游戏/Canvas、部分 WPF、Store/UWP、需要真实指针/输入法的控件、依赖系统键盘状态的快捷键等）返回明确的 `Error[CODE]`，绝不退回用户默认桌面执行。
+
+## 已知边界
+
+- 隐藏桌面**不是沙盒**：同账号、同文件系统、同网络。
+- AI 指针是**逻辑叠加层**，不代表隐藏桌面里的物理系统光标；纯 UIA Invoke/键盘操作不会产生真实光标轨迹。它只显示在监控窗口，不写入 `Screenshot` 等工具截图。
+- 输入是 UIA + 窗口消息（+ 浏览器 CDP），不是真实键鼠；拖拽、菜单、依赖真实光标/Raw Input 的控件可能不可用或未校验。
+- 预览是逐窗 `PrintWindow` 合成（单一来源），不是物理显示器；始终显示完整虚拟屏，不按单窗口裁剪。
+- 无响应窗口（模态弹窗、GPU 窗口、卡死应用）不会阻塞管线：采集子进程超时即被杀掉重拉，该窗口进入指数退避隔离并沿用上一张有效位图（帧元数据 `degraded_windows` 标注，监控窗口画橙色描边）；被隔离窗口的画面可能滞后，直到它恢复响应。
+- 窗口缓存/遮挡剔除/预算调度会让**未被遮挡但未到刷新年龄**的后台窗口沿用上一帧位图（顶层窗口每帧重采）；工具路径（`Screenshot`/`Snapshot`）会强制刷新所有可见窗口。
+- 画面更新频率 = 隐藏桌面渲染速度：最大化 2560×1600 浏览器窗口实测约 8.7 fps（单帧采集 p50 ≈ 83 ms）；帧不复用，没有最低帧率保底——渲染变慢时画面更新随之变慢（工具条提示「画面未更新 Ns」）。浏览器窗口刚创建或几何刚变化的瞬间，`PrintWindow` 可能返回纯色表面（Chromium 尚未重绘）；管线对这种情况**重试一次**（`capture_uniform_retry`），仍为纯色则如实显示。
+- 预览输入依赖隐藏桌面的 UIA/窗口消息/CDP 能力：浏览器页面内容与经典 Win32 控件可用；浏览器顶栏/地址栏通过 UIA 回退支持聚焦、文本与退格（地址栏特殊快捷键、系统级快捷键等仍受隐藏桌面限制）；中文输入走输入法文本事件（不转发系统剪贴板）。
+- 通过浏览器菜单新建/切换标签页后，CDP 仍附着原页面目标，尚未实现多标签目标跟随。
+- `App(mode="launch")` 只解析经典 exe（PATH / App Paths），不使用 ShellExecute/Start Menu；Store/UWP/执行别名/`explorer.exe` 明确拒绝。
+- 应用自身的 Ctrl+C/Ctrl+V 菜单操作仍可能触及系统剪贴板；本项目的 `Type`/`Clipboard` 走私有剪贴板。
+- 隐藏桌面 UIA 在部分应用较慢，已带节点预算、超时与重试上限。
+
+## 配置（`WMIS_*` 环境变量）
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `WMIS_TRANSPORT` | `stdio` | MCP transport（`serve --transport` 优先） |
+| `WMIS_PREVIEW` | `on` | 预览开关（`serve --no-preview` 强制关闭） |
+| `WMIS_PREVIEW_PORT` | `0` | 0 = 随机空闲端口 |
+| `WMIS_PREVIEW_FPS` | `2` | 目标帧率，1–10（项目 `opencode.json` 设为 10） |
+| `WMIS_PREVIEW_MIN_FPS` | `1` | **已废弃**（帧不再复用，无最低帧率保证；保留解析仅为兼容） |
+| `WMIS_PREVIEW_RESOLUTION` | `1080p` | 预览档位：`1080p` / `720p` / `480p`，保持比例适应，不裁剪 |
+| `WMIS_PREVIEW_MAX_WIDTH` | `0` | 可选的额外预览宽度上限（px），0 = 不限制 |
+| `WMIS_PREVIEW_JPEG_QUALITY` | `70` | 预览 JPEG 质量（30–95） |
+| `WMIS_PREVIEW_GRACE_MS` | `400` | 最后一个查看者隐藏/断开后的停止宽限期 |
+| `WMIS_CAPTURE_HELPER` | `on` | 采集子进程（`off` 退回进程内 `PrintWindow`，无挂死隔离，仅排障用） |
+| `WMIS_FRAME_CHANNEL` | `on` | 独立帧通道（`off` 回退到 `preview.capture` 请求/响应） |
+| `WMIS_PREVIEW_ADAPTIVE` | `on` | 超预算时放宽后台窗口刷新并用缓存位图缩放过渡（`off` 关闭） |
+| `WMIS_PREVIEW_UNCHANGED_INTERVAL_MS` | `0` | 画面未变化时的推送最小间隔（0 = 每帧都推） |
+| `WMIS_MONITOR` | `on` | 虚拟桌面启动时自动弹出原生监控窗口（`off` 关闭） |
+| `WMIS_MONITOR_DEBUG` | `0` | 为 `1` 时监控窗口提供默认隐藏的「诊断」开关 |
+| `WMIS_CONTROL_CONSENT_SECONDS` | `10` | AI 控制申请倒计时；到期且无人拒绝、用户未操作时自动允许 AI 接管 |
+| `WMIS_SCREENSHOT_SCALE` | `1.0` | 截图缩放（0.1–1.0） |
+| `WMIS_MAX_IMAGE_SIZE` | `1920x1080` | 截图输出上限 |
+| `WMIS_CAPTURE_TIMEOUT` / `WMIS_UIA_TIMEOUT` / `WMIS_STEP_TIMEOUT` | `15` / `30` / `30` 秒 | 各阶段超时 |
+| `WMIS_LAUNCH_TIMEOUT` | `15` 秒 | 应用启动后等待隐藏桌面窗口 |
+| `WMIS_BROWSER_CDP` | `auto` | `off` / `auto` / `on`（浏览器 CDP 支持） |
+| `WMIS_RUNTIME_DIR` | `.runtime` | 日志、probe、浏览器 profile 目录（已 gitignore） |
+| `WMIS_LOG_LEVEL` | `INFO` | 日志级别 |
+
+运行产物都在 `.runtime/`：`preview-url.txt`、`probe.png`、`logs/worker-<session>.log`、`logs/monitor-<port>.log`、`profiles/persistent-<browser>/`（跨会话保留）；旧版按会话创建的 `profiles/<session>-<browser>/` 在会话停止后清理。
+
+## 仓库结构
+
+```text
+src/windows_mcp_isolated/
+├─ __main__.py               CLI：serve / doctor / --version
+├─ config.py / errors.py / models.py / server.py
+├─ tools/                    MCP 工具定义（isolation, snapshot, input, app, display, multi, clipboard）
+├─ controller/               会话状态机、门控、控制申请、worker 管理、Snapshot label 缓存、PreviewBroker
+├─ bridge/                   双命名管道传输、帧协议、RPC、独立帧通道（frames.py）
+├─ runtime/                  worker、Win32 API、窗口枚举、渲染管线（capture.py）、采集子进程
+│                            （capture_helper.py / capture_ipc.py / capture_service.py）、
+│                            可观测性（diagnostics.py）、UIA、输入路由、启动、剪贴板、CDP
+├─ preview/                  回环预览服务 + 调试静态页面
+├─ monitor/                  PySide6 原生监控窗口、托盘、回环客户端（独立进程）
+└─ compat/                   借用/改编自 Windows-MCP 的纯逻辑（参数、快照格式、WaitFor）
+tests/
+├─ fixtures/win32_test_app.py  纯 ctypes 标准控件测试窗口（含 --hang 挂死模式）
+├─ unit/                     协议、门控、缓存、参数、快照格式、控制申请、预览调度、监控窗口（offscreen）
+└─ integration/              隐藏桌面隔离/截帧、MCP 工具闭环、预览控制、1080p/指针、Edge CDP、弹窗回归、
+                             采集子进程隔离（test_capture_helper.py）、渲染管线回归（test_render_pipeline.py）
+third_party/windows-mcp/     上游 LICENSE、UPSTREAM.md 借用台账
+.github/                     Issue/PR 模板与 Windows CI
+docs/
+├─ implementation-plan.md    详细完整落地方案
+└─ feasibility-analysis.md   调研与可行性分析（历史依据）
+LICENSE                      MIT License
+THIRD_PARTY_NOTICES.md       第三方来源与依赖许可证声明
+CONTRIBUTING.md / SECURITY.md
+```
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [docs/implementation-plan.md](docs/implementation-plan.md) | 目标与验收、架构、模块落点、协议、工具面、借用/同步、里程碑、测试验收与风险 |
+| [docs/feasibility-analysis.md](docs/feasibility-analysis.md) | 调研与可行性分析（历史依据，个人环境信息已脱敏） |
+| [AGENTS.md](AGENTS.md) | 项目硬约束与工程约定（含公开推送约束） |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 开发环境、测试与提交规范 |
+| [SECURITY.md](SECURITY.md) | 安全问题报告方式与边界说明 |
+| [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | 第三方来源与许可证声明 |
+| [third_party/windows-mcp/UPSTREAM.md](third_party/windows-mcp/UPSTREAM.md) | 上游基线、借用记录与同步规则 |
+
+## 许可证与第三方声明
+
+本项目以 [MIT License](LICENSE) 开源。改编自 CursorTouch/Windows-MCP 的代码
+仍归其原作者所有，并沿用 MIT 许可，详见
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与
+[`third_party/windows-mcp/LICENSE.md`](third_party/windows-mcp/LICENSE.md)。
+运行依赖（包括以 LGPL-3.0 许可的 PySide6）独立安装、不打捆进本仓库。

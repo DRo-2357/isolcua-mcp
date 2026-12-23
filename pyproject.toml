@@ -1,0 +1,50 @@
+[project]
+name = "isolcua-mcp"
+version = "0.1.0"
+description = "IsolCUA — AI Computer Use on an isolated hidden Windows desktop (independent MCP server)."
+readme = "README.md"
+requires-python = ">=3.14"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "third_party/windows-mcp/LICENSE.md"]
+authors = [{ name = "Droiden" }]
+keywords = ["mcp", "computer-use", "windows", "isolated-desktop", "automation"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = [
+    "click>=8.2.1",
+    "comtypes>=1.4.15",
+    "fastmcp>=4.2.7,<5",
+    "numpy>=2.5.5",
+    "opencv-python-headless>=5.1.0.95",
+    "pillow>=11",
+    "pyside6-essentials>=6.12.1",
+    "pywin32>=312",
+    "starlette>=1.0",
+    "uvicorn>=0.40",
+    "websockets>=15",
+]
+
+[project.scripts]
+isolcua-mcp = "windows_mcp_isolated.__main__:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.4",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/windows_mcp_isolated"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

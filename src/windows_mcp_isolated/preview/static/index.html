@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IsolCUA · 完整屏幕监控与控制</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; background: #0f1117; color: #e6e8ee; overflow: hidden; }
+  header { display: flex; align-items: center; gap: 10px; padding: 10px 14px; background: #171b24; border-bottom: 1px solid #262c39; flex-wrap: wrap; min-height: 52px; }
+  h1 { font-size: 15px; margin: 0; font-weight: 600; white-space: nowrap; }
+  .badge { padding: 3px 10px; border-radius: 999px; font-size: 12px; background: #2a2f3d; white-space: nowrap; }
+  .badge.running { background: #14532d; color: #86efac; }
+  .badge.paused { background: #713f12; color: #fde68a; }
+  .badge.stopped, .badge.failed { background: #7f1d1d; color: #fecaca; }
+  .badge.starting, .badge.stopping { background: #1e3a8a; color: #bfdbfe; }
+  .badge.ai { background: #1e3a8a; color: #bfdbfe; }
+  .badge.user { background: #7c2d12; color: #fed7aa; font-weight: 600; }
+  #meta, #previewMeta { font-size: 12px; color: #9ca3af; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 10px; padding: 10px; height: calc(100% - 52px); }
+  .panel { background: #151922; border: 1px solid #262c39; border-radius: 8px; overflow: hidden; display: flex; flex-direction: column; min-height: 0; }
+  .panel h2 { font-size: 13px; margin: 0; padding: 9px 12px; background: #1a202c; border-bottom: 1px solid #262c39; display: flex; justify-content: space-between; gap: 8px; }
+  .screen-panel { min-width: 0; }
+  #screenWrap { flex: 1; position: relative; background: #000; min-height: 0; overflow: hidden; user-select: none; touch-action: none; }
+  #screenWrap.interactive { cursor: crosshair; outline: 2px solid #fb923c; outline-offset: -2px; }
+  #frame { position: absolute; display: none; user-select: none; -webkit-user-drag: none; }
+  #framePlaceholder { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #6b7280; font-size: 13px; text-align: center; padding: 20px; line-height: 1.7; }
+  #ime { position: absolute; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0; resize: none; pointer-events: none; }
+  .controls { display: flex; gap: 8px; padding: 9px 12px; border-top: 1px solid #262c39; align-items: center; flex-wrap: wrap; }
+  button { background: #232a38; color: #e6e8ee; border: 1px solid #364054; border-radius: 6px; padding: 6px 11px; cursor: pointer; font-size: 13px; }
+  button:hover:not(:disabled) { background: #2c3546; }
+  button:disabled { opacity: 0.38; cursor: not-allowed; }
+  button.takeover { border-color: #ea580c; background: #3b1d10; color: #fed7aa; }
+  button.release { border-color: #16a34a; background: #10331e; color: #bbf7d0; }
+  button.pause { border-color: #b45309; }
+  button.stop { border-color: #b91c1c; }
+  .hint { font-size: 12px; color: #9ca3af; }
+  .hint.active { color: #fdba74; }
+  #actions { flex: 1; overflow: auto; padding: 8px 12px; font-size: 12px; }
+  .action { border-bottom: 1px solid #222834; padding: 6px 0; }
+  .action .tool { font-weight: 600; }
+  .action.ok .tool { color: #86efac; }
+  .action.fail .tool { color: #fca5a5; }
+  .action .time { color: #6b7280; margin-left: 6px; }
+  .action .detail { color: #9ca3af; margin-top: 2px; word-break: break-word; }
+  #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #1f2937; color: #f9fafb; padding: 8px 14px; border-radius: 8px; border: 1px solid #4b5563; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity 0.15s; z-index: 99; }
+  #toast.show { opacity: 1; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; height: auto; overflow: auto; } #screenWrap { min-height: 300px; } body { overflow: auto; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>IsolCUA</h1>
+  <span id="stateBadge" class="badge">idle</span>
+  <span id="controlBadge" class="badge ai">AI 控制</span>
+  <span id="meta"></span>
+  <span id="previewMeta"></span>
+</header>
+<main>
+  <section class="panel screen-panel">
+    <h2><span>完整隐藏桌面（全屏合成，不裁剪）</span><span id="frameInfo"></span></h2>
+    <div id="screenWrap">
+      <div id="framePlaceholder">等待隐藏桌面画面…<br>预览仅在页面可见时渲染</div>
+      <img id="frame" alt="AI hidden desktop full screen preview">
+      <textarea id="ime" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+    </div>
+    <div class="controls">
+      <button id="btnTakeover" class="takeover">收回控制</button>
+      <button id="btnAllow" style="display:none">允许 AI 控制</button>
+      <button id="btnDeny" style="display:none">拒绝</button>
+      <button id="btnPause" class="pause">Pause</button>
+      <button id="btnResume">Resume</button>
+      <button id="btnStop" class="stop">Stop</button>
+      <select id="resolutionSelect" title="预览分辨率" style="background:#232a38;color:#e6e8ee;border:1px solid #364054;border-radius:6px;padding:6px 8px;font-size:13px">
+        <option value="1080p">1080p</option><option value="720p">720p</option><option value="480p">480p</option>
+      </select>
+      <span id="inputHint" class="hint"></span>
+    </div>
+  </section>
+  <section class="panel">
+    <h2><span>最近动作</span><span id="viewerInfo"></span></h2>
+    <div id="actions"><div class="action">暂无动作</div></div>
+  </section>
+</main>
+<div id="toast"></div>
+<script>
+(() => {
+  const token = new URLSearchParams(location.search).get('token') || '';
+  const $ = (id) => document.getElementById(id);
+  const viewerId = 'v-' + Math.random().toString(36).slice(2, 10);
+  let currentObjectUrl = null;
+  let ws = null;
+  let frameMeta = null;
+  let status = null;
+  let controlOwner = 'user';
+  let pendingRequest = null;
+  let resolutionValue = '1080p';
+  let pointerDown = false;
+  let pointerButton = 0;
+  let pointerButtons = 0;
+  let lastMoveSent = 0;
+  let dragTarget = false;
+  let composing = false;
+  let lastCompositionEnd = 0;
+  let toastTimer = null;
+
+  function toast(text) {
+    const el = $('toast');
+    el.textContent = text;
+    el.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  }
+
+  function isUserControl() { return controlOwner === 'user' && status && ['running', 'paused'].includes(status.state); }
+
+  function setState(newStatus) {
+    if (!newStatus) return;
+    status = newStatus;
+    const control = newStatus.control || {};
+    controlOwner = control.owner || newStatus.control_owner || 'user';
+    pendingRequest = control.pending_request || null;
+    const state = newStatus.state || 'idle';
+    const badge = $('stateBadge');
+    badge.textContent = state;
+    badge.className = 'badge ' + state;
+    const cb = $('controlBadge');
+    if (controlOwner === 'ai') {
+      cb.textContent = 'AI 控制中';
+      cb.className = 'badge ai';
+    } else if (pendingRequest) {
+      cb.textContent = `AI 申请控制：${pendingRequest.reason || '未说明'}（${Math.ceil(pendingRequest.remaining_seconds || 0)}s 后自动允许）`;
+      cb.className = 'badge ai';
+    } else {
+      cb.textContent = '你正在操控';
+      cb.className = 'badge user';
+    }
+    const parts = [];
+    if (newStatus.worker_pid) parts.push(`worker=${newStatus.worker_pid}`);
+    if (newStatus.desktop_name) parts.push(`desktop=${newStatus.desktop_name}`);
+    const p = newStatus.preview || {};
+    if (p.ready) parts.push(`:${p.port}`);
+    parts.push(p.rendering ? `渲染中` : `未渲染`);
+    if (p.viewers_active !== undefined) parts.push(`查看者 ${p.viewers_active}/${p.viewers_total || 0}`);
+    if (p.fps_actual !== undefined) parts.push(`${Number(p.fps_actual).toFixed(1)} fps (目标 ${p.fps_target}, 下限 ${p.fps_min})`);
+    if (newStatus.last_error) parts.push(`last_error=${newStatus.last_error.code || newStatus.last_error.message}`);
+    $('meta').textContent = parts.join(' · ');
+    $('btnTakeover').disabled = controlOwner !== 'ai' || !['running', 'paused'].includes(state);
+    $('btnTakeover').style.display = controlOwner === 'ai' ? '' : 'none';
+    $('btnAllow').style.display = pendingRequest ? '' : 'none';
+    $('btnDeny').style.display = pendingRequest ? '' : 'none';
+    $('btnPause').disabled = controlOwner === 'user' || state !== 'running';
+    $('btnResume').disabled = controlOwner === 'user' || state !== 'paused';
+    $('btnStop').disabled = !['running', 'paused', 'starting'].includes(state);
+    const sel = $('resolutionSelect');
+    const currentRes = (newStatus.preview && newStatus.preview.resolution) || (newStatus.settings && newStatus.settings.preview_resolution) || resolutionValue;
+    if (sel.value !== currentRes) sel.value = currentRes;
+    sel.disabled = !['running', 'paused'].includes(state);
+    const wrap = $('screenWrap');
+    const hint = $('inputHint');
+    if (isUserControl()) {
+      wrap.classList.add('interactive');
+      hint.className = 'hint active';
+      hint.textContent = pendingRequest ? '你持有控制权：可直接操作；上方可批准或拒绝 AI 的接管申请' : '你持有控制权：可点击、拖拽、滚轮、键入（支持中文输入法）';
+    } else {
+      wrap.classList.remove('interactive');
+      hint.className = 'hint';
+      hint.textContent = controlOwner === 'ai' ? 'AI 持有控制权：点击「收回控制」后可自行操作' : '仅查看';
+    }
+    layoutFrame();
+  }
+
+  function renderActions(actions) {
+    const box = $('actions');
+    box.innerHTML = '';
+    if (!actions || !actions.length) {
+      box.innerHTML = '<div class="action">暂无动作</div>';
+      return;
+    }
+    for (const action of actions) {
+      const div = makeActionDiv(action);
+      box.prepend(div);
+    }
+  }
+
+  function makeActionDiv(action) {
+    const div = document.createElement('div');
+    div.className = 'action ' + (action.ok ? 'ok' : 'fail');
+    const tool = document.createElement('span');
+    tool.className = 'tool';
+    tool.textContent = (action.ok ? '✓ ' : '✗ ') + action.tool;
+    const time = document.createElement('span');
+    time.className = 'time';
+    time.textContent = `${action.time || ''} · ${action.duration_ms} ms`;
+    const detail = document.createElement('div');
+    detail.className = 'detail';
+    detail.textContent = `${action.params || ''} → ${action.result || ''}`;
+    div.append(tool, time, detail);
+    return div;
+  }
+
+  function prependAction(action) {
+    const box = $('actions');
+    if (box.children.length === 1 && box.children[0].textContent === '暂无动作') box.innerHTML = '';
+    box.prepend(makeActionDiv(action));
+    while (box.children.length > 60) box.removeChild(box.lastChild);
+  }
+
+  function layoutFrame() {
+    const img = $('frame');
+    const wrap = $('screenWrap');
+    if (!frameMeta || !img) return;
+    const w = wrap.clientWidth, h = wrap.clientHeight;
+    const fw = Number(frameMeta.width) || 1, fh = Number(frameMeta.height) || 1;
+    if (w <= 0 || h <= 0) return;
+    const scale = Math.min(w / fw, h / fh);
+    const dw = fw * scale, dh = fh * scale;
+    img.style.width = dw + 'px';
+    img.style.height = dh + 'px';
+    img.style.left = Math.max(0, (w - dw) / 2) + 'px';
+    img.style.top = Math.max(0, (h - dh) / 2) + 'px';
+  }
+
+  function showFrame(blob) {
+    const img = $('frame');
+    const placeholder = $('framePlaceholder');
+    const url = URL.createObjectURL(blob);
+    const old = currentObjectUrl;
+    currentObjectUrl = url;
+    img.onload = () => { if (old) URL.revokeObjectURL(old); };
+    img.src = url;
+    img.style.display = 'block';
+    placeholder.style.display = 'none';
+    layoutFrame();
+  }
+
+  function send(msg) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(msg));
+      return true;
+    }
+    return false;
+  }
+
+  function sendViewerState() {
+    send({ type: 'viewer', active: document.visibilityState === 'visible' });
+  }
+
+  function normCoords(e) {
+    const rect = $('frame').getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return [0, 0];
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    return [Number(nx.toFixed(5)), Number(ny.toFixed(5))];
+  }
+
+  function buttonName(b) { return b === 2 ? 'right' : (b === 1 ? 'middle' : 'left'); }
+
+  function modifiersOf(e) {
+    const mods = [];
+    if (e.ctrlKey) mods.push('ctrl');
+    if (e.altKey) mods.push('alt');
+    if (e.shiftKey) mods.push('shift');
+    if (e.metaKey) mods.push('meta');
+    return mods;
+  }
+
+  function sendPointer(event, e, clicks) {
+    if (!isUserControl()) { toast('请先点击「接管控制」再操作虚拟桌面'); return false; }
+    const [nx, ny] = normCoords(e);
+    const buttons = e.buttons || 0;
+    send({
+      type: 'input', action: 'pointer', event, nx, ny,
+      button: buttonName(e.button === 0 && event !== 'down' ? pointerButton : e.button),
+      buttons: buttons,
+      clicks: clicks || 1,
+      modifiers: modifiersOf(e),
+    });
+    return true;
+  }
+
+  function connect() {
+    if (!token) { $('meta').textContent = '缺少预览 token'; return; }
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}&vid=${viewerId}`);
+    ws.binaryType = 'blob';
+    ws.onopen = () => {
+      sendViewerState();
+    };
+    ws.onclose = () => {
+      $('previewMeta').textContent = '预览连接已断开，2 秒后重连…';
+      setTimeout(connect, 2000);
+    };
+    ws.onerror = () => {};
+    ws.onmessage = (event) => {
+      if (typeof event.data === 'string') {
+        let msg;
+        try { msg = JSON.parse(event.data); } catch { return; }
+        if (msg.type === 'state') setState(msg.data);
+        else if (msg.type === 'actions') renderActions(msg.data);
+        else if (msg.type === 'action') prependAction(msg.data);
+        else if (msg.type === 'hello') $('viewerInfo').textContent = msg.viewerId || viewerId;
+        else if (msg.type === 'frame_meta') {
+          const m = msg.meta || {};
+          frameMeta = m;
+          const stale = msg.stale ? 'STALE · ' : '';
+          const seq = msg.seq !== undefined ? `#${msg.seq}` : '';
+          $('frameInfo').textContent = `${stale}${seq} ${m.width}x${m.height} · 完整屏幕 ${m.fullscreen ? '是' : '否'}`;
+          const fps = msg.fps_actual !== undefined ? ` · ${Number(msg.fps_actual).toFixed(1)} fps` : '';
+          const ts = msg.sent_at ? new Date(msg.sent_at * 1000).toLocaleTimeString() : '';
+          $('previewMeta').textContent = `${stale}${seq} ${m.width || ''}x${m.height || ''}${fps} · ${ts}`;
+          layoutFrame();
+        } else if (msg.type === 'input_error') {
+          toast(`${msg.code || 'INPUT_ERROR'}: ${msg.message || '输入失败'}`);
+        } else if (msg.type === 'protocol_error' || msg.type === 'control_error') {
+          toast(msg.message || '协议错误');
+        }
+      } else if (event.data instanceof Blob) {
+        showFrame(event.data);
+      }
+    };
+  }
+
+  async function control(action, extra = {}) {
+    try {
+      const res = await fetch('/api/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Preview-Token': token },
+        body: JSON.stringify({ action, ...extra }),
+      });
+      const data = await res.json();
+      if (data.status) setState(data.status);
+      if (!data.ok) toast(`${data.code || 'ERROR'}: ${data.error || '操作失败'}`);
+      if (data.ok && action === 'takeover') {
+        $('ime').focus({ preventScroll: true });
+        toast('你已收回控制，AI 操作已停止');
+      } else if (data.ok && action === 'approve_control') {
+        toast('已允许 AI 控制');
+      } else if (data.ok && action === 'deny_control') {
+        toast('已拒绝 AI 请求');
+      }
+    } catch (err) {
+      toast('控制请求失败: ' + err);
+    }
+  }
+
+  // ---- UI controls ----
+  $('btnTakeover').addEventListener('click', () => control('takeover'));
+  $('btnAllow').addEventListener('click', () => { if (pendingRequest) control('approve_control', { request_id: pendingRequest.id }); });
+  $('btnDeny').addEventListener('click', () => { if (pendingRequest) control('deny_control', { request_id: pendingRequest.id }); });
+  $('resolutionSelect').addEventListener('change', (e) => {
+    const value = e.target.value;
+    resolutionValue = value;
+    send({ type: 'resolution', resolution: value });
+  });
+  $('btnPause').addEventListener('click', () => control('pause'));
+  $('btnResume').addEventListener('click', () => control('resume'));
+  $('btnStop').addEventListener('click', () => control('stop'));
+
+  // ---- Pointer / wheel capture ----
+  const frame = $('frame');
+  const wrap = $('screenWrap');
+  wrap.addEventListener('contextmenu', (e) => e.preventDefault());
+  frame.addEventListener('pointerdown', (e) => {
+    if (!isUserControl()) { toast('请先点击「接管控制」再操作虚拟桌面'); return; }
+    e.preventDefault();
+    $('ime').focus({ preventScroll: true });
+    try { frame.setPointerCapture(e.pointerId); } catch {}
+    pointerDown = true;
+    pointerButton = e.button;
+    pointerButtons = e.buttons;
+    dragTarget = sendPointer('down', e, e.detail || 1);
+  });
+  frame.addEventListener('pointermove', (e) => {
+    if (!pointerDown) {
+      const now = performance.now();
+      if (isUserControl() && now - lastMoveSent > 50) {
+        lastMoveSent = now;
+        sendPointer('move', e);
+      }
+      return;
+    }
+    const now = performance.now();
+    if (now - lastMoveSent < 16) return;
+    lastMoveSent = now;
+    sendPointer('move', e);
+  });
+  function endPointer(e) {
+    if (!pointerDown) return;
+    pointerDown = false;
+    try { frame.releasePointerCapture(e.pointerId); } catch {}
+    if (dragTarget) sendPointer('up', e, e.detail || 1);
+    pointerButtons = 0;
+    dragTarget = false;
+  }
+  frame.addEventListener('pointerup', endPointer);
+  frame.addEventListener('pointercancel', endPointer);
+  frame.addEventListener('wheel', (e) => {
+    if (!isUserControl()) { toast('请先点击「接管控制」再操作虚拟桌面'); return; }
+    e.preventDefault();
+    const [nx, ny] = normCoords(e);
+    let dx = e.deltaX, dy = e.deltaY;
+    if (e.deltaMode === 1) { dx *= 40; dy *= 40; }
+    else if (e.deltaMode === 2) { dx *= 800; dy *= 800; }
+    send({ type: 'input', action: 'wheel', nx, ny, dx, dy });
+  }, { passive: false });
+
+  // ---- Keyboard / IME capture ----
+  const ime = $('ime');
+  ime.addEventListener('compositionstart', () => { composing = true; });
+  ime.addEventListener('compositionend', (e) => {
+    composing = false;
+    lastCompositionEnd = Date.now();
+    const text = e.data || '';
+    if (text) send({ type: 'input', action: 'text', text });
+    ime.value = '';
+  });
+  ime.addEventListener('input', () => {
+    if (composing || Date.now() - lastCompositionEnd < 50) return;
+    const text = ime.value;
+    if (text) send({ type: 'input', action: 'text', text });
+    ime.value = '';
+  });
+
+  const SPECIAL_KEYS = new Set(['Enter','Tab','Escape','Backspace','Delete','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown','Insert','F1','F2','F3','F4','F5','F6','F7','F8','F9','F10','F11','F12']);
+  function keyIsControl(e) {
+    return SPECIAL_KEYS.has(e.key) || e.ctrlKey || e.altKey || e.metaKey;
+  }
+  window.addEventListener('keydown', (e) => {
+    if (!isUserControl()) return;
+    if (composing || e.isComposing) return;
+    if (e.key === 'Process' || e.keyCode === 229) return; // IME processing
+    if (!keyIsControl(e)) return; // printable text is handled by textarea input/composition events
+    e.preventDefault();
+    send({ type: 'input', action: 'key', event: 'down', key: e.key, code: e.code, modifiers: modifiersOf(e), repeat: e.repeat });
+  }, true);
+  window.addEventListener('keyup', (e) => {
+    if (!isUserControl()) return;
+    if (composing || e.isComposing) return;
+    if (!keyIsControl(e)) return;
+    e.preventDefault();
+    send({ type: 'input', action: 'key', event: 'up', key: e.key, code: e.code, modifiers: modifiersOf(e) });
+  }, true);
+
+  document.addEventListener('visibilitychange', () => {
+    sendViewerState();
+  });
+  window.addEventListener('resize', layoutFrame);
+
+  fetch(`/api/status?token=${encodeURIComponent(token)}`).then(r => r.ok ? r.json() : null).then(data => {
+    if (data) { setState(data.status); renderActions(data.actions); }
+  }).catch(() => {});
+  connect();
+})();
+</script>
+</body>
+</html>

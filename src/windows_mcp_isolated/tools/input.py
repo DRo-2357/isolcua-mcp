@@ -12,7 +12,7 @@ from windows_mcp_isolated.compat.wait_for import validate_wait_for_args
 from windows_mcp_isolated.controller.session import get_session
 from windows_mcp_isolated.errors import ISOLATION_PAUSED, TIMEOUT, WMISError
 from windows_mcp_isolated.models import SessionState
-from windows_mcp_isolated.tools._helpers import ensure_and_request, resolve_target, run_action
+from windows_mcp_isolated.tools._helpers import ensure_and_request, parse_shared_target, resolve_target, run_action
 
 
 def register(mcp: Any) -> None:
@@ -22,7 +22,10 @@ def register(mcp: Any) -> None:
             "Performs mouse clicks in the hidden AI desktop at coordinates [x, y] or a Snapshot label. "
             "Uses UI Automation patterns first (invoke/toggle/select), then posted window messages. "
             "button: 'left' | 'right' | 'middle'; clicks: 0=hover, 1=single, 2=double. "
-            "The user's real cursor and keyboard are never touched. Unsupported controls return an explicit error."
+            "The user's real cursor and keyboard are never touched. Unsupported controls return an explicit error. "
+            "target='shared:<share_id>' clicks a user-shared real-desktop window with posted window messages only "
+            "(client area only; other windows may cover the target without blocking the click; no activation; "
+            "yields when the shared window or its app is in the foreground or the user is active)."
         ),
         annotations=ToolAnnotations(
             title="Click",
@@ -37,6 +40,7 @@ def register(mcp: Any) -> None:
         label: int | None = None,
         button: Literal["left", "right", "middle"] = "left",
         clicks: int = 1,
+        target: str | None = None,
     ) -> str:
         session = get_session()
 
@@ -46,6 +50,18 @@ def register(mcp: Any) -> None:
             clicks_int = int(clicks)
             if clicks_int < 0:
                 raise ValueError("clicks must be 0 or more")
+            share_id = parse_shared_target(target)
+            if share_id is not None:
+                if label is not None:
+                    entry = session.shared.resolve_label(share_id, int(label))
+                    point = [int(entry["x"]), int(entry["y"])]
+                else:
+                    point = as_loc(loc)
+                    if point is None:
+                        raise ValueError("Either loc or label must be provided.")
+                result = session.shared.click(share_id, point[0], point[1], button=button, clicks=clicks_int)
+                session.notify_state()
+                return session.shared.describe_click_result(result)
             point, entry = resolve_target(session, loc, label)
             params: dict[str, Any] = {
                 "x": point[0],
@@ -59,7 +75,7 @@ def register(mcp: Any) -> None:
             num = {0: "Hover", 1: "Single", 2: "Double", 3: "Triple"}.get(clicks_int, f"{clicks_int}x")
             return f"{num} {button} clicked at ({point[0]},{point[1]})."
 
-        return run_action("Click", f"loc={loc}, label={label}, button={button}, clicks={clicks}", _do, session=session)
+        return run_action("Click", f"loc={loc}, label={label}, button={button}, clicks={clicks}, target={target}", _do, session=session)
 
     @mcp.tool(
         name="Type",
@@ -68,7 +84,9 @@ def register(mcp: Any) -> None:
             "Set clear=True to clear existing text first, caret_position='start'|'idle'|'end', "
             "press_enter=True to send Enter after typing. Uses UIA ValuePattern / WM_SETTEXT / "
             "WM_CHAR and verifies the value when the control exposes it; never touches the system clipboard. "
-            "Provide either loc or label."
+            "Provide either loc or label. target='shared:<share_id>' types into a user-shared real-desktop window "
+            "with posted window messages only (standard Edit controls via WM_SETTEXT/read-back; custom-drawn UI is "
+            "unverified); works even when other windows cover the target; no activation and no system clipboard."
         ),
         annotations=ToolAnnotations(
             title="Type",
@@ -85,6 +103,7 @@ def register(mcp: Any) -> None:
         clear: bool | str = False,
         caret_position: Literal["start", "idle", "end"] = "idle",
         press_enter: bool | str = False,
+        target: str | None = None,
     ) -> str:
         session = get_session()
 
@@ -95,6 +114,34 @@ def register(mcp: Any) -> None:
             enter_b = as_bool(press_enter, "press_enter", False)
             if caret_position not in {"start", "idle", "end"}:
                 raise ValueError("caret_position must be 'start', 'idle' or 'end'")
+            share_id = parse_shared_target(target)
+            if share_id is not None:
+                if label is not None:
+                    entry = session.shared.resolve_label(share_id, int(label))
+                    point = [int(entry["x"]), int(entry["y"])]
+                else:
+                    point = as_loc(loc)
+                    if point is None:
+                        raise ValueError("Either loc or label must be provided.")
+                result = session.shared.type_text(
+                    share_id,
+                    point[0],
+                    point[1],
+                    text,
+                    clear=clear_b,
+                    caret_position=caret_position,
+                    press_enter=enter_b,
+                )
+                session.notify_state()
+                message = f"Typed {text} at ({point[0]},{point[1]}) in shared window {share_id}."
+                if isinstance(result, dict):
+                    if result.get("verified") == "unverifiable":
+                        message += " Warning: input could not be verified (control exposes no readable value or is custom-drawn)."
+                    elif result.get("verified") == "readback":
+                        message += f" Verified by read-back ({result.get('method')})."
+                    if result.get("note"):
+                        message += f" {result['note']}"
+                return message
             point, entry = resolve_target(session, loc, label)
             params: dict[str, Any] = {
                 "x": point[0],
@@ -117,7 +164,7 @@ def register(mcp: Any) -> None:
 
         return run_action(
             "Type",
-            f"loc={loc}, label={label}, clear={clear}, press_enter={press_enter}",
+            f"loc={loc}, label={label}, clear={clear}, press_enter={press_enter}, target={target}",
             _do,
             session=session,
         )
@@ -127,7 +174,9 @@ def register(mcp: Any) -> None:
         description=(
             "Scrolls at coordinates [x, y], a Snapshot label, or the last focused hidden-desktop control if loc=None. "
             "type: 'vertical' | 'horizontal'; direction: up/down/left/right (matching axis); wheel_times controls amount. "
-            "Uses UIA ScrollPattern first, then WM_MOUSEWHEEL/WM_MOUSEHWHEEL posted messages."
+            "Uses UIA ScrollPattern first, then WM_MOUSEWHEEL/WM_MOUSEHWHEEL posted messages. "
+            "target='shared:<share_id>' scrolls a user-shared real-desktop window with posted wheel messages only "
+            "(requires loc or label; works even when other windows cover the target; no activation, no physical cursor)."
         ),
         annotations=ToolAnnotations(
             title="Scroll",
@@ -143,6 +192,7 @@ def register(mcp: Any) -> None:
         type: Literal["horizontal", "vertical"] = "vertical",
         direction: Literal["up", "down", "left", "right"] = "down",
         wheel_times: int = 1,
+        target: str | None = None,
     ) -> str:
         session = get_session()
 
@@ -156,6 +206,30 @@ def register(mcp: Any) -> None:
                 raise ValueError("direction for vertical scroll must be 'up' or 'down'")
             if type == "horizontal" and direction not in {"left", "right"}:
                 raise ValueError("direction for horizontal scroll must be 'left' or 'right'")
+            share_id = parse_shared_target(target)
+            if share_id is not None:
+                if label is not None:
+                    entry = session.shared.resolve_label(share_id, int(label))
+                    point = [int(entry["x"]), int(entry["y"])]
+                else:
+                    point = as_loc(loc)
+                    if point is None:
+                        raise ValueError("Shared target scrolling requires loc or label.")
+                if type == "vertical":
+                    delta = (-120 if direction == "down" else 120) * times
+                else:
+                    delta = (120 if direction == "right" else -120) * times
+                result = session.shared.scroll(share_id, point[0], point[1], horizontal=(type == "horizontal"), delta=delta)
+                session.notify_state()
+                state_note = ""
+                if isinstance(result, dict):
+                    if result.get("yielded_after"):
+                        reason = result.get("state_reason") or "yielded"
+                        if "app_window_opened" in str(reason):
+                            state_note = f" The target app opened a new window after this action; AI now yields ({reason}). Call Snapshot again to acknowledge it."
+                        else:
+                            state_note = f" The target app moved itself to the foreground after this action; AI now yields ({reason})."
+                return f"Scrolled {type} {direction} by {times} wheel times at ({point[0]},{point[1]}) in shared window {share_id} via posted message (unverified).{state_note}"
             point = as_loc(loc)
             entry = None
             if label is not None:
@@ -177,7 +251,7 @@ def register(mcp: Any) -> None:
 
         return run_action(
             "Scroll",
-            f"loc={loc}, label={label}, type={type}, direction={direction}, wheel_times={wheel_times}",
+            f"loc={loc}, label={label}, type={type}, direction={direction}, wheel_times={wheel_times}, target={target}",
             _do,
             session=session,
         )

@@ -11,6 +11,7 @@ from typing import Any, Callable
 from windows_mcp_isolated import UPSTREAM_BASELINE, __version__
 from windows_mcp_isolated.config import DEFAULT_PREVIEW_RESOLUTION, PREVIEW_RESOLUTIONS, Settings
 from windows_mcp_isolated.controller.gate import Gate
+from windows_mcp_isolated.controller.shared_desktop import SharedDesktopManager
 from windows_mcp_isolated.controller.snapshot_cache import SnapshotCache
 from windows_mcp_isolated.controller.worker_manager import WorkerHandle, WorkerManager
 from windows_mcp_isolated.errors import (
@@ -37,6 +38,9 @@ class IsolationSession:
         self.settings = settings or Settings.from_env()
         self.gate = Gate()
         self.snapshot_cache = SnapshotCache()
+        # Shared real-desktop windows (user-owned; AI borrows in the background). Runs in
+        # this controller process on the default desktop; independent of the hidden worker.
+        self.shared = SharedDesktopManager(self.settings)
         self._manager = WorkerManager(self.settings)
         self._worker: WorkerHandle | None = None
         self._lifecycle_lock = threading.RLock()
@@ -411,6 +415,7 @@ class IsolationSession:
             "session_id": worker.session_id if worker else None,
             "desktop_ok": bool(worker.hello.get("desktop_ok")) if worker else False,
             "preview": preview,
+            "shared": self.shared.status_snapshot(),
             "last_error": self._last_error,
             "snapshot_epoch": self.snapshot_cache.epoch,
             "actions_count": len(self._actions),
@@ -430,6 +435,7 @@ class IsolationSession:
                 "private_clipboard": True,
                 "browser_cdp": self.settings.browser_cdp != "off",
                 "single_source_render": True,
+                "shared_windows": True,
             },
             "settings": {
                 "preview": self.settings.preview,
@@ -443,8 +449,13 @@ class IsolationSession:
                 "screenshot_scale": self.settings.screenshot_scale,
                 "max_image_size": list(self.settings.max_image_size),
                 "browser_cdp": self.settings.browser_cdp,
+                "shared_yield_idle_ms": self.settings.shared_yield_idle_ms,
             },
         }
+
+    def notify_state(self) -> None:
+        """Broadcast the current status (used after shared-window state changes)."""
+        self._emit_state()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -573,6 +584,7 @@ class IsolationSession:
             if state in (SessionState.IDLE, SessionState.STOPPED):
                 self.gate.set(SessionState.STOPPED)
                 self._reset_control_locked()
+                self.shared.release_all()
                 return self.status()
             if state is SessionState.STOPPING:
                 raise WMISError(ISOLATION_BUSY, "The isolated desktop session is already stopping.")
@@ -590,6 +602,7 @@ class IsolationSession:
             self.snapshot_cache.clear()
             self._latest_frame = None
             self._reset_control_locked()
+            self.shared.release_all()
             self._preview_runtime["rendering"] = False
             self._preview_runtime["has_frame"] = False
             self.gate.set(SessionState.STOPPED)

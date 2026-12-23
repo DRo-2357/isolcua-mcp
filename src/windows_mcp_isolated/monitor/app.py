@@ -651,6 +651,68 @@ class ElidedStatusLabel(QLabel):
         painter.end()
 
 
+class SharedPreviewWindow(QWidget):
+    """Read-only secondary window showing the latest frame of a user-shared real window.
+
+    The real window stays on the user's desktop; this preview is only the monitor's
+    observation copy (PrintWindow frames streamed by the controller over loopback).
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent, Qt.WindowType.Window)
+        self.setWindowTitle("IsolCUA 共享窗口预览")
+        self.resize(720, 540)
+        layout = QVBoxLayout(self)
+        self.title_label = QLabel("等待共享窗口画面…", self)
+        layout.addWidget(self.title_label)
+        self.image_label = QLabel("暂无画面", self)
+        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image_label.setMinimumSize(320, 200)
+        self.image_label.setStyleSheet("background:#0b1018; color:#9ca3af;")
+        layout.addWidget(self.image_label, 1)
+        self._pixmap: QPixmap | None = None
+
+    def update_frame(self, meta: dict[str, Any], data: bytes) -> None:
+        pixmap = QPixmap()
+        if not pixmap.loadFromData(data):
+            return
+        self._pixmap = pixmap
+        title = str(meta.get("title") or meta.get("exe") or "共享窗口")
+        share_id = str(meta.get("share_id") or "")
+        state = str(meta.get("state") or "active")
+        reason = str(meta.get("state_reason") or "")
+        scope = "后台输入" if str(meta.get("scope")) == "interact" else "仅观察"
+        state_text = "AI 处理中" if state == "active" else ("AI 已让位" if state == "yielded" else state)
+        if reason:
+            state_text += f"（{reason}）"
+        self.title_label.setText(f"{title} · {share_id} · {scope} · {state_text}")
+        self.setWindowTitle(f"IsolCUA 共享窗口预览 - {title}")
+        self._render()
+
+    def _render(self) -> None:
+        if self._pixmap is None:
+            return
+        avail = self.image_label.size()
+        if avail.width() < 8 or avail.height() < 8:
+            return
+        self.image_label.setPixmap(
+            self._pixmap.scaled(
+                avail,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._render()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        # Keep the window instance (with its latest frame) so it can be reopened.
+        self.hide()
+        event.ignore()
+
+
 class MonitorWindow(QMainWindow):
     def __init__(self, client: PreviewClient, *, debug: bool = False, runtime_dir: str | None = None) -> None:
         super().__init__()
@@ -665,6 +727,11 @@ class MonitorWindow(QMainWindow):
         self._owner = "user"
         self._pending: dict[str, Any] | None = None
         self._pending_deadline: float | None = None
+        self._shared_pending: dict[str, Any] | None = None
+        self._shared_sessions: list[dict[str, Any]] = []
+        self._shared_preview_window: SharedPreviewWindow | None = None
+        self._shared_latest: dict[str, tuple[dict[str, Any], bytes]] = {}
+        self._shared_preview_auto: set[str] = set()
         self._resolution = "1080p"
         self._tray_color = ""
         self._updating_ui = False
@@ -737,6 +804,34 @@ class MonitorWindow(QMainWindow):
         self.deny_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.deny_btn.clicked.connect(self._on_deny)
         bar.addWidget(self.deny_btn)
+
+        # Shared real-desktop window controls (user-only approval/recall).
+        self.share_allow_btn = QPushButton("允许共享", toolbar)
+        self.share_allow_btn.setObjectName("primary")
+        self.share_allow_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.share_allow_btn.setToolTip("允许 AI 在后台借用这个真实桌面窗口（不激活、不动键鼠）")
+        self.share_allow_btn.clicked.connect(self._on_share_allow)
+        self.share_allow_btn.setVisible(False)
+        bar.addWidget(self.share_allow_btn)
+
+        self.share_deny_btn = QPushButton("拒绝共享", toolbar)
+        self.share_deny_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.share_deny_btn.clicked.connect(self._on_share_deny)
+        self.share_deny_btn.setVisible(False)
+        bar.addWidget(self.share_deny_btn)
+
+        self.share_revoke_btn = QPushButton("收回共享", toolbar)
+        self.share_revoke_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.share_revoke_btn.clicked.connect(self._on_share_revoke)
+        self.share_revoke_btn.setVisible(False)
+        bar.addWidget(self.share_revoke_btn)
+
+        self.shared_preview_btn = QPushButton("共享预览", toolbar)
+        self.shared_preview_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.shared_preview_btn.setToolTip("查看共享真实窗口的最新画面（只读副本；真实窗口仍在你的桌面上）")
+        self.shared_preview_btn.clicked.connect(self._on_shared_preview)
+        self.shared_preview_btn.setVisible(False)
+        bar.addWidget(self.shared_preview_btn)
 
         bar.addStretch(1)
 
@@ -857,6 +952,7 @@ class MonitorWindow(QMainWindow):
         # ---- Client signals ----
         self.client.state_received.connect(self._on_state)
         self.client.frame_received.connect(self._on_frame)
+        self.client.shared_frame_received.connect(self._on_shared_frame)
         self.client.input_error.connect(self._on_input_error)
         self.client.control_error.connect(self._on_input_error)
         self.client.action_result.connect(self._on_action_result)
@@ -946,11 +1042,26 @@ class MonitorWindow(QMainWindow):
                 text = f"AI 申请控制 · {countdown} 后自动允许"
                 tooltip = "倒计时结束后将允许 AI 控制；点击“拒绝”或在画面中操作可保持你的控制。"
             color, tray_color = "#60a5fa", "#3b82f6"
+        elif self._shared_pending is not None:
+            req = self._shared_pending
+            title = str(req.get("title") or req.get("exe") or "窗口")
+            short = self.status_label.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 200)
+            scope_text = "仅观察" if str(req.get("scope")) != "interact" else "后台输入"
+            reason = str(req.get("reason") or "").strip()
+            text = f"AI 申请共享窗口：{short}（{scope_text}）"
+            tooltip = f"AI 申请在后台借用真实桌面窗口：{title}（{req.get('exe')}，PID {req.get('pid')}，{scope_text}）"
+            if reason:
+                tooltip += f"\n理由：{reason}"
+            tooltip += "\n窗口留在你的桌面上；允许后 AI 不激活窗口、不动键鼠，你一碰窗口它就让位。"
+            color, tray_color = "#60a5fa", "#3b82f6"
         elif state == "paused":
             text = "虚拟桌面已暂停"
             color, tray_color = "#94a3b8", "#94a3b8"
         else:
             text = "你在控制 · AI 未控制桌面" if self._status.get("control", {}).get("last_end_reason") in {"takeover", "released"} else "你在控制"
+            if self._shared_sessions:
+                yielded = any(str(s.get("state")) == "yielded" for s in self._shared_sessions)
+                text += f" · 共享中 {len(self._shared_sessions)}" + ("（AI 已让位）" if yielded else "")
             color, tray_color = "#34d399", "#10b981"
         self.status_label.setText(text)
         self.status_label.setToolTip(tooltip)
@@ -966,6 +1077,21 @@ class MonitorWindow(QMainWindow):
         self.deny_btn.setVisible(pending_visible)
         self.takeover_btn.setVisible(self._owner == "ai" and running)
         self.takeover_btn.setEnabled(running)
+        share_pending = self._shared_pending is not None
+        self.share_allow_btn.setVisible(share_pending)
+        self.share_allow_btn.setEnabled(share_pending)
+        self.share_deny_btn.setVisible(share_pending)
+        self.share_deny_btn.setEnabled(share_pending)
+        self.share_revoke_btn.setVisible(bool(self._shared_sessions))
+        self.share_revoke_btn.setEnabled(bool(self._shared_sessions))
+        self.shared_preview_btn.setVisible(bool(self._shared_sessions))
+        self.shared_preview_btn.setEnabled(bool(self._shared_sessions))
+        if self._shared_sessions:
+            self.shared_preview_btn.setText(f"共享预览 {len(self._shared_sessions)}")
+            self.share_revoke_btn.setToolTip(
+                "当前共享：" + "，".join(str(s.get("title") or s.get("exe") or s.get("share_id")) for s in self._shared_sessions)
+                + "。点击立即收回全部共享窗口。"
+            )
         self.resolution_combo.setEnabled(running)
         self.close_btn.setEnabled(running)
         self.resolution_combo.blockSignals(True)
@@ -1042,6 +1168,21 @@ class MonitorWindow(QMainWindow):
             self._pending_deadline = time.monotonic() + max(0.0, float(self._pending["remaining_seconds"]))
         else:
             self._pending_deadline = None
+        shared = status.get("shared") or {}
+        shared_pending = shared.get("pending_request") if isinstance(shared, dict) else None
+        self._shared_pending = shared_pending if isinstance(shared_pending, dict) else None
+        shared_sessions = shared.get("sessions") if isinstance(shared, dict) else None
+        self._shared_sessions = [s for s in shared_sessions if isinstance(s, dict)] if isinstance(shared_sessions, list) else []
+        if not self._shared_sessions:
+            self._shared_latest.clear()
+            self._shared_preview_auto.clear()
+            if self._shared_preview_window is not None and self._shared_preview_window.isVisible():
+                self._shared_preview_window.hide()
+        else:
+            active_ids = {str(s.get("share_id")) for s in self._shared_sessions}
+            for key in list(self._shared_latest):
+                if key not in active_ids:
+                    self._shared_latest.pop(key, None)
         settings = status.get("settings") or {}
         preview = status.get("preview") or {}
         resolution = str(preview.get("resolution") or settings.get("preview_resolution") or "1080p")
@@ -1206,7 +1347,7 @@ class MonitorWindow(QMainWindow):
         if action == "stop":
             self._finish_quit()
             return
-        if action in {"approve_control", "deny_control", "takeover", "set_resolution"}:
+        if action in {"approve_control", "deny_control", "takeover", "set_resolution", "approve_share", "deny_share", "revoke_share"}:
             status = data.get("status")
             if isinstance(status, dict):
                 self._on_state(status)
@@ -1226,6 +1367,47 @@ class MonitorWindow(QMainWindow):
         if self._owner != "ai":
             return
         self.client.post_control("takeover", timeout=8.0)
+
+    def _on_share_allow(self) -> None:
+        if self._shared_pending is None:
+            return
+        self.client.post_control("approve_share", request_id=self._shared_pending.get("id"), timeout=8.0)
+
+    def _on_share_deny(self) -> None:
+        if self._shared_pending is None:
+            return
+        self.client.post_control("deny_share", request_id=self._shared_pending.get("id"), timeout=8.0)
+
+    def _on_share_revoke(self) -> None:
+        self.client.post_control("revoke_share", timeout=8.0)
+
+    def _on_shared_frame(self, meta: dict[str, Any], data: bytes) -> None:
+        share_id = str(meta.get("share_id") or "")
+        if not share_id:
+            return
+        self._shared_latest[share_id] = (dict(meta), bytes(data))
+        if self._shared_sessions and share_id not in self._shared_preview_auto:
+            # First frame of a freshly approved share: open the read-only preview
+            # automatically so the user immediately sees the shared window's picture.
+            self._shared_preview_auto.add(share_id)
+            if self._shared_preview_window is None:
+                self._shared_preview_window = SharedPreviewWindow(self)
+            self._shared_preview_window.show()
+            self._shared_preview_window.raise_()
+        if self._shared_preview_window is not None and self._shared_preview_window.isVisible():
+            self._shared_preview_window.update_frame(meta, data)
+
+    def _on_shared_preview(self) -> None:
+        if self._shared_preview_window is None:
+            self._shared_preview_window = SharedPreviewWindow(self)
+        self._shared_preview_window.show()
+        self._shared_preview_window.raise_()
+        for item in self._shared_sessions:
+            share_id = str(item.get("share_id") or "")
+            latest = self._shared_latest.get(share_id)
+            if latest is not None:
+                self._shared_preview_window.update_frame(latest[0], latest[1])
+                break
 
     def _on_resolution_changed(self, index: int) -> None:
         if self._updating_ui:

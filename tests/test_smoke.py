@@ -26,6 +26,7 @@ EXPECTED_TOOLS = {
     "MultiSelect",
     "MultiEdit",
     "Clipboard",
+    "ShareWindow",
 }
 
 

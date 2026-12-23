@@ -16,8 +16,9 @@ INSTRUCTIONS = dedent(
     Use IsolCUA (isolcua-mcp) to see and operate a hidden, AI-only Windows desktop.
     This is an independent open-source MCP project: it borrows Windows-MCP-compatible tool
     names and workflow (Snapshot labels, Click/Type/Scroll/Move/Shortcut, WaitFor, App,
-    DisplayInventory, MultiEdit/MultiSelect, private Clipboard) but never drives the user's
-    default desktop and never modifies the installed Windows-MCP.
+    DisplayInventory, MultiEdit/MultiSelect, private Clipboard, ShareWindow) but never drives the user's
+    default desktop mouse/keyboard and never modifies the installed Windows-MCP. The opt-in, user-approved
+    ShareWindow mode borrows a specific real-desktop window in the background without activation.
 
     Workflow:
     - Call IsolationStatus first if you need state; desktop tools start the hidden desktop
@@ -37,6 +38,16 @@ INSTRUCTIONS = dedent(
       It does NOT use the user's real mouse/keyboard or system clipboard.
     - Unsupported applications/controls (GPU/Canvas, some WPF, Store/UWP, real-pointer or
       raw-input widgets) return an explicit error instead of falling back to the user's desktop.
+    - To borrow an already-running REAL-desktop window (e.g. WeChat) in the background, use
+      ShareWindow(action='list') then ShareWindow(action='start', window_id=..., scope='observe'|'interact').
+      The request stays pending until the USER approves it in the monitor window; AI cannot approve
+      itself. Use target='shared:<share_id>' with Screenshot/Snapshot/Click/Type/Scroll. The window
+      stays on the user's desktop and is never activated, raised, hidden, moved or cloaked. Other
+      windows may cover it: occlusion does not block observation or posted-message input, but the
+      shared window must not be minimized or hidden. AI yields automatically (WINDOW_YIELDED) when
+      the user touches it, uses physical input, moves the window, when it (or the same app) is in
+      the foreground, or when an action makes the app open a new window (call Snapshot again).
+      Only posted window messages are used for input.
     - Pause/Resume/Stop are available via IsolationControl and the localhost preview page.
       Never claim success for an unverified operation.
 

@@ -65,6 +65,25 @@ def ensure_and_request(
     return session.request(method, params or {}, mutating=mutating, timeout=timeout)
 
 
+def parse_shared_target(target: Any) -> str | None:
+    """Return the share id for target='shared:<id>' (or a bare 's<digits>' id), else None."""
+    if target is None:
+        return None
+    raw = str(target).strip()
+    if not raw:
+        return None
+    import re
+
+    if raw.startswith("shared:"):
+        share_id = raw.split(":", 1)[1].strip()
+        if not share_id:
+            raise ValueError("target='shared:' is missing a share id")
+        return share_id
+    if re.fullmatch(r"s\d+", raw):
+        return raw
+    raise ValueError("target must be 'shared:<share_id>' (for example target='shared:s1')")
+
+
 def resolve_target(session: Any, loc: Any, label: Any) -> tuple[list[int], dict[str, Any] | None]:
     """Resolve [x, y] from loc or a Snapshot label; returns (loc, label_entry)."""
     loc_parsed = as_loc(loc)

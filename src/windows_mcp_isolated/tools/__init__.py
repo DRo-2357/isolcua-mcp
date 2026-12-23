@@ -14,6 +14,7 @@ from windows_mcp_isolated.tools import (
     input,
     isolation,
     multi,
+    share,
     snapshot,
 )
 
@@ -25,6 +26,7 @@ _MODULES: tuple[Any, ...] = (
     display,
     multi,
     clipboard,
+    share,
 )
 
 

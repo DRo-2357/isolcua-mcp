@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import logging
 import os
@@ -56,6 +58,7 @@ class PreviewServer:
         self._html = (Path(__file__).parent / "static" / "index.html").read_text(encoding="utf-8")
         self._input_queue: queue.Queue[tuple[str, WebSocket, dict[str, Any]] | None] = queue.Queue()
         self._input_thread: threading.Thread | None = None
+        self._shared_preview_thread: threading.Thread | None = None
         self._monitor_lock = threading.RLock()
         self._monitor_proc: subprocess.Popen[bytes] | None = None
         self._monitor_sid: str | None = None
@@ -102,6 +105,8 @@ class PreviewServer:
         self.broker._sync_session_status()
         self._input_thread = threading.Thread(target=self._input_loop, name="wmis-preview-input-worker", daemon=True)
         self._input_thread.start()
+        self._shared_preview_thread = threading.Thread(target=self._shared_preview_loop, name="wmis-shared-preview", daemon=True)
+        self._shared_preview_thread.start()
         print(f"[isolcua-mcp] Preview: {self.url}", file=sys.stderr, flush=True)
         logger.info("preview server started on 127.0.0.1:%s (on-demand rendering)", self.port)
 
@@ -129,6 +134,8 @@ class PreviewServer:
             self._thread.join(timeout=3.0)
         if self._input_thread is not None:
             self._input_thread.join(timeout=2.0)
+        if self._shared_preview_thread is not None:
+            self._shared_preview_thread.join(timeout=2.0)
         self.session.set_preview_info(ready=False, port=None, url_file=None)
         try:
             url_file = self.settings.runtime_path / "preview-url.txt"
@@ -171,6 +178,14 @@ class PreviewServer:
             return JSONResponse({"ok": False, "error": "invalid JSON body"}, status_code=400)
         action = str((body or {}).get("action") or "").lower()
         payload = body or {}
+
+        def _share_action(fn: Any) -> Any:
+            def _run() -> Any:
+                result = fn()
+                self.session.notify_state()
+                return result
+            return _run
+
         actions = {
             "pause": self.session.pause,
             "resume": self.session.resume,
@@ -181,6 +196,11 @@ class PreviewServer:
             "approve_control": lambda: self.session.approve_control(payload.get("request_id")),
             "deny_control": lambda: self.session.deny_control(payload.get("request_id")),
             "set_resolution": lambda: self.session.set_preview_resolution(str(payload.get("resolution") or "")),
+            # User-only shared-window controls. AI cannot approve its own share request.
+            "approve_share": _share_action(lambda: self.session.shared.approve_share(payload.get("request_id"))),
+            "deny_share": _share_action(lambda: self.session.shared.deny_share(payload.get("request_id"))),
+            "revoke_share": _share_action(lambda: self.session.shared.revoke_share(payload.get("share_id") or None)),
+            "resume_share": _share_action(lambda: self.session.shared.resume_share(payload.get("share_id") or None)),
         }
         handler = actions.get(action)
         if handler is None:
@@ -479,6 +499,62 @@ class PreviewServer:
                 asyncio.get_running_loop().create_task(current.close())
             except Exception:
                 pass
+
+    # ------------------------------------------------------------------
+    # Shared real-window preview (read-only, on demand; text JSON frames avoid
+    # interleaving with the hidden-desktop binary frame stream)
+    # ------------------------------------------------------------------
+    def _shared_preview_loop(self) -> None:
+        last_sig: dict[str, str] = {}
+        while not self._stop_event.is_set():
+            try:
+                try:
+                    viewers_active = int((self.broker.status() or {}).get("viewers_active") or 0)
+                except Exception:
+                    viewers_active = 0
+                has_clients = bool(self._clients) and viewers_active > 0
+                sessions = self.session.shared.active_sessions() if has_clients else []
+            except Exception:
+                sessions = []
+                has_clients = False
+            if not has_clients or not sessions:
+                last_sig.clear()
+                self._stop_event.wait(0.3)
+                continue
+            for session in sessions:
+                if self._stop_event.is_set():
+                    break
+                try:
+                    frame = self.session.shared.preview_jpeg(
+                        session.share_id,
+                        max_width=640,
+                        quality=self.settings.preview_jpeg_quality,
+                    )
+                except Exception:
+                    last_sig.pop(session.share_id, None)
+                    continue
+                sig = hashlib.md5(frame["data"], usedforsecurity=False).hexdigest()
+                if last_sig.get(session.share_id) == sig:
+                    continue
+                last_sig[session.share_id] = sig
+                loop = self._loop
+                if loop is not None and loop.is_running():
+                    try:
+                        asyncio.run_coroutine_threadsafe(self._broadcast_shared_frame(frame["meta"], frame["data"]), loop)
+                    except Exception:
+                        pass
+            self._stop_event.wait(0.4)
+
+    async def _broadcast_shared_frame(self, meta: dict[str, Any], jpeg: bytes) -> None:
+        clients = await self._clients_snapshot()
+        if not clients:
+            return
+        message = {
+            "type": "shared_frame",
+            "meta": meta,
+            "jpeg": base64.b64encode(jpeg).decode("ascii"),
+        }
+        await asyncio.gather(*(self._send_json(ws, message) for ws in clients), return_exceptions=True)
 
     # ------------------------------------------------------------------
     # Preview input worker (off the event loop)

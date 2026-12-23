@@ -108,6 +108,69 @@ def test_main_window_tools_only_and_hidden_debug_by_default() -> None:
         window._finish_quit()
 
 
+def test_shared_window_buttons_and_status() -> None:
+    window = _make_window(debug=False)
+    try:
+        pending = {
+            "id": 3,
+            "title": "微信",
+            "exe": "Weixin.exe",
+            "pid": 1234,
+            "scope": "interact",
+            "reason": "整理未读消息",
+        }
+        status = _status("user", state="running")
+        status["shared"] = {"pending_request": pending, "sessions": []}
+        window._on_state(status)
+        assert not window.share_allow_btn.isHidden() and not window.share_deny_btn.isHidden()
+        assert window.share_revoke_btn.isHidden()
+        assert "AI 申请共享窗口" in window.status_label.text()
+        assert "微信" in window.status_label.text()
+        assert "后台输入" in window.status_label.text()
+        assert "整理未读消息" in window.status_label.toolTip()
+
+        active = _status("user", state="running")
+        active["shared"] = {
+            "pending_request": None,
+            "sessions": [{"share_id": "s1", "title": "微信", "exe": "Weixin.exe", "scope": "interact", "state": "yielded"}],
+        }
+        window._on_state(active)
+        assert window.share_allow_btn.isHidden() and window.share_deny_btn.isHidden()
+        assert not window.share_revoke_btn.isHidden()
+        assert "共享中 1" in window.status_label.text()
+        assert "AI 已让位" in window.status_label.text()
+        assert "微信" in window.share_revoke_btn.toolTip()
+
+        jpeg = _jpeg_bytes(320, 200)
+        assert not window.shared_preview_btn.isHidden()
+        assert window._shared_preview_window is None
+        window._on_shared_frame({"share_id": "s1", "title": "微信", "scope": "interact", "state": "active"}, jpeg)
+        preview = window._shared_preview_window
+        # The first frame of a freshly approved share opens the preview automatically.
+        assert preview is not None and preview.isVisible()
+        assert "微信" in preview.title_label.text()
+        assert "后台输入" in preview.title_label.text()
+        assert preview.image_label.pixmap() is not None and not preview.image_label.pixmap().isNull()
+        # Manual reopen via the toolbar button also works after the user closes it.
+        preview.hide()
+        assert not preview.isVisible()
+        window._on_shared_frame({"share_id": "s1", "title": "微信", "scope": "interact", "state": "active"}, jpeg)
+        assert not preview.isVisible()
+        window._on_shared_preview()
+        assert preview.isVisible()
+        # A yielded frame updates the same preview window's state text.
+        window._on_shared_frame({"share_id": "s1", "title": "微信", "scope": "interact", "state": "yielded", "state_reason": "target_foreground"}, jpeg)
+        assert "AI 已让位" in preview.title_label.text() and "target_foreground" in preview.title_label.text()
+        # Preview stays open without changing the user's real window; closing revokes nothing.
+        window._on_state(_status("user", state="running"))
+        assert window.share_revoke_btn.isHidden()
+        assert window.shared_preview_btn.isHidden()
+        assert "共享中" not in window.status_label.text()
+        assert preview.isHidden()
+    finally:
+        window._finish_quit()
+
+
 def test_tray_exit_closes_virtual_desktop_when_running(monkeypatch) -> None:
     window = _make_window(debug=False)
     try:

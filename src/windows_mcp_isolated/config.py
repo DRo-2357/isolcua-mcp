@@ -89,6 +89,9 @@ class Settings:
     screenshot_scale: float = 1.0
     max_image_size: tuple[int, int] = (1920, 1080)
     browser_cdp: str = "auto"
+    # Shared real-desktop windows: any physical input within this window makes AI yield.
+    shared_yield_idle_ms: int = 500
+    shared_uia_timeout: float = 8.0
     runtime_dir: Path = Path(".runtime")
     log_level: str = "INFO"
 
@@ -139,6 +142,8 @@ class Settings:
             screenshot_scale=scale,
             max_image_size=_env_size("WMIS_MAX_IMAGE_SIZE", (1920, 1080)),
             browser_cdp=cdp,
+            shared_yield_idle_ms=max(0, _env_int("WMIS_SHARED_YIELD_IDLE_MS", 500)),
+            shared_uia_timeout=max(1.0, _env_float("WMIS_SHARED_UIA_TIMEOUT", 8.0)),
             runtime_dir=runtime_dir,
             log_level=os.getenv("WMIS_LOG_LEVEL", "INFO").strip().upper(),
         )

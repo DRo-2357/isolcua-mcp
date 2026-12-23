@@ -24,6 +24,7 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 WS_OVERLAPPEDWINDOW = 0x00CF0000
+WS_POPUP = 0x80000000
 WS_CHILD = 0x40000000
 WS_VISIBLE = 0x10000000
 WS_BORDER = 0x00800000
@@ -128,6 +129,12 @@ def main() -> int:
     parser.add_argument("--height", type=int, default=420)
     parser.add_argument("--hwnd-file", default="")
     parser.add_argument("--hang", action="store_true", help="Stop pumping messages after the window is shown.")
+    parser.add_argument("--popup-on-click", action="store_true", help="Open a second top-level window after the button is clicked.")
+    parser.add_argument(
+        "--transparent-overlay",
+        action="store_true",
+        help="Add a WS_EX_TRANSPARENT child covering the client (like Chromium's Intermediate D3D Window).",
+    )
     args = parser.parse_args()
     try:
         user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -145,6 +152,25 @@ def main() -> int:
             if notification == BN_CLICKED and control_id == 102:
                 user32.SetWindowTextW(handles.get("label", 0), "Button clicked")
                 user32.SendMessageW(handles.get("listbox", 0), LB_ADDSTRING, 0, ctypes.cast(ctypes.c_wchar_p("clicked"), ctypes.c_void_p).value or 0)
+                if args.popup_on_click and not handles.get("popup"):
+                    popup = user32.CreateWindowExW(
+                        0x08000000 | 0x00000080,  # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+                        "WmisTestWindowClass",
+                        "WMIS Popup",
+                        WS_POPUP,
+                        320,
+                        320,
+                        360,
+                        200,
+                        None,
+                        None,
+                        hinstance,
+                        None,
+                    )
+                    if popup:
+                        handles["popup"] = int(popup)
+                        user32.ShowWindow(popup, 4)  # SW_SHOWNOACTIVATE
+                        user32.UpdateWindow(popup)
             return 0
         if msg == WM_CLOSE:
             user32.DestroyWindow(hwnd)
@@ -216,6 +242,24 @@ def main() -> int:
         100,
         104,
     )
+    if args.transparent_overlay:
+        overlay = user32.CreateWindowExW(
+            0x00000020,  # WS_EX_TRANSPARENT
+            "STATIC",
+            "",
+            WS_CHILD | WS_VISIBLE,
+            0,
+            0,
+            620,
+            420,
+            hwnd,
+            wintypes.HMENU(105),
+            hinstance,
+            None,
+        )
+        if not overlay:
+            raise ctypes.WinError(ctypes.get_last_error())
+        handles["overlay"] = int(overlay)
     user32.ShowWindow(hwnd, SW_SHOW)
     user32.UpdateWindow(hwnd)
 

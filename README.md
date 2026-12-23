@@ -9,6 +9,13 @@ foreground focus, or screen. A native **PySide6 monitor window / system tray**
 shows the AI desktop in real time, lets the user approve control requests, and
 supports manual takeover.
 
+It can also **share an already-running window on the user's real desktop** with
+AI in the background (see `ShareWindow` below): the window is never moved,
+restarted, hidden or activated; other windows may cover it without blocking AI
+observation or posted-message input (it must not be minimized or hidden); the
+user approves it explicitly, can revoke it at any time, and AI yields
+automatically as soon as the user touches it.
+
 > **Project status:** `0.1.0`, under active development. APIs, tools, and
 > behavior may change before a stable release.
 
@@ -43,8 +50,29 @@ supports manual takeover.
 - **Monitor takeover input:** while the user holds control, the monitor frame
   accepts clicks, drags, wheel, and keyboard input (including IME text). AI
   desktop actions return `CONTROL_REQUIRED` during manual takeover.
-- **16 MCP tools** aligned with the Windows-MCP tool surface: UIA snapshots /
+- **17 MCP tools** aligned with the Windows-MCP tool surface: UIA snapshots /
   element actions, posted window-message input, and input read-back.
+- **Shared real-desktop windows (`ShareWindow`, Route A):** the user can hand an
+  already-running window on the real desktop (for example WeChat) to AI without
+  moving or restarting it. The window stays on the user's desktop and AI borrows
+  it in the background: `PrintWindow` observation plus read-only UIA snapshots,
+  and **posted window messages only** for input (no activation, no window
+  move/resize/hide/cloak, no UIA writes, no physical mouse/keyboard, no system
+  clipboard). Other windows may cover the shared window: occlusion does not
+  block `PrintWindow` observation or background input — only the shared
+  window's own client area is checked — but the window must not be minimized or
+  hidden. The share stays pending until the **user** approves it in the
+  monitor window; AI cannot approve itself. The user can revoke at any time, and
+  AI yields automatically when the target window (or another window of the same
+  app) is in the foreground, when physical input was just seen, when the window
+  moved/resized, when it is hidden/minimized (for example in the tray), or when
+  an action makes the app open a new top-level window (call `Snapshot` again to
+  acknowledge it). Use
+  `target="shared:<share_id>"` with `Screenshot` / `Snapshot` / `Click` / `Type` /
+  `Scroll`. While a monitor viewer is visible, the controller also streams
+  read-only `shared_frame` preview JPEGs; the monitor's **共享预览** button opens
+  a secondary window showing the shared window's latest frame and AI/yield state
+  (the real window stays on the user's desktop).
 - **Single-source rendering:** every frame pixel comes from each window's own
   `PrintWindow(PW_RENDERFULLCONTENT)` bitmap, captured in an independent helper
   process with shared-memory zero-copy buffers. CDP is used only for input,
@@ -87,6 +115,7 @@ uv run isolcua-mcp serve --no-preview
 | 类别 | 工具 |
 |---|---|
 | 隔离管理 | `IsolationStatus`, `IsolationControl(action=start\|pause\|resume\|stop\|cleanup\|request_control)` |
+| 共享真实窗口 | `ShareWindow(action=list\|start\|status\|release)`（用户批准/收回只在监视窗口或本地控制接口；`target="shared:<share_id>"`） |
 | 观察 | `Screenshot`, `Snapshot`（标注 + label 缓存；`use_dom=True` 需已附加 CDP 的浏览器） |
 | 输入 | `Click`, `Type`, `Scroll`, `Move`, `Shortcut`, `Wait`, `WaitFor` |
 | 应用/显示 | `App`（`launch` / `launch_executable` / `resize` / `switch`）, `DisplayInventory` |
@@ -140,6 +169,8 @@ OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
 - **1080p**：档位表示最大边界框，2560×1600 隐藏桌面等比缩放：1080p → 1728×1080，720p → 1152×720，480p → 768×480；`WMIS_PREVIEW_MAX_WIDTH` 可作额外宽度上限（默认 0 = 不限制）。
 - **AI 指针**：worker 在 AI 的点击/移动/拖拽/滚轮/输入动作时记录虚拟屏坐标；帧元数据携带 `pointer {x,y,visible,down,seq,press_seq,press_ts,action,source}`；监控窗口只在 `control_owner=ai` 时绘制指针与点击波纹，接管后隐藏。
 - **控制申请**：服务端计时，`pending_request` 到期且 `user_active=false` 时自动转为 `owner=ai`；用户点击「拒绝」或倒计时期间在预览画面输入任意桌面操作，都不会自动放行。AI 控制无到期时间；用户 `takeover` 立即收回，`release` 只结束用户输入态，不会把控制权自动交还 AI。
+- **共享真实窗口（`ShareWindow`）流程**：`ShareWindow(action='list')` 查看真实桌面候选窗口 → `start(window_id=..., scope='observe'|'interact')` 发起申请（保持 `pending_user_approval`，**不会自动批准**）→ 监视窗口显示“允许共享 / 拒绝共享”，由用户点头；批准后得到 `share_id`，用 `target="shared:<share_id>"` 调 `Screenshot/Snapshot/Click/Type/Scroll`（只观察 scope 下输入返回 `SHARE_READ_ONLY`）；监视窗口「收回共享」或用户点目标窗口即收回/让位。共享逻辑在控制器的真实桌面进程运行：隐藏桌面 worker 与共享互不影响，共享不需要隐藏桌面运行（但监视窗口仅在虚拟桌面运行期间显示，本地控制接口 `/api/control` 的 `approve_share`/`deny_share`/`revoke_share`/`resume_share` 为受 token 保护的用户入口）。监视窗口接入预览查看者且可见时，预览服务还以只读方式按需抓取共享窗口，缩放成 JPEG 通过回环 WebSocket 文本消息 `shared_frame` 推送（内容签名未变化不重复推）；共享批准后第一帧会自动弹出独立只读预览窗（之后可用工具栏「共享预览 N」按钮重开），显示标题、共享号、授权范围与“AI 处理中 / AI 已让位（原因）”，共享结束或收回时自动隐藏。
+- **共享窗口/让位仲裁**：每次只读观察或输入前评估：目标窗口或同进程窗口在前台（`target_foreground`）、最近 `WMIS_SHARED_YIELD_IDLE_MS` 内有物理输入（`user_input_recent`）、窗口几何与上次 Snapshot 基线不一致（`geometry_changed`）、窗口隐藏/最小化（`window_hidden`，报 `WINDOW_NOT_RENDERABLE`）、动作后同进程出现新的顶层可见窗口（`app_window_opened`，返回 `WINDOW_YIELDED`，调用一次新 `Snapshot` 确认后解除）或无法唯一找回（`window_lost`）。命中即返回 `WINDOW_YIELDED`/对应错误，隐藏桌面操作不受影响；条件解除后自动回到 `active`。窗口被销毁重建（同 PID + 同窗口类且唯一）时透明重绑并清除标签与几何基线。**遮挡不阻止观察或输入**：输入仅校验落点在共享窗口自己的客户区内，并只遍历共享窗口自己的子窗口树（不查桌面 z-order；跳过 `WS_EX_TRANSPARENT` 渲染表面）：Chromium 的透明 `Intermediate D3D Window` 被跳过，消息落到 `Chrome_WidgetWin_1`；经典控件仍落到按钮/输入框等；被其他窗口（含全屏终端）完全遮挡时仍可后台 `Click/Type/Scroll` 且绝不激活或置前共享窗口；`Screenshot/Snapshot` 仍用 `PrintWindow` 抓窗口自己的位图，并在 `occluded` 字段/文本中提示遮挡（不影响状态）。
 - **CDP 稳定性与多标签/多窗口跟随**：CDP 收发分离（独立 writer 线程发送，reader 只读响应）；主线程仅在请求队列空闲时（每 ≥1.5 秒、UIA 超时 0.2 秒）读取浏览器当前选中的 TabItem 并自动重连到对应页面目标，输入热路径不再做任何 UIA/切目标查询；服务端只对无按键的悬停 move 做队列合并，拖拽 move（`buttons != 0`）按顺序全部送入 worker，避免长按拖动丢步；输入超时后也会重连当前活动目标并重试一次。
 - **人工接管输入（拖拽/键盘/浏览器外壳）**：页面内点击/拖动/滚轮/键盘走 CDP，并在浏览器窗口移动、缩放、最大化后刷新 CDP 几何缓存；点击页面输入框后普通字符、退格/回车等特殊键与中文输入法提交均正确路由。浏览器地址栏、标签与工具栏通过 UIA 回退聚焦/触发，地址栏与工具栏输入框的文本与退格通过 UI Automation 值写入并回读（首次输入替换地址栏整段内容）；带标题的浏览器气泡（如 Edge「还原页面」）不再被当作模态弹窗吞掉页面点击/移动，弹窗关闭失败时继续正常路由输入，残留的 pointer-swallow/手势状态在新按下、接管时会清理。
 - **多浏览器窗口 CDP 跟随**：同一浏览器进程存在多个顶层窗口时，CDP 活动目标解析按 EnumWindows 的 z 序优先选择最顶层浏览器窗口；`App(mode="switch")` 及 CDP AI 点击发现目标窗口不是当前顶层浏览器窗口时会自动重连到该窗口当前选中的标签页，避免切到另一个 Edge 窗口后仍操作旧窗口的页面。
@@ -148,7 +179,8 @@ OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
 - **帧率口径**：监控窗口右侧信息区（窗口选择之后、接管控制之前）显示两个数——`帧率` = 最近 1 秒收到的帧数（`stale=false` 且序号变化），`新画面` = 其中画面真正变化的帧数（`unchanged=false`）；2 s 没有新帧时显示"画面未更新 Ns"；有降级窗口时显示"降级 N 窗口"。状态与审批位于工具栏左侧，信息标签宽度按字体度量一次算定，因此 FPS 数字位数变化不会移动状态、审批或其他按钮；空白的"画面未更新 / 降级"不占位。
 - **输入路由**：UIA Patterns（Invoke/Toggle/Select/Value/Scroll 等）→ `PostMessage/SendMessageTimeoutW` 窗口消息 → 浏览器 CDP。**不使用** `SetCursorPos` / `mouse_event` / `keybd_event` / `SendInput` / 默认桌面截屏/系统剪贴板。
 - **浏览器**：`App` 启动 Chrome/Edge/Brave 时自动附加固定持久化专用 `--user-data-dir=<runtime>/profiles/persistent-<browser>`、`--remote-debugging-port=0` 与抗遮挡/后台节流启动参数（保留 `--disable-sync` 避免账号同步弹窗），通过 `DevToolsActivePort` 连接回环 CDP；跨会话保留 Cookie、登录状态、历史、扩展与保存的密码自动填充，仍不触碰真实 Edge/Chrome 的用户资料目录。`Snapshot(use_dom=True)` 返回页面 DOM 元素，点击/输入/滚动走 CDP；画面不依赖 CDP。
-- **不静默回退**：不支持的应用/操作（GPU 直绘/游戏/Canvas、部分 WPF、Store/UWP、需要真实指针/输入法的控件、依赖系统键盘状态的快捷键等）返回明确的 `Error[CODE]`，绝不退回用户默认桌面执行。
+- **不静默回退**：不支持的应用/操作（GPU 直绘/游戏/Canvas、部分 WPF、Store/UWP、需要真实指针/输入法的控件、依赖系统键盘状态的快捷键等）返回明确的 `Error[CODE]`，绝不退回用户默认桌面执行。共享真实窗口（`ShareWindow`）是**显式、逐窗经用户批准**的独立通道，不是回退。
+- **共享真实窗口（Route A）的实测依据与边界**：Phase 0 实测发现隐藏桌面进程**完全无法访问**用户桌面的 HWND（`IsWindow` 为假、UIA 失败），因此共享逻辑运行在控制器的真实桌面进程，而不是隐藏 worker；`DWMWA_CLOAK` 对外部进程返回 `E_ACCESSDENIED`，所以共享窗口**不会被隐藏**，始终留在用户桌面上。标准 Win32 控件的 `PrintWindow`、只读 UIA 树、无激活 `PostMessage` 点击与 `WM_SETTEXT` 输入可用（实测焦点不变）；UIA 的 `ValuePattern.SetValue` 会把目标窗口带到前台，因此共享模式**禁止 UIA 写入**。实测微信（`Weixin.exe`，Qt 自绘 `Qt51514QWindowIcon`）的 UIA 树只有 3 个 Pane、无任何 Pattern：可以抓图观察，但后台消息输入对该类应用**未验证且很可能无效**，能力预检会在 Snapshot 中明确提示；需要在前台/激活才能生效的操作在共享模式下只报错、不抢焦点。共享不是隔离：AI 操作的是用户的真实会话与数据，拒绝/收回靠用户点窗口、监视窗口「收回共享」或直接接管。允许遮挡后的已知边界：被遮挡的 Chromium/Edge 仍接受发往顶层窗口 `Chrome_WidgetWin_1` 的 posted 鼠标消息（透明 `Intermediate D3D Window` 不处理输入，代码遍历共享窗口自己的子窗口树并跳过 `WS_EX_TRANSPARENT` 子窗，消息落到顶层窗口；实测遮挡下点击历史对话/「开启新对话」使地址栏路由变化，会话保持 `active`、前台不变）；但被遮挡时 Chromium 可能节流重绘，renderer 内容画面会停在旧帧（`PrintWindow` 只反映浏览器外壳更新，恢复可见后才呈现），对部分无焦点输入（如滚轮、文本输入）也可能无响应，页面内控件也可能不在只读 UIA 树中（实测仅到整页 `Document`）；经典 Win32 控件不受遮挡影响。这些属于应用自身行为，共享模式不会置前窗口来“激活”它；后续可按实测叠加 WGC 抓帧或浏览器 CDP（需事先以调试端口启动）等应用层通道。
 
 ## 已知边界
 
@@ -190,6 +222,8 @@ OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
 | `WMIS_CAPTURE_TIMEOUT` / `WMIS_UIA_TIMEOUT` / `WMIS_STEP_TIMEOUT` | `15` / `30` / `30` 秒 | 各阶段超时 |
 | `WMIS_LAUNCH_TIMEOUT` | `15` 秒 | 应用启动后等待隐藏桌面窗口 |
 | `WMIS_BROWSER_CDP` | `auto` | `off` / `auto` / `on`（浏览器 CDP 支持） |
+| `WMIS_SHARED_YIELD_IDLE_MS` | `500` | 共享窗口：用户最近一次物理输入距今小于该值（毫秒）时 AI 自动让位 |
+| `WMIS_SHARED_UIA_TIMEOUT` | `8.0` | 共享窗口只读 UIA 快照超时（秒） |
 | `WMIS_RUNTIME_DIR` | `.runtime` | 日志、probe、浏览器 profile 目录（已 gitignore） |
 | `WMIS_LOG_LEVEL` | `INFO` | 日志级别 |
 
@@ -202,7 +236,8 @@ src/windows_mcp_isolated/
 ├─ __main__.py               CLI：serve / doctor / --version
 ├─ config.py / errors.py / models.py / server.py
 ├─ tools/                    MCP 工具定义（isolation, snapshot, input, app, display, multi, clipboard）
-├─ controller/               会话状态机、门控、控制申请、worker 管理、Snapshot label 缓存、PreviewBroker
+├─ controller/               会话状态机、门控、控制申请、worker 管理、Snapshot label 缓存、PreviewBroker、
+│                            shared_desktop.py（共享真实窗口：真实桌面枚举/审批/让位仲裁/采集/后台消息输入）
 ├─ bridge/                   双命名管道传输、帧协议、RPC、独立帧通道（frames.py）
 ├─ runtime/                  worker、Win32 API、窗口枚举、渲染管线（capture.py）、采集子进程
 │                            （capture_helper.py / capture_ipc.py / capture_service.py）、

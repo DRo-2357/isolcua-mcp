@@ -373,10 +373,14 @@ user32.GetSystemMetrics.restype = ctypes.c_int
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
 user32.EnumWindows.restype = wintypes.BOOL
+user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+user32.EnumChildWindows.restype = wintypes.BOOL
 user32.IsWindow.argtypes = [wintypes.HWND]
 user32.IsWindow.restype = wintypes.BOOL
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsWindowEnabled.argtypes = [wintypes.HWND]
+user32.IsWindowEnabled.restype = wintypes.BOOL
 user32.IsIconic.argtypes = [wintypes.HWND]
 user32.IsIconic.restype = wintypes.BOOL
 user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
@@ -465,6 +469,15 @@ user32.GetDesktopWindow.restype = wintypes.HWND
 user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
 user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+user32.GetLastInputInfo.restype = wintypes.BOOL
+kernel32.GetTickCount64.restype = ctypes.c_uint64
 
 gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
 gdi32.CreateCompatibleDC.restype = wintypes.HDC
@@ -748,6 +761,27 @@ def is_window(hwnd: int) -> bool:
 
 def is_window_visible(hwnd: int) -> bool:
     return bool(user32.IsWindowVisible(wintypes.HWND(hwnd)))
+
+
+def is_window_enabled(hwnd: int) -> bool:
+    return bool(user32.IsWindowEnabled(wintypes.HWND(hwnd)))
+
+
+def get_parent(hwnd: int) -> int:
+    return hwnd_int(user32.GetParent(wintypes.HWND(hwnd)))
+
+
+def enum_child_windows(hwnd: int) -> list[int]:
+    """Enumerate child/descendant windows of ``hwnd`` (EnumChildWindows order)."""
+    handles: list[int] = []
+
+    def _callback(child: Any, _lparam: Any) -> bool:
+        handles.append(hwnd_int(child))
+        return True
+
+    callback = WNDENUMPROC(_callback)
+    user32.EnumChildWindows(wintypes.HWND(hwnd), callback, 0)
+    return handles
 
 
 def is_iconic(hwnd: int) -> bool:
@@ -1083,6 +1117,20 @@ def get_cursor_pos() -> tuple[int, int]:
 
 def get_foreground_window() -> int:
     return hwnd_int(user32.GetForegroundWindow())
+
+
+def get_last_input_age_ms() -> int | None:
+    """Milliseconds since the last physical mouse/keyboard input in this session."""
+    info = LASTINPUTINFO()
+    info.cbSize = ctypes.sizeof(LASTINPUTINFO)
+    if not user32.GetLastInputInfo(ctypes.byref(info)):
+        return None
+    tick = int(kernel32.GetTickCount64()) & 0xFFFFFFFF
+    elapsed = (tick - int(info.dwTime)) & 0xFFFFFFFF
+    # dwTime wraps every 49.7 days; a value beyond a day is treated as "old".
+    if elapsed > 86_400_000:
+        return 86_400_000
+    return elapsed
 
 
 def get_clipboard_sequence_number() -> int:

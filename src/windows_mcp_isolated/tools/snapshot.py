@@ -15,7 +15,7 @@ from windows_mcp_isolated.compat.snapshot_format import (
 )
 from windows_mcp_isolated.controller.session import get_session
 from windows_mcp_isolated.errors import UNSUPPORTED_INTERACTION, WMISError
-from windows_mcp_isolated.tools._helpers import _summarize, ensure_and_request, run_action
+from windows_mcp_isolated.tools._helpers import _summarize, ensure_and_request, parse_shared_target, run_action
 
 
 def register(mcp: Any) -> None:
@@ -26,6 +26,9 @@ def register(mcp: Any) -> None:
             "Skips UI tree extraction for speed. Set display=[0] to select a display index; "
             "region=[left, top, right, bottom] crops the capture in hidden-desktop screen coordinates; "
             "save_path saves the PNG (existing files are never overwritten). "
+            "target='shared:<share_id>' captures a user-owned real-desktop window that the user shared via ShareWindow "
+            "(background observation only; works even when other windows cover it and never activates it; "
+            "region/display/annotation do not apply). "
             "Use Snapshot when you need labelled interactive elements."
         ),
         annotations=ToolAnnotations(
@@ -43,6 +46,7 @@ def register(mcp: Any) -> None:
         display: list[int] | str | None = None,
         region: list[int] | str | None = None,
         save_path: str | None = None,
+        target: str | None = None,
     ) -> list[Any]:
         session = get_session()
 
@@ -50,6 +54,17 @@ def register(mcp: Any) -> None:
             annotate = as_bool(use_annotation, "use_annotation", False)
             display_list = as_int_list(display, "display")
             region_list = as_region(region)
+            share_id = parse_shared_target(target)
+            if share_id is not None:
+                if annotate or display_list is not None or region_list is not None or width_reference_line or height_reference_line:
+                    raise ValueError("Shared target screenshots do not support annotation, display, region or reference lines; use Snapshot(target=...) to annotate.")
+                result = session.shared.screenshot(share_id)
+                text = result["text"]
+                if save_path:
+                    saved = save_screenshot(result["data"], save_path)
+                    text += f"\nScreenshot Saved To: {saved}"
+                session.notify_state()
+                return [text, Image(data=result["data"], format="png")]
             session.ensure_started()
             capture = session.capture_frame(
                 scale=session.settings.screenshot_scale,
@@ -86,7 +101,7 @@ def register(mcp: Any) -> None:
             )
             return [text, Image(data=png_bytes, format="png")]
 
-        return run_action("Screenshot", f"annotation={use_annotation}, region={region}", _do, session=session)
+        return run_action("Screenshot", f"annotation={use_annotation}, region={region}, target={target}", _do, session=session)
 
     @mcp.tool(
         name="Snapshot",
@@ -97,7 +112,10 @@ def register(mcp: Any) -> None:
             "region=[left, top, right, bottom] to limit capture. Set save_path to also save the PNG "
             "(existing files are never overwritten). Use label ids from the output with Click/Type/Scroll. "
             "Set use_dom=True for a worker-launched browser with CDP attached to list page DOM elements instead of "
-            "UIA. Hidden-desktop limitations: GPU/Canvas, some WPF and Store/UWP apps may not render or expose UIA."
+            "UIA. Hidden-desktop limitations: GPU/Canvas, some WPF and Store/UWP apps may not render or expose UIA. "
+            "target='shared:<share_id>' snapshots a user-owned real-desktop window (PrintWindow + read-only UIA, "
+            "client-area elements; works even when other windows cover it; labels are used with Click/Type/Scroll "
+            "using the same target)."
         ),
         annotations=ToolAnnotations(
             title="Snapshot",
@@ -117,6 +135,7 @@ def register(mcp: Any) -> None:
         display: list[int] | str | None = None,
         region: list[int] | str | None = None,
         save_path: str | None = None,
+        target: str | None = None,
     ) -> list[Any]:
         session = get_session()
 
@@ -127,6 +146,17 @@ def register(mcp: Any) -> None:
             as_bool(use_vision, "use_vision", False)  # validate type only
             display_list = as_int_list(display, "display")
             region_list = as_region(region)
+            share_id = parse_shared_target(target)
+            if share_id is not None:
+                if dom or display_list is not None or region_list is not None:
+                    raise ValueError("Shared target snapshots do not support use_dom, display or region.")
+                result = session.shared.snapshot(share_id, use_annotation=annotate and ui_tree)
+                text = result["text"]
+                if save_path:
+                    saved = save_screenshot(result["data"], save_path)
+                    text += f"\nScreenshot Saved To: {saved}"
+                session.notify_state()
+                return [text, Image(data=result["data"], format="png")]
             session.ensure_started()
             capture = session.capture_frame(
                 scale=session.settings.screenshot_scale,
@@ -172,7 +202,7 @@ def register(mcp: Any) -> None:
 
         return run_action(
             "Snapshot",
-            f"annotation={use_annotation}, ui_tree={use_ui_tree}, region={region}",
+            f"annotation={use_annotation}, ui_tree={use_ui_tree}, region={region}, target={target}",
             _do,
             session=session,
         )

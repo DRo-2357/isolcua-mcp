@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import queue
@@ -21,6 +22,7 @@ class PreviewClient(QObject):
 
     state_received = Signal(dict)
     frame_received = Signal(dict, bytes)
+    shared_frame_received = Signal(dict, bytes)
     input_error = Signal(str, str)
     control_error = Signal(str, str)
     action_result = Signal(str, bool, dict)
@@ -132,6 +134,14 @@ class PreviewClient(QObject):
                             payload = data.get("data")
                             if isinstance(payload, dict):
                                 self.state_received.emit(payload)
+                        elif kind == "shared_frame":
+                            meta = data.get("meta")
+                            try:
+                                jpeg = base64.b64decode(str(data.get("jpeg") or ""), validate=False)
+                            except Exception:
+                                jpeg = b""
+                            if isinstance(meta, dict) and jpeg:
+                                self.shared_frame_received.emit(dict(meta), jpeg)
                         elif kind == "input_error" or kind == "control_error":
                             self.input_error.emit(
                                 str(data.get("code") or "ERROR"),

@@ -40,14 +40,21 @@ INSTRUCTIONS = dedent(
       raw-input widgets) return an explicit error instead of falling back to the user's desktop.
     - To borrow an already-running REAL-desktop window (e.g. WeChat) in the background, use
       ShareWindow(action='list') then ShareWindow(action='start', window_id=..., scope='observe'|'interact').
-      The request stays pending until the USER approves it in the monitor window; AI cannot approve
-      itself. Use target='shared:<share_id>' with Screenshot/Snapshot/Click/Type/Scroll. The window
-      stays on the user's desktop and is never activated, raised, hidden, moved or cloaked. Other
-      windows may cover it: occlusion does not block observation or posted-message input, but the
-      shared window must not be minimized or hidden. AI yields automatically (WINDOW_YIELDED) when
-      the user touches it, uses physical input, moves the window, when it (or the same app) is in
-      the foreground, or when an action makes the app open a new window (call Snapshot again).
-      Only posted window messages are used for input.
+      The request surfaces and focuses the monitor window and is approved by the USER, or
+      automatically after the consent countdown (default 10s) unless the user denies it; AI cannot
+      approve itself. Use target='shared:<share_id>' with Screenshot/Snapshot/Click/Type/Scroll. The
+      window stays on the user's desktop and is never activated, raised, hidden, moved or cloaked.
+      Other windows may cover it: occlusion does not block observation or posted-message input, but
+      the shared window must not be minimized or hidden. AI yields automatically (WINDOW_YIELDED)
+      when the user touches it, uses physical input, moves the window, when it (or the same app) is
+      in the foreground, or when an action makes the app open a new window (call Snapshot again).
+      Only posted window messages are used for input. Shared windows are shown read-only inside the
+      single main monitor window (source selector) with the same AI logical pointer overlay and the
+      shared 30/10/5 FPS cap / 1080p/720p/480p resolution presets. Occluded Chromium/Edge pages can
+      stay on an old frame unless the browser was started with anti-occlusion flags
+      (--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows
+      --disable-renderer-backgrounding); capture metadata reports content_source/content_stale_risk
+      and the monitor shows a "页面可能未刷新" warning when the risk applies.
     - Pause/Resume/Stop are available via IsolationControl and the localhost preview page.
       Never claim success for an unverified operation.
 

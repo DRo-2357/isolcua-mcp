@@ -88,7 +88,7 @@ class PreviewBroker:
                 "rendering": self._running and active > 0,
                 "viewers_active": active,
                 "viewers_total": total,
-                "fps_target": float(self.settings.preview_fps),
+                "fps_target": float(getattr(self.session, "preview_fps", self.settings.preview_fps)),
                 # Deprecated: frames are never reused, so there is no minimum FPS.
                 "fps_min": 0.0,
                 "resolution": getattr(self.session, "preview_resolution", self.settings.preview_resolution),
@@ -296,7 +296,7 @@ class PreviewBroker:
                     "stale": False,
                     "fullscreen": True,
                     "resolution": getattr(self.session, "preview_resolution", self.settings.preview_resolution),
-                    "fps_target": float(self.settings.preview_fps),
+                    "fps_target": float(getattr(self.session, "preview_fps", self.settings.preview_fps)),
                     "fps_min": 0.0,
                     "fps_actual": fps_actual,
                 }

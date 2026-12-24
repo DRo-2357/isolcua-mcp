@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from windows_mcp_isolated.config import PREVIEW_FPS_CAPS
 from windows_mcp_isolated.monitor.client import PreviewClient
 
 logger = logging.getLogger("wmis.monitor")
@@ -158,6 +159,7 @@ class VideoWidget(QWidget):
         self._pixmap: QPixmap | None = None
         self._frame_size = QSize()
         self._meta: dict[str, Any] = {}
+        self._placeholder = "等待虚拟桌面画面…"
         self._pointer: dict[str, Any] = {}
         self._degraded_rects: list[tuple[float, float, float, float]] = []
         self._user_control = False
@@ -253,6 +255,20 @@ class VideoWidget(QWidget):
         self._apply_pointer_state()
         self.update()
 
+    def clear_frame(self, placeholder: str = "等待虚拟桌面画面…") -> None:
+        self._pixmap = None
+        self._frame_size = QSize()
+        self._meta = {}
+        self._pointer = {}
+        self._degraded_rects = []
+        self._placeholder = placeholder
+        self.update()
+
+    def set_placeholder(self, placeholder: str) -> None:
+        self._placeholder = placeholder
+        if self._pixmap is None or self._pixmap.isNull():
+            self.update()
+
     def set_degraded(self, meta: dict[str, Any], hwnds: set[int]) -> None:
         """Mark windows whose picture is the last valid bitmap (capture failed / quarantined)."""
         rects: list[tuple[float, float, float, float]] = []
@@ -304,7 +320,7 @@ class VideoWidget(QWidget):
             painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
         else:
             painter.setPen(QColor("#64748b"))
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "等待虚拟桌面画面…")
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._placeholder)
 
         for nx0, ny0, nx1, ny1 in self._degraded_rects:
             box = QRectF(
@@ -651,68 +667,6 @@ class ElidedStatusLabel(QLabel):
         painter.end()
 
 
-class SharedPreviewWindow(QWidget):
-    """Read-only secondary window showing the latest frame of a user-shared real window.
-
-    The real window stays on the user's desktop; this preview is only the monitor's
-    observation copy (PrintWindow frames streamed by the controller over loopback).
-    """
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent, Qt.WindowType.Window)
-        self.setWindowTitle("IsolCUA 共享窗口预览")
-        self.resize(720, 540)
-        layout = QVBoxLayout(self)
-        self.title_label = QLabel("等待共享窗口画面…", self)
-        layout.addWidget(self.title_label)
-        self.image_label = QLabel("暂无画面", self)
-        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.image_label.setMinimumSize(320, 200)
-        self.image_label.setStyleSheet("background:#0b1018; color:#9ca3af;")
-        layout.addWidget(self.image_label, 1)
-        self._pixmap: QPixmap | None = None
-
-    def update_frame(self, meta: dict[str, Any], data: bytes) -> None:
-        pixmap = QPixmap()
-        if not pixmap.loadFromData(data):
-            return
-        self._pixmap = pixmap
-        title = str(meta.get("title") or meta.get("exe") or "共享窗口")
-        share_id = str(meta.get("share_id") or "")
-        state = str(meta.get("state") or "active")
-        reason = str(meta.get("state_reason") or "")
-        scope = "后台输入" if str(meta.get("scope")) == "interact" else "仅观察"
-        state_text = "AI 处理中" if state == "active" else ("AI 已让位" if state == "yielded" else state)
-        if reason:
-            state_text += f"（{reason}）"
-        self.title_label.setText(f"{title} · {share_id} · {scope} · {state_text}")
-        self.setWindowTitle(f"IsolCUA 共享窗口预览 - {title}")
-        self._render()
-
-    def _render(self) -> None:
-        if self._pixmap is None:
-            return
-        avail = self.image_label.size()
-        if avail.width() < 8 or avail.height() < 8:
-            return
-        self.image_label.setPixmap(
-            self._pixmap.scaled(
-                avail,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-        )
-
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        self._render()
-
-    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        # Keep the window instance (with its latest frame) so it can be reopened.
-        self.hide()
-        event.ignore()
-
-
 class MonitorWindow(QMainWindow):
     def __init__(self, client: PreviewClient, *, debug: bool = False, runtime_dir: str | None = None) -> None:
         super().__init__()
@@ -728,11 +682,15 @@ class MonitorWindow(QMainWindow):
         self._pending: dict[str, Any] | None = None
         self._pending_deadline: float | None = None
         self._shared_pending: dict[str, Any] | None = None
+        self._shared_pending_deadline: float | None = None
+        self._last_share_prompt_id: Any = None
         self._shared_sessions: list[dict[str, Any]] = []
-        self._shared_preview_window: SharedPreviewWindow | None = None
-        self._shared_latest: dict[str, tuple[dict[str, Any], bytes]] = {}
-        self._shared_preview_auto: set[str] = set()
+        self._source = "desktop"
+        self._seen_share_ids: set[str] = set()
+        self._source_signature: tuple[Any, ...] = ()
+        self._latest_frames: dict[str, tuple[dict[str, Any], bytes]] = {}
         self._resolution = "1080p"
+        self._fps_cap = float(PREVIEW_FPS_CAPS[1])
         self._tray_color = ""
         self._updating_ui = False
         self._last_frame_meta: dict[str, Any] = {}
@@ -750,7 +708,7 @@ class MonitorWindow(QMainWindow):
             self._decoder.decoded.connect(self._on_decoded)
 
         self.setWindowTitle("IsolCUA 隔离桌面监控")
-        self.resize(1180, 800)
+        self.resize(1380, 840)
         self.setMinimumSize(820, 560)
         self.setStyleSheet(
             """
@@ -826,12 +784,18 @@ class MonitorWindow(QMainWindow):
         self.share_revoke_btn.setVisible(False)
         bar.addWidget(self.share_revoke_btn)
 
-        self.shared_preview_btn = QPushButton("共享预览", toolbar)
-        self.shared_preview_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.shared_preview_btn.setToolTip("查看共享真实窗口的最新画面（只读副本；真实窗口仍在你的桌面上）")
-        self.shared_preview_btn.clicked.connect(self._on_shared_preview)
-        self.shared_preview_btn.setVisible(False)
-        bar.addWidget(self.shared_preview_btn)
+        self.source_label = QLabel("画面", toolbar)
+        self.source_label.setToolTip("主窗口显示的画面源：虚拟桌面或共享真实窗口（共享源只读观察）")
+        self.source_label.setVisible(False)
+        bar.addWidget(self.source_label)
+        self.source_combo = QComboBox(toolbar)
+        self.source_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.source_combo.setFixedWidth(160)
+        self.source_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.source_combo.setToolTip("主窗口显示的画面源：虚拟桌面或共享真实窗口（共享源只读观察）")
+        self.source_combo.activated.connect(self._on_source_activated)
+        self.source_combo.setVisible(False)
+        bar.addWidget(self.source_combo)
 
         bar.addStretch(1)
 
@@ -842,7 +806,7 @@ class MonitorWindow(QMainWindow):
         self.window_combo = QComboBox(toolbar)
         self.window_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         # Fixed width: a long window title must not resize the toolbar.
-        self.window_combo.setFixedWidth(200)
+        self.window_combo.setFixedWidth(150)
         self.window_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.window_combo.setToolTip("虚拟桌面中的窗口：选择即可切换并把最小化的窗口还原到前台")
         self.window_combo.activated.connect(self._on_window_activated)
@@ -870,6 +834,14 @@ class MonitorWindow(QMainWindow):
         self.takeover_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.takeover_btn.clicked.connect(self._on_takeover)
         bar.addWidget(self.takeover_btn)
+
+        self.fps_combo = QComboBox(toolbar)
+        self.fps_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.fps_combo.setToolTip("预览目标帧率上限（30/10/5）。实际帧率仍受隐藏桌面/共享窗口的渲染与抓取速度限制。")
+        for cap in PREVIEW_FPS_CAPS:
+            self.fps_combo.addItem(f"{cap} fps", float(cap))
+        self.fps_combo.currentIndexChanged.connect(self._on_fps_changed)
+        bar.addWidget(self.fps_combo)
 
         self.resolution_combo = QComboBox(toolbar)
         self.resolution_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -939,6 +911,15 @@ class MonitorWindow(QMainWindow):
             self.resolution_menu.addAction(action)
             self._resolution_actions[name] = action
         self.tray_menu.addMenu(self.resolution_menu)
+        self.fps_menu = QMenu("帧率上限", self)
+        self._fps_actions: dict[int, QAction] = {}
+        for cap in PREVIEW_FPS_CAPS:
+            action = QAction(f"{cap} fps", self)
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked=False, value=cap: self._request_fps(float(value)))
+            self.fps_menu.addAction(action)
+            self._fps_actions[cap] = action
+        self.tray_menu.addMenu(self.fps_menu)
         self.tray_menu.addSeparator()
         self.tray_exit_action = QAction("退出", self)
         self.tray_exit_action.triggered.connect(self._on_tray_exit)
@@ -952,7 +933,6 @@ class MonitorWindow(QMainWindow):
         # ---- Client signals ----
         self.client.state_received.connect(self._on_state)
         self.client.frame_received.connect(self._on_frame)
-        self.client.shared_frame_received.connect(self._on_shared_frame)
         self.client.input_error.connect(self._on_input_error)
         self.client.control_error.connect(self._on_input_error)
         self.client.action_result.connect(self._on_action_result)
@@ -1048,10 +1028,14 @@ class MonitorWindow(QMainWindow):
             short = self.status_label.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 200)
             scope_text = "仅观察" if str(req.get("scope")) != "interact" else "后台输入"
             reason = str(req.get("reason") or "").strip()
+            countdown = self._remaining_text(self._shared_pending_deadline)
             text = f"AI 申请共享窗口：{short}（{scope_text}）"
+            if countdown:
+                text += f" · {countdown} 后自动允许"
             tooltip = f"AI 申请在后台借用真实桌面窗口：{title}（{req.get('exe')}，PID {req.get('pid')}，{scope_text}）"
             if reason:
                 tooltip += f"\n理由：{reason}"
+            tooltip += "\n倒计时结束后将自动允许；点击“拒绝共享”可取消。"
             tooltip += "\n窗口留在你的桌面上；允许后 AI 不激活窗口、不动键鼠，你一碰窗口它就让位。"
             color, tray_color = "#60a5fa", "#3b82f6"
         elif state == "paused":
@@ -1084,14 +1068,27 @@ class MonitorWindow(QMainWindow):
         self.share_deny_btn.setEnabled(share_pending)
         self.share_revoke_btn.setVisible(bool(self._shared_sessions))
         self.share_revoke_btn.setEnabled(bool(self._shared_sessions))
-        self.shared_preview_btn.setVisible(bool(self._shared_sessions))
-        self.shared_preview_btn.setEnabled(bool(self._shared_sessions))
         if self._shared_sessions:
-            self.shared_preview_btn.setText(f"共享预览 {len(self._shared_sessions)}")
             self.share_revoke_btn.setToolTip(
                 "当前共享：" + "，".join(str(s.get("title") or s.get("exe") or s.get("share_id")) for s in self._shared_sessions)
                 + "。点击立即收回全部共享窗口。"
             )
+        has_sources = bool(self._shared_sessions)
+        self.source_label.setVisible(has_sources)
+        self.source_combo.setVisible(has_sources)
+        self.source_combo.setEnabled(has_sources)
+        self.fps_combo.setEnabled(running)
+        self.fps_combo.blockSignals(True)
+        fps_idx = self.fps_combo.findData(float(self._fps_cap))
+        if fps_idx >= 0:
+            self.fps_combo.setCurrentIndex(fps_idx)
+        else:
+            # Non-preset value from env/settings: show the nearest supported cap.
+            nearest = min(PREVIEW_FPS_CAPS, key=lambda cap: abs(float(cap) - float(self._fps_cap)))
+            fps_idx = self.fps_combo.findData(float(nearest))
+            if fps_idx >= 0:
+                self.fps_combo.setCurrentIndex(fps_idx)
+        self.fps_combo.blockSignals(False)
         self.resolution_combo.setEnabled(running)
         self.close_btn.setEnabled(running)
         self.resolution_combo.blockSignals(True)
@@ -1100,15 +1097,44 @@ class MonitorWindow(QMainWindow):
             self.resolution_combo.setCurrentIndex(idx)
         self.resolution_combo.blockSignals(False)
         has_window = self.window_combo.count() > 0 and bool(self.window_combo.itemData(0))
-        self.window_combo.setEnabled(running and self._owner == "user" and has_window)
+        self.window_combo.setEnabled(running and self._owner == "user" and has_window and self._source == "desktop")
         self.window_label.setVisible(has_window)
         for name, action in self._resolution_actions.items():
             action.setChecked(name == self._resolution)
             action.setEnabled(running)
+        for cap, action in self._fps_actions.items():
+            action.setChecked(abs(float(cap) - float(self._fps_cap)) < 0.01)
+            action.setEnabled(running)
+        is_desktop = self._source == "desktop"
         self.video.set_control_state(
-            user_control=running and self._owner == "user",
-            show_ai_pointer=running and self._owner == "ai",
+            user_control=running and self._owner == "user" and is_desktop,
+            show_ai_pointer=((running and self._owner == "ai") if is_desktop else has_sources),
         )
+        self._update_source_tooltip()
+
+    def _update_source_tooltip(self) -> None:
+        if self._source == "desktop":
+            self.source_combo.setToolTip("当前显示：虚拟桌面（可接管交互）")
+            return
+        session = next((s for s in self._shared_sessions if str(s.get("share_id")) == self._source), None)
+        if session is None:
+            self.source_combo.setToolTip("共享源已结束，已切回虚拟桌面")
+            return
+        title = str(session.get("title") or session.get("exe") or self._source)
+        scope = "后台输入" if str(session.get("scope")) == "interact" else "仅观察"
+        state = str(session.get("state") or "")
+        reason = str(session.get("state_reason") or "")
+        state_text = "AI 处理中" if state == "active" else ("AI 已让位" if state == "yielded" else state)
+        if reason:
+            state_text += f"（{reason}）"
+        extra = ""
+        latest = self._latest_frames.get(self._source_to_key(self._source))
+        if latest is not None:
+            if bool(latest[0].get("content_stale_risk")):
+                extra = " · 被其他窗口遮挡 · 页面可能未实时刷新（请恢复窗口可见，或用抗遮挡参数启动浏览器）"
+            elif bool(latest[0].get("occluded")):
+                extra = " · 被其他窗口遮挡"
+        self.source_combo.setToolTip(f"共享 {self._source}：{title} · {scope} · {state_text}{extra}（只读观察）")
 
     def _update_tray_menu(self) -> None:
         pending = self._pending is not None and self._owner != "ai"
@@ -1136,16 +1162,29 @@ class MonitorWindow(QMainWindow):
         stale_text = f"画面未更新 {int(idle)}s" if idle is not None and idle >= STALE_PICTURE_SECONDS else ""
         self.stale_label.setText(stale_text)
         self.stale_label.setVisible(bool(stale_text))
-        degraded_text = f"降级 {len(self._degraded_hwnds)} 窗口" if self._degraded_hwnds else ""
+        if self._source == "desktop":
+            degraded_text = f"降级 {len(self._degraded_hwnds)} 窗口" if self._degraded_hwnds else ""
+            degraded_tip = "可见窗口采集失败或被隔离时沿用上一张有效位图，画面会继续更新（当前不可见窗口会显示在画面上用网格色块标注）"
+        else:
+            degraded_text = "页面可能未刷新" if bool(self._last_frame_meta.get("content_stale_risk")) else ""
+            degraded_tip = (
+                "Chromium/Edge 被遮挡时可能暂停重绘：请恢复窗口可见，或用抗遮挡参数重启浏览器"
+                "（--disable-features=CalculateNativeWinOcclusion，见 README）。"
+            )
         self.degraded_label.setText(degraded_text)
+        self.degraded_label.setToolTip(degraded_tip)
         self.degraded_label.setVisible(bool(degraded_text))
 
     def _apply_fixed_info_widths(self) -> None:
         """Size the info labels once from the real (polished) font so text never resizes them."""
+        degraded_sample = max(
+            ("降级 00 窗口", "页面可能未刷新"),
+            key=lambda text: self.degraded_label.fontMetrics().horizontalAdvance(text),
+        )
         for label, sample in (
             (self.fps_label, "帧率 00.0 · 新画面 00.0 fps"),
             (self.stale_label, "画面未更新 000s"),
-            (self.degraded_label, "降级 00 窗口"),
+            (self.degraded_label, degraded_sample),
         ):
             width = label.fontMetrics().horizontalAdvance(sample) + 16
             label.setFixedWidth(width)
@@ -1171,29 +1210,150 @@ class MonitorWindow(QMainWindow):
         shared = status.get("shared") or {}
         shared_pending = shared.get("pending_request") if isinstance(shared, dict) else None
         self._shared_pending = shared_pending if isinstance(shared_pending, dict) else None
+        if self._shared_pending is not None and self._shared_pending.get("remaining_seconds") is not None:
+            self._shared_pending_deadline = time.monotonic() + max(0.0, float(self._shared_pending["remaining_seconds"]))
+        else:
+            self._shared_pending_deadline = None
+        prompt_id = self._shared_pending.get("id") if self._shared_pending is not None else None
+        if prompt_id is not None and prompt_id != self._last_share_prompt_id:
+            self._last_share_prompt_id = prompt_id
+            # A new share request must surface the monitor window: restore it from the
+            # tray/minimized state (or simply focus it if already open).
+            self.show_monitor()
+            title = str(self._shared_pending.get("title") or self._shared_pending.get("exe") or "窗口")
+            self.video.show_message(f"AI 申请共享窗口：{title}", 3600)
         shared_sessions = shared.get("sessions") if isinstance(shared, dict) else None
         self._shared_sessions = [s for s in shared_sessions if isinstance(s, dict)] if isinstance(shared_sessions, list) else []
-        if not self._shared_sessions:
-            self._shared_latest.clear()
-            self._shared_preview_auto.clear()
-            if self._shared_preview_window is not None and self._shared_preview_window.isVisible():
-                self._shared_preview_window.hide()
-        else:
-            active_ids = {str(s.get("share_id")) for s in self._shared_sessions}
-            for key in list(self._shared_latest):
-                if key not in active_ids:
-                    self._shared_latest.pop(key, None)
         settings = status.get("settings") or {}
         preview = status.get("preview") or {}
         resolution = str(preview.get("resolution") or settings.get("preview_resolution") or "1080p")
         if resolution in {"1080p", "720p", "480p"}:
             self._resolution = resolution
+        fps_target = preview.get("fps_target")
+        if fps_target is None:
+            fps_target = settings.get("preview_fps")
+        if fps_target is not None:
+            try:
+                self._fps_cap = float(fps_target)
+            except (TypeError, ValueError):
+                pass
+        self._sync_source_state(self._shared_sessions)
         self._update_controls()
         self._refresh_status_text()
         self._update_fps_label()
         state = str(status.get("state") or "")
         if state in {"stopped", "failed"}:
             QTimer.singleShot(250, self._finish_quit)
+
+    # ------------------------------------------------------------------ frame sources
+    @staticmethod
+    def _source_to_key(source: str) -> str:
+        return "desktop" if source == "desktop" else f"shared:{source}"
+
+    @classmethod
+    def _source_key_for_meta(cls, meta: dict[str, Any]) -> str:
+        if str(meta.get("source") or "desktop") == "shared":
+            return f"shared:{meta.get('share_id') or ''}"
+        return "desktop"
+
+    def _sync_source_combo_selection(self) -> None:
+        index = self.source_combo.findData(self._source)
+        if index >= 0:
+            self.source_combo.blockSignals(True)
+            self.source_combo.setCurrentIndex(index)
+            self.source_combo.blockSignals(False)
+
+    def _sync_source_state(self, sessions: list[dict[str, Any]]) -> None:
+        ids = [str(s.get("share_id")) for s in sessions if s.get("share_id")]
+        signature = tuple(
+            (
+                str(s.get("share_id") or ""),
+                str(s.get("title") or ""),
+                str(s.get("scope") or ""),
+                str(s.get("state") or ""),
+                str(s.get("state_reason") or ""),
+            )
+            for s in sessions
+        )
+        if signature != self._source_signature:
+            self._source_signature = signature
+            self.source_combo.blockSignals(True)
+            self.source_combo.clear()
+            self.source_combo.addItem("虚拟桌面", "desktop")
+            for session in sessions:
+                share_id = str(session.get("share_id") or "")
+                if not share_id:
+                    continue
+                title = str(session.get("title") or session.get("exe") or "共享窗口")
+                short = title if len(title) <= 22 else title[:21] + "…"
+                self.source_combo.addItem(f"共享 {share_id} · {short}", share_id)
+            index = self.source_combo.findData(self._source)
+            self.source_combo.setCurrentIndex(index if index >= 0 else 0)
+            self.source_combo.blockSignals(False)
+        new_ids = set(ids) - self._seen_share_ids
+        self._seen_share_ids = set(ids)
+        target = self._source
+        if new_ids:
+            # Newly approved share: show it immediately in the single monitor window.
+            target = next((share_id for share_id in ids if share_id in new_ids), "desktop")
+        elif self._source != "desktop" and self._source not in ids:
+            target = "desktop"
+        active_keys = {self._source_to_key(share_id) for share_id in ids}
+        for key in list(self._latest_frames):
+            if key.startswith("shared:") and key not in active_keys:
+                self._latest_frames.pop(key, None)
+        if target != self._source:
+            self._activate_source(target)
+        else:
+            self._sync_source_combo_selection()
+
+    def _reset_stream_stats(self) -> None:
+        self._frame_times.clear()
+        self._picture_times.clear()
+        self._last_fresh_seq = None
+        self._last_decoded_seq = None
+        self._last_fresh_at = 0.0
+        self._last_frame_meta = {}
+        self._degraded_hwnds = set()
+        self.video.set_degraded({}, set())
+
+    def _activate_source(self, source: str, *, user: bool = False) -> None:
+        if source != "desktop" and not any(str(s.get("share_id")) == source for s in self._shared_sessions):
+            source = "desktop"
+        self._source = source
+        self._sync_source_combo_selection()
+        self._reset_stream_stats()
+        latest = self._latest_frames.get(self._source_to_key(source))
+        if latest is not None:
+            meta, data = latest
+            meta = dict(meta)
+            self._last_frame_meta = dict(meta)
+            if source == "desktop":
+                self._apply_window_list(meta.get("windows"))
+            if self._decoder is not None:
+                self._decoder.submit(meta, bytes(data))
+            else:
+                self.video.set_frame(meta, bytes(data))
+        else:
+            placeholder = "等待虚拟桌面画面…" if source == "desktop" else "等待共享窗口画面…"
+            self.video.clear_frame(placeholder)
+        self._send_viewer_target()
+        self._update_controls()
+        self._refresh_status_text()
+        self._update_fps_label()
+
+    def _on_source_activated(self, index: int) -> None:
+        if index < 0:
+            return
+        source = self.source_combo.itemData(index)
+        if isinstance(source, str) and source != self._source:
+            self._activate_source(source, user=True)
+
+    def _send_viewer_target(self) -> None:
+        if self._source == "desktop":
+            self.client.set_viewer_target(self._viewer_active, "desktop", None)
+        else:
+            self.client.set_viewer_target(self._viewer_active, "shared", self._source)
 
     def _apply_window_list(self, windows: Any) -> None:
         if not isinstance(windows, list):
@@ -1235,7 +1395,7 @@ class MonitorWindow(QMainWindow):
         self.window_combo.blockSignals(False)
         state = str(self._status.get("state") or "idle")
         running = state in {"running", "paused"}
-        self.window_combo.setEnabled(running and self._owner == "user" and bool(entries))
+        self.window_combo.setEnabled(running and self._owner == "user" and bool(entries) and self._source == "desktop")
         self.window_label.setVisible(bool(entries))
 
     def _on_window_activated(self, index: int) -> None:
@@ -1261,8 +1421,27 @@ class MonitorWindow(QMainWindow):
         meta = dict(meta or {})
         if isinstance(meta.get("meta"), dict):
             meta = dict(meta["meta"])
+        source_key = self._source_key_for_meta(meta)
+        if str(meta.get("source") or "desktop") == "shared":
+            if not meta.get("share_id"):
+                return
+            meta["source"] = "shared"
+        else:
+            meta["source"] = "desktop"
+        self._latest_frames[source_key] = (meta, bytes(data))
+        if source_key != self._source_to_key(self._source):
+            return
         self._last_frame_meta = meta
-        self._apply_window_list(meta.get("windows"))
+        is_desktop = source_key == "desktop"
+        if is_desktop:
+            self._apply_window_list(meta.get("windows"))
+            self._degraded_hwnds = {
+                int(item.get("hwnd") or 0) for item in (meta.get("degraded_windows") or []) if item.get("hwnd")
+            }
+            self.video.set_degraded(meta, self._degraded_hwnds)
+        else:
+            self._degraded_hwnds = set()
+            self.video.set_degraded(meta, set())
         seq = meta.get("seq")
         stale = bool(meta.get("stale"))
         fresh = (not stale) and (seq is None or seq != self._last_fresh_seq)
@@ -1274,11 +1453,8 @@ class MonitorWindow(QMainWindow):
             self._last_fresh_at = now_mono
             if not bool(meta.get("unchanged")):
                 self._picture_times.append(now_mono)
-        self._degraded_hwnds = {
-            int(item.get("hwnd") or 0) for item in (meta.get("degraded_windows") or []) if item.get("hwnd")
-        }
-        self.video.set_degraded(meta, self._degraded_hwnds)
         self._update_fps_label()
+        self._update_source_tooltip()
         # A repeated stale frame carries no new picture: skip decode and repaint entirely.
         if not (stale and seq is not None and seq == self._last_decoded_seq):
             self._last_decoded_seq = seq
@@ -1299,6 +1475,8 @@ class MonitorWindow(QMainWindow):
     def _on_decoded(self, meta: dict[str, Any], image: Any) -> None:
         if self._quitting:
             return
+        if self._source_key_for_meta(meta) != self._source_to_key(self._source):
+            return
         self.video.set_image(meta, image)
 
     def _on_input_message(self, message: dict[str, Any]) -> None:
@@ -1317,7 +1495,7 @@ class MonitorWindow(QMainWindow):
             return
         self._connected = bool(connected)
         if connected:
-            self.client.set_viewer_active(self._viewer_active)
+            self._send_viewer_target()
         else:
             if failures >= 8:
                 self._finish_quit()
@@ -1347,7 +1525,16 @@ class MonitorWindow(QMainWindow):
         if action == "stop":
             self._finish_quit()
             return
-        if action in {"approve_control", "deny_control", "takeover", "set_resolution", "approve_share", "deny_share", "revoke_share"}:
+        if action in {
+            "approve_control",
+            "deny_control",
+            "takeover",
+            "set_resolution",
+            "set_preview_fps",
+            "approve_share",
+            "deny_share",
+            "revoke_share",
+        }:
             status = data.get("status")
             if isinstance(status, dict):
                 self._on_state(status)
@@ -1381,34 +1568,6 @@ class MonitorWindow(QMainWindow):
     def _on_share_revoke(self) -> None:
         self.client.post_control("revoke_share", timeout=8.0)
 
-    def _on_shared_frame(self, meta: dict[str, Any], data: bytes) -> None:
-        share_id = str(meta.get("share_id") or "")
-        if not share_id:
-            return
-        self._shared_latest[share_id] = (dict(meta), bytes(data))
-        if self._shared_sessions and share_id not in self._shared_preview_auto:
-            # First frame of a freshly approved share: open the read-only preview
-            # automatically so the user immediately sees the shared window's picture.
-            self._shared_preview_auto.add(share_id)
-            if self._shared_preview_window is None:
-                self._shared_preview_window = SharedPreviewWindow(self)
-            self._shared_preview_window.show()
-            self._shared_preview_window.raise_()
-        if self._shared_preview_window is not None and self._shared_preview_window.isVisible():
-            self._shared_preview_window.update_frame(meta, data)
-
-    def _on_shared_preview(self) -> None:
-        if self._shared_preview_window is None:
-            self._shared_preview_window = SharedPreviewWindow(self)
-        self._shared_preview_window.show()
-        self._shared_preview_window.raise_()
-        for item in self._shared_sessions:
-            share_id = str(item.get("share_id") or "")
-            latest = self._shared_latest.get(share_id)
-            if latest is not None:
-                self._shared_preview_window.update_frame(latest[0], latest[1])
-                break
-
     def _on_resolution_changed(self, index: int) -> None:
         if self._updating_ui:
             return
@@ -1423,6 +1582,21 @@ class MonitorWindow(QMainWindow):
         self._resolution = value
         self._update_controls()
         self.client.post_control("set_resolution", resolution=value, timeout=8.0)
+
+    def _on_fps_changed(self, index: int) -> None:
+        if self._updating_ui:
+            return
+        value = self.fps_combo.itemData(index)
+        if value is not None:
+            self._request_fps(float(value))
+
+    def _request_fps(self, value: float) -> None:
+        if abs(float(value) - float(self._fps_cap)) < 0.01:
+            self._update_controls()
+            return
+        self._fps_cap = float(value)
+        self._update_controls()
+        self.client.post_control("set_preview_fps", fps=float(value), timeout=8.0)
 
     def _on_tray_exit(self, *_: Any) -> None:
         """Tray Exit closes the whole virtual desktop, not just the tray icon."""
@@ -1472,7 +1646,7 @@ class MonitorWindow(QMainWindow):
         active = bool(self.isVisible() and not self.isMinimized() and not self._quitting)
         if active != self._viewer_active:
             self._viewer_active = active
-            self.client.set_viewer_active(active)
+            self._send_viewer_target()
 
     @staticmethod
     def _force_hwnd_to_front(hwnd: int) -> None:

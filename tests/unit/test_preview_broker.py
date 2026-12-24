@@ -116,14 +116,40 @@ def test_latest_frame_is_available_for_new_viewers(tmp_path: Path) -> None:
         broker.shutdown()
 
 
-def test_settings_preview_fps_allows_up_to_10(monkeypatch) -> None:
+def test_settings_preview_fps_allows_up_to_30(monkeypatch) -> None:
     monkeypatch.setenv("WMIS_PREVIEW_FPS", "10")
     monkeypatch.setenv("WMIS_PREVIEW_MIN_FPS", "2")
     settings = Settings.from_env()
     assert settings.preview_fps == 10.0
     assert settings.preview_min_fps == 2.0
+    monkeypatch.setenv("WMIS_PREVIEW_FPS", "30")
+    assert Settings.from_env().preview_fps == 30.0
     monkeypatch.setenv("WMIS_PREVIEW_FPS", "99")
-    assert Settings.from_env().preview_fps == 10.0
+    assert Settings.from_env().preview_fps == 30.0
+
+
+def test_session_preview_fps_caps_and_control_api(tmp_path) -> None:
+    import pytest
+
+    from windows_mcp_isolated.controller.session import IsolationSession
+    from windows_mcp_isolated.errors import INVALID_ARGUMENT, WMISError
+
+    settings = Settings(preview=False, monitor=False, runtime_dir=tmp_path / "runtime")
+    session = IsolationSession(settings)
+    configured: list[float] = []
+    session._configure_preview = lambda: configured.append(session.preview_fps)  # type: ignore[method-assign]
+    assert session.status()["settings"]["preview_fps_caps"] == [30, 10, 5]
+    assert session.preview_fps == 10.0
+    status = session.set_preview_fps(30)
+    assert status["settings"]["preview_fps"] == 30.0
+    assert status["preview"]["fps_target"] == 30.0
+    assert configured == [30.0]
+    assert session.set_preview_fps("5")["preview"]["fps_target"] == 5.0
+    assert configured[-1] == 5.0
+    for bad in (7, 0, 60, "fast", None):
+        with pytest.raises(WMISError) as excinfo:
+            session.set_preview_fps(bad)
+        assert excinfo.value.code == INVALID_ARGUMENT
 
 
 def test_reconnect_with_same_viewer_id_keeps_pipeline_running(tmp_path: Path) -> None:

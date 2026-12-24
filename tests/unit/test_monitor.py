@@ -108,7 +108,7 @@ def test_main_window_tools_only_and_hidden_debug_by_default() -> None:
         window._finish_quit()
 
 
-def test_shared_window_buttons_and_status() -> None:
+def test_shared_window_buttons_status_and_single_window_source() -> None:
     window = _make_window(debug=False)
     try:
         pending = {
@@ -118,6 +118,8 @@ def test_shared_window_buttons_and_status() -> None:
             "pid": 1234,
             "scope": "interact",
             "reason": "整理未读消息",
+            "remaining_seconds": 8.2,
+            "auto_approve": True,
         }
         status = _status("user", state="running")
         status["shared"] = {"pending_request": pending, "sessions": []}
@@ -127,12 +129,14 @@ def test_shared_window_buttons_and_status() -> None:
         assert "AI 申请共享窗口" in window.status_label.text()
         assert "微信" in window.status_label.text()
         assert "后台输入" in window.status_label.text()
+        assert "9s 后自动允许" in window.status_label.text()
         assert "整理未读消息" in window.status_label.toolTip()
+        assert "倒计时" in window.status_label.toolTip()
 
         active = _status("user", state="running")
         active["shared"] = {
             "pending_request": None,
-            "sessions": [{"share_id": "s1", "title": "微信", "exe": "Weixin.exe", "scope": "interact", "state": "yielded"}],
+            "sessions": [{"share_id": "s1", "title": "微信", "exe": "Weixin.exe", "scope": "interact", "state": "yielded", "state_reason": "target_foreground"}],
         }
         window._on_state(active)
         assert window.share_allow_btn.isHidden() and window.share_deny_btn.isHidden()
@@ -140,33 +144,157 @@ def test_shared_window_buttons_and_status() -> None:
         assert "共享中 1" in window.status_label.text()
         assert "AI 已让位" in window.status_label.text()
         assert "微信" in window.share_revoke_btn.toolTip()
+        # All pictures live in the main window: no separate shared preview window.
+        assert not hasattr(window, "shared_preview_btn")
+        assert not hasattr(window, "_shared_preview_window")
+        assert not window.source_label.isHidden() and not window.source_combo.isHidden()
+        assert [window.source_combo.itemData(i) for i in range(window.source_combo.count())] == ["desktop", "s1"]
+        # A newly approved share is shown automatically in the main window's canvas.
+        assert window._source == "s1"
+        assert window.video._user_control is False and window.video._show_ai_pointer is True
 
         jpeg = _jpeg_bytes(320, 200)
-        assert not window.shared_preview_btn.isHidden()
-        assert window._shared_preview_window is None
-        window._on_shared_frame({"share_id": "s1", "title": "微信", "scope": "interact", "state": "active"}, jpeg)
-        preview = window._shared_preview_window
-        # The first frame of a freshly approved share opens the preview automatically.
-        assert preview is not None and preview.isVisible()
-        assert "微信" in preview.title_label.text()
-        assert "后台输入" in preview.title_label.text()
-        assert preview.image_label.pixmap() is not None and not preview.image_label.pixmap().isNull()
-        # Manual reopen via the toolbar button also works after the user closes it.
-        preview.hide()
-        assert not preview.isVisible()
-        window._on_shared_frame({"share_id": "s1", "title": "微信", "scope": "interact", "state": "active"}, jpeg)
-        assert not preview.isVisible()
-        window._on_shared_preview()
-        assert preview.isVisible()
-        # A yielded frame updates the same preview window's state text.
-        window._on_shared_frame({"share_id": "s1", "title": "微信", "scope": "interact", "state": "yielded", "state_reason": "target_foreground"}, jpeg)
-        assert "AI 已让位" in preview.title_label.text() and "target_foreground" in preview.title_label.text()
-        # Preview stays open without changing the user's real window; closing revokes nothing.
+        meta = {
+            "source": "shared",
+            "share_id": "s1",
+            "seq": 1,
+            "title": "微信",
+            "scope": "interact",
+            "state": "yielded",
+            "state_reason": "target_foreground",
+            "origin_x": 100,
+            "origin_y": 50,
+            "capture_width": 420,
+            "capture_height": 300,
+            "width": 420,
+            "height": 300,
+            "pointer": {"visible": True, "x": 200, "y": 120, "press_seq": 1, "press_ts": time.time()},
+            "stale": False,
+        }
+        window._on_frame(meta, jpeg)
+        deadline = time.monotonic() + 2.0
+        while (window.video._pixmap is None or window.video._pixmap.isNull()) and time.monotonic() < deadline:
+            _app().processEvents()
+            time.sleep(0.01)
+        assert window.video._pixmap is not None and not window.video._pixmap.isNull()
+        assert window.video._meta.get("share_id") == "s1"
+        assert window.video._pointer.get("visible") is True
+        assert "帧率 1.0 · 新画面 1.0 fps" == window.fps_label.text()
+        # A desktop frame must not overwrite the active shared source stats/picture.
+        window._on_frame(
+            {"source": "desktop", "seq": 9, "width": 320, "height": 200, "capture_width": 320, "capture_height": 200, "stale": False},
+            jpeg,
+        )
+        assert window.video._meta.get("share_id") == "s1"
+        # Switching sources is manual and read-only mode toggles per source.
+        window._on_source_activated(0)
+        assert window._source == "desktop"
+        assert window.video._user_control is True and window.video._show_ai_pointer is False
+        window._on_source_activated(1)
+        assert window._source == "s1"
+        assert window.video._user_control is False and window.video._show_ai_pointer is True
+        # A yielded status update updates the source tooltip.
+        window._on_state(active)
+        assert "target_foreground" in window.source_combo.toolTip()
+        # Revoking all shares returns to the desktop source and hides the selector.
         window._on_state(_status("user", state="running"))
         assert window.share_revoke_btn.isHidden()
-        assert window.shared_preview_btn.isHidden()
+        assert window.source_combo.isHidden() and window.source_label.isHidden()
+        assert window._source == "desktop"
         assert "共享中" not in window.status_label.text()
-        assert preview.isHidden()
+    finally:
+        window._finish_quit()
+
+
+def test_shared_content_stale_risk_warning() -> None:
+    window = _make_window(debug=False)
+    try:
+        status = _status("user", state="running")
+        status["shared"] = {
+            "pending_request": None,
+            "sessions": [
+                {"share_id": "s1", "title": "Edge", "exe": "msedge.exe", "scope": "interact", "state": "active", "state_reason": ""}
+            ],
+        }
+        window._on_state(status)
+        assert window._source == "s1"
+        jpeg = _jpeg_bytes(320, 200)
+        base = {
+            "source": "shared",
+            "share_id": "s1",
+            "seq": 1,
+            "title": "Edge",
+            "scope": "interact",
+            "state": "active",
+            "origin_x": 0,
+            "origin_y": 0,
+            "width": 320,
+            "height": 200,
+            "capture_width": 320,
+            "capture_height": 200,
+            "pointer": {},
+            "stale": False,
+        }
+        risky = dict(
+            base,
+            occluded=True,
+            content_source="printwindow_top",
+            content_stale_risk=True,
+            content_hint="restart with --disable-features=CalculateNativeWinOcclusion",
+        )
+        window._on_frame(risky, jpeg)
+        assert window.degraded_label.text() == "页面可能未刷新"
+        assert not window.degraded_label.isHidden()
+        assert "抗遮挡" in window.degraded_label.toolTip()
+        assert "未实时刷新" in window.source_combo.toolTip()
+
+        fresh = dict(base, seq=2, occluded=False, content_source="printwindow_top", content_stale_risk=False, content_hint="")
+        window._on_frame(fresh, jpeg)
+        assert window.degraded_label.text() == ""
+        assert window.degraded_label.isHidden()
+        assert "未实时刷新" not in window.source_combo.toolTip()
+    finally:
+        window._finish_quit()
+
+
+def test_new_share_request_shows_monitor_once_per_request(monkeypatch) -> None:
+    window = _make_window(debug=False)
+    try:
+        shown: list[str] = []
+        monkeypatch.setattr(window, "show_monitor", lambda: shown.append("show"))
+        pending = {"id": 3, "title": "微信", "exe": "Weixin.exe", "pid": 1234, "scope": "interact", "remaining_seconds": 9.0}
+        status = _status("user", state="running")
+        status["shared"] = {"pending_request": pending, "sessions": []}
+        window._on_state(status)
+        assert shown == ["show"]
+        # Repeated state broadcasts for the same request must not re-focus every tick.
+        window._on_state(status)
+        assert shown == ["show"]
+        pending2 = dict(pending, id=4)
+        status["shared"] = {"pending_request": pending2, "sessions": []}
+        window._on_state(status)
+        assert shown == ["show", "show"]
+    finally:
+        window._finish_quit()
+
+
+def test_fps_cap_combo_presets_and_control(monkeypatch) -> None:
+    window = _make_window(debug=False)
+    try:
+        posted: list[tuple[str, dict]] = []
+        monkeypatch.setattr(window.client, "post_control", lambda action, **kwargs: posted.append((action, kwargs)))
+        status = _status("user", state="running")
+        status["settings"]["preview_fps"] = 10
+        status["preview"]["fps_target"] = 10.0
+        window._on_state(status)
+        assert [window.fps_combo.itemData(i) for i in range(window.fps_combo.count())] == [30.0, 10.0, 5.0]
+        assert window.fps_combo.currentData() == 10.0
+        window.fps_combo.setCurrentIndex(0)
+        assert posted == [("set_preview_fps", {"fps": 30.0, "timeout": 8.0})]
+        assert window._fps_cap == 30.0
+        window._on_state(dict(status, preview={"resolution": "1080p", "fps_target": 30.0, "fps_actual": 5.0}))
+        assert window.fps_combo.currentData() == 30.0
+        assert [action.text() for action in window.fps_menu.actions()] == ["30 fps", "10 fps", "5 fps"]
     finally:
         window._finish_quit()
 
@@ -350,6 +478,7 @@ def test_toolbar_keeps_status_and_approval_stable_when_fps_digits_change() -> No
             window.stale_label,
             window.degraded_label,
             window.takeover_btn,
+            window.fps_combo,
             window.resolution_combo,
             window.close_btn,
         ]
@@ -512,6 +641,23 @@ def test_preview_server_spawns_monitor_once_per_session(monkeypatch, tmp_path) -
     disabled = PreviewServer(IsolationSession(Settings(preview=True, monitor=False, runtime_dir=tmp_path / "r2")), Settings(preview=True, monitor=False, runtime_dir=tmp_path / "r2"))
     disabled._ensure_monitor({"state": "running", "session_id": "sid3"})
     assert len(launched) == 2
+
+    # A closed/exited monitor process is relaunched on demand (e.g. a new share request)
+    # even while the same session is still running.
+    class DeadProc:
+        pid = 5151
+
+        def poll(self):
+            return 1
+
+        def terminate(self) -> None:
+            pass
+
+    preview._monitor_proc = DeadProc()  # type: ignore[assignment]
+    preview._ensure_monitor(
+        {"state": "running", "session_id": "sid2", "shared": {"pending_request": {"id": 9}}}
+    )
+    assert len(launched) == 3
 
 
 def test_preview_client_unwraps_frame_meta_before_emitting(monkeypatch) -> None:

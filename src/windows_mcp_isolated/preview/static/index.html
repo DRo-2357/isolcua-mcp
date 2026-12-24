@@ -76,6 +76,9 @@
       <select id="resolutionSelect" title="预览分辨率" style="background:#232a38;color:#e6e8ee;border:1px solid #364054;border-radius:6px;padding:6px 8px;font-size:13px">
         <option value="1080p">1080p</option><option value="720p">720p</option><option value="480p">480p</option>
       </select>
+      <select id="fpsSelect" title="目标帧率上限（实际受渲染速度限制）" style="background:#232a38;color:#e6e8ee;border:1px solid #364054;border-radius:6px;padding:6px 8px;font-size:13px">
+        <option value="30">30 fps</option><option value="10">10 fps</option><option value="5">5 fps</option>
+      </select>
       <span id="inputHint" class="hint"></span>
     </div>
   </section>
@@ -97,6 +100,7 @@
   let controlOwner = 'user';
   let pendingRequest = null;
   let resolutionValue = '1080p';
+  let fpsValue = '10';
   let pointerDown = false;
   let pointerButton = 0;
   let pointerButtons = 0;
@@ -158,6 +162,10 @@
     const currentRes = (newStatus.preview && newStatus.preview.resolution) || (newStatus.settings && newStatus.settings.preview_resolution) || resolutionValue;
     if (sel.value !== currentRes) sel.value = currentRes;
     sel.disabled = !['running', 'paused'].includes(state);
+    const fpsSel = $('fpsSelect');
+    const currentFps = String(Math.round((newStatus.preview && newStatus.preview.fps_target) || (newStatus.settings && newStatus.settings.preview_fps) || 10));
+    if (fpsSel.value !== currentFps && ['30', '10', '5'].includes(currentFps)) fpsSel.value = currentFps;
+    fpsSel.disabled = !['running', 'paused'].includes(state);
     const wrap = $('screenWrap');
     const hint = $('inputHint');
     if (isUserControl()) {
@@ -354,6 +362,11 @@
     const value = e.target.value;
     resolutionValue = value;
     send({ type: 'resolution', resolution: value });
+  });
+  $('fpsSelect').addEventListener('change', (e) => {
+    const value = e.target.value;
+    fpsValue = value;
+    send({ type: 'fps', fps: Number(value) });
   });
   $('btnPause').addEventListener('click', () => control('pause'));
   $('btnResume').addEventListener('click', () => control('resume'));

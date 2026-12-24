@@ -16,6 +16,11 @@ PREVIEW_RESOLUTIONS: dict[str, tuple[int, int]] = {
 }
 DEFAULT_PREVIEW_RESOLUTION = "1080p"
 
+# Monitor preview target-FPS upper bounds offered in the UI (highest first).
+# They are caps, not guarantees: actual FPS is still bounded by render/capture speed.
+PREVIEW_FPS_CAPS: tuple[int, ...] = (30, 10, 5)
+DEFAULT_PREVIEW_FPS_CAP = 10
+
 
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name)
@@ -69,7 +74,7 @@ class Settings:
     port: int = 8000
     preview: bool = True
     preview_port: int = 0
-    preview_fps: float = 2.0
+    preview_fps: float = float(DEFAULT_PREVIEW_FPS_CAP)
     preview_min_fps: float = 1.0
     preview_jpeg_quality: int = 70
     preview_grace_ms: int = 400
@@ -80,6 +85,8 @@ class Settings:
     monitor_debug: bool = False
     # Countdown shown before AI control is granted by default (Windows-MCP consent model).
     control_consent_countdown_seconds: float = 10.0
+    # Countdown before a pending shared-window request is approved by default.
+    shared_consent_countdown_seconds: float = 10.0
     capture_timeout: float = 15.0
     uia_timeout: float = 30.0
     step_timeout: float = 30.0
@@ -101,8 +108,8 @@ class Settings:
         runtime_dir = Path(runtime_raw).expanduser()
         if not runtime_dir.is_absolute():
             runtime_dir = (Path.cwd() / runtime_dir).resolve()
-        fps = _env_float("WMIS_PREVIEW_FPS", 2.0)
-        fps = max(1.0, min(10.0, fps))
+        fps = _env_float("WMIS_PREVIEW_FPS", float(DEFAULT_PREVIEW_FPS_CAP))
+        fps = max(1.0, min(30.0, fps))
         min_fps = _env_float("WMIS_PREVIEW_MIN_FPS", 1.0)
         min_fps = max(1.0, min(fps, min_fps))
         jpeg_quality = max(30, min(95, _env_int("WMIS_PREVIEW_JPEG_QUALITY", 70)))
@@ -118,6 +125,7 @@ class Settings:
         monitor_raw = os.getenv("WMIS_MONITOR", "on").strip().lower()
         monitor = monitor_raw not in {"0", "false", "no", "off", "none", "disabled"}
         consent_seconds = max(0.05, _env_float("WMIS_CONTROL_CONSENT_SECONDS", 10.0))
+        shared_consent_seconds = max(0.05, _env_float("WMIS_SHARED_CONSENT_SECONDS", 10.0))
         return cls(
             transport=os.getenv("WMIS_TRANSPORT", "stdio").strip().lower(),
             host=os.getenv("WMIS_HOST", "127.0.0.1").strip(),
@@ -133,6 +141,7 @@ class Settings:
             monitor=monitor,
             monitor_debug=_env_bool("WMIS_MONITOR_DEBUG", False),
             control_consent_countdown_seconds=consent_seconds,
+            shared_consent_countdown_seconds=shared_consent_seconds,
             capture_timeout=max(1.0, _env_float("WMIS_CAPTURE_TIMEOUT", 15.0)),
             uia_timeout=max(1.0, _env_float("WMIS_UIA_TIMEOUT", 30.0)),
             step_timeout=max(1.0, _env_float("WMIS_STEP_TIMEOUT", 30.0)),

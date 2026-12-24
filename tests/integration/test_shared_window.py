@@ -179,6 +179,10 @@ def test_approval_gate_and_observe_scope(manager: SharedDesktopManager, test_win
     assert shot["meta"]["width"] == 620 and shot["meta"]["height"] == 420
     assert len(shot["data"]) > 1000
     assert "Shared Window Screenshot" in shot["text"]
+    assert shot["meta"]["content_source"] == "printwindow_top"
+    assert shot["meta"]["content_stale_risk"] is False
+    assert shot["meta"]["is_chromium"] is False and shot["meta"]["anti_occlusion"] is False
+    assert cand["is_chromium"] is False and cand["anti_occlusion"] is False
 
     # Observation only: mutating input is refused with SHARE_READ_ONLY.
     rect = shot["meta"]["rect"]
@@ -295,6 +299,48 @@ def test_occluded_win32_window_still_accepts_background_input(
         assert api.get_ancestor(hit_after, api.GA_ROOT) == cover.hwnd
     finally:
         cover.close()
+
+
+def test_occluded_chromium_stale_risk_metadata_and_warnings(
+    manager: SharedDesktopManager, test_window: _SharedWindow, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(shared_desktop.api, "get_last_input_age_ms", lambda: 10_000_000)
+    share_id = _share(manager, test_window.hwnd, "interact")
+    session = manager.active_sessions()[0]
+    session.is_chromium = True
+    session.anti_occlusion = False
+    monkeypatch.setattr(shared_desktop, "_window_occluded", lambda hwnd: True)
+
+    shot = manager.screenshot(share_id)
+    assert shot["meta"]["content_source"] == "printwindow_top"
+    assert shot["meta"]["content_stale_risk"] is True
+    assert shot["meta"]["occluded"] is True
+    assert "CalculateNativeWinOcclusion" in shot["meta"]["content_hint"]
+    assert "Stale-content warning" in shot["text"]
+
+    preview = manager.preview_jpeg(share_id, max_width=320, quality=70)
+    assert preview["meta"]["content_stale_risk"] is True
+    assert preview["meta"]["content_hint"]
+    assert session.content_stale_risk is True
+
+    snap = manager.snapshot(share_id)
+    assert snap["meta"]["content_stale_risk"] is True
+    assert "Stale-content warning" in snap["text"]
+
+    # Anti-occlusion flags keep Chromium painting while covered: no stale risk.
+    session.anti_occlusion = True
+    flagged = manager.screenshot(share_id)
+    assert flagged["meta"]["content_source"] == "printwindow_top"
+    assert flagged["meta"]["content_stale_risk"] is False
+    assert flagged["meta"]["content_hint"] == ""
+    assert "Stale-content warning" not in flagged["text"]
+
+    # A visible non-flagged browser renders normally: no stale risk either.
+    session.anti_occlusion = False
+    monkeypatch.setattr(shared_desktop, "_window_occluded", lambda hwnd: False)
+    visible = manager.screenshot(share_id)
+    assert visible["meta"]["content_stale_risk"] is False
+    assert visible["meta"]["anti_occlusion"] is False
 
 
 def test_transparent_overlay_child_is_skipped_like_chromium(
@@ -438,10 +484,13 @@ def test_preview_control_api_is_the_user_approval_entry(tmp_path: Path, test_win
         preview.stop()
 
 
-def test_shared_preview_jpeg_and_monitor_stream(tmp_path: Path, test_window: _SharedWindow):
+def test_shared_preview_jpeg_and_monitor_stream(tmp_path: Path, test_window: _SharedWindow, monkeypatch: pytest.MonkeyPatch):
     settings = Settings(preview=True, monitor=False, runtime_dir=tmp_path / "runtime", shared_yield_idle_ms=300, shared_uia_timeout=8.0, preview_jpeg_quality=70)
     session = IsolationSession(settings)
     share_id = _share(session.shared, test_window.hwnd, "interact")
+    # Deterministic live click for the pointer assertion, independent of the user's real input.
+    monkeypatch.setattr(shared_desktop.api, "get_last_input_age_ms", lambda: 10_000_000)
+    monkeypatch.setattr(shared_desktop.api, "get_foreground_window", lambda: 0)
 
     frame = session.shared.preview_jpeg(share_id, max_width=320, quality=70)
     assert frame["data"][:2] == b"\xff\xd8"  # JPEG
@@ -449,33 +498,95 @@ def test_shared_preview_jpeg_and_monitor_stream(tmp_path: Path, test_window: _Sh
     assert frame["meta"]["preview_width"] <= 320
     assert frame["meta"]["preview_height"] <= 320
     assert frame["meta"]["state"] in {"active", "yielded"}
+    assert frame["meta"]["pointer"]["visible"] is False
+    # A shared action updates the logical AI pointer carried by preview metadata.
+    snap = session.shared.snapshot(share_id)
+    button = next(v for v in snap["labels"].values() if v.get("name") == "Click Me")
+    clicked = session.shared.click(share_id, int(button["x"]), int(button["y"]))
+    assert clicked["ok"] is True
+    moved = session.shared.preview_jpeg(share_id, max_width=1920, max_height=1080, quality=70)
+    pointer = moved["meta"]["pointer"]
+    assert pointer["visible"] is True and pointer["press_seq"] >= 1
+    assert pointer["x"] == int(button["x"]) and pointer["y"] == int(button["y"])
+    # Resolution tiers scale the fit box without cropping; the full window is preserved.
+    box = moved["meta"]
+    assert box["preview_width"] <= 1920 and box["preview_height"] <= 1080
+    assert abs(box["preview_width"] / box["preview_height"] - box["width"] / box["height"]) < 0.02
+    # The shared preview follows the same runtime resolution tiers as the hidden desktop.
+    small = session.shared.preview_jpeg(share_id, max_width=854, max_height=480, quality=70)
+    assert small["meta"]["preview_width"] <= 854 and small["meta"]["preview_height"] <= 480
+    assert len(small["data"]) < len(moved["data"]) or (small["meta"]["preview_width"] == moved["meta"]["preview_width"])
 
     preview = PreviewServer(session, settings)
     preview.start()
     try:
-        # Simulate a visible monitor viewer (no hidden worker exists in this test, so we
-        # only mark the viewer active without starting the hidden-desktop pipeline).
-        preview.broker._viewers["pytest-viewer"] = True
         url = f"ws://127.0.0.1:{preview.port}/ws?token={preview.token}&vid=pytest-shared"
         with ws_connect(url, proxy=None, open_timeout=4, max_size=None) as ws:
+            ws.send(json.dumps({"type": "viewer", "active": True, "source": "shared", "share_id": share_id}))
             received = None
+            pending_meta = None
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
                 message = ws.recv(timeout=max(0.1, deadline - time.monotonic()))
                 if isinstance(message, bytes):
+                    if pending_meta is not None:
+                        received = (pending_meta, message)
+                        break
                     continue
                 data = json.loads(message)
-                if data.get("type") == "shared_frame":
-                    received = data
-                    break
-        assert received is not None, "shared_frame was not streamed to the monitor websocket"
-        meta = received["meta"]
+                if data.get("type") == "frame_meta" and data.get("source") == "shared":
+                    pending_meta = data["meta"]
+        assert received is not None, "shared frame_meta + JPEG was not streamed to the monitor websocket"
+        meta, jpeg = received
         assert meta["share_id"] == share_id
         assert meta["source"] == "shared"
-        jpeg = base64.b64decode(received["jpeg"])
+        assert meta["pointer"]["visible"] is True
+        assert meta["fps_target"] == 10.0
         assert jpeg[:2] == b"\xff\xd8"
     finally:
         preview.stop()
+
+
+def test_share_request_auto_approves_after_countdown(tmp_path: Path, test_window: _SharedWindow):
+    settings = Settings(
+        preview=False,
+        monitor=False,
+        runtime_dir=tmp_path / "runtime",
+        shared_yield_idle_ms=300,
+        shared_uia_timeout=8.0,
+        shared_consent_countdown_seconds=0.3,
+    )
+    session = IsolationSession(settings)
+    try:
+        cand = _candidate_for(session.shared, test_window.hwnd)
+        requested = session.shared.request_share(cand["window_id"], "auto approve", scope="interact")
+        pending = requested["request"]
+        assert requested["status"] == "pending_user_approval"
+        assert pending["auto_approve"] is True
+        assert pending["remaining_seconds"] <= 0.3
+        assert "expires_at" in pending
+        deadline = time.monotonic() + 4.0
+        sessions: list[dict] = []
+        while time.monotonic() < deadline:
+            sessions = session.status()["shared"]["sessions"]
+            if sessions:
+                break
+            time.sleep(0.05)
+        assert len(sessions) == 1 and sessions[0]["scope"] == "interact"
+        assert session.status()["shared"]["pending_request"] is None
+        actions = [a["tool"] for a in session.get_actions()]
+        assert "Share:auto_approve" in actions
+    finally:
+        session.stop()
+
+    # Denying before the countdown cancels the auto approval.
+    manager = SharedDesktopManager(Settings(shared_consent_countdown_seconds=5.0))
+    cand = _candidate_for(manager, test_window.hwnd)
+    requested = manager.request_share(cand["window_id"], "deny me", scope="interact")
+    denied = manager.deny_share(requested["request"]["id"])
+    assert denied["status"] == "denied"
+    assert manager.status_snapshot()["pending_request"] is None
+    assert manager.status_snapshot()["sessions"] == []
 
 
 def test_yield_on_recent_input_and_foreground(manager: SharedDesktopManager, test_window: _SharedWindow, monkeypatch: pytest.MonkeyPatch):

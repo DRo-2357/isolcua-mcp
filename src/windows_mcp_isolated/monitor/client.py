@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import queue
@@ -22,7 +21,6 @@ class PreviewClient(QObject):
 
     state_received = Signal(dict)
     frame_received = Signal(dict, bytes)
-    shared_frame_received = Signal(dict, bytes)
     input_error = Signal(str, str)
     control_error = Signal(str, str)
     action_result = Signal(str, bool, dict)
@@ -54,7 +52,13 @@ class PreviewClient(QObject):
             self._out.put(message)
 
     def set_viewer_active(self, active: bool) -> None:
-        self.send_json({"type": "viewer", "active": bool(active)})
+        self.set_viewer_target(active, "desktop", None)
+
+    def set_viewer_target(self, active: bool, source: str, share_id: str | None = None) -> None:
+        message: dict = {"type": "viewer", "active": bool(active), "source": source}
+        if source == "shared" and share_id:
+            message["share_id"] = share_id
+        self.send_json(message)
 
     def set_resolution(self, resolution: str) -> None:
         self.send_json({"type": "resolution", "resolution": resolution})
@@ -134,14 +138,6 @@ class PreviewClient(QObject):
                             payload = data.get("data")
                             if isinstance(payload, dict):
                                 self.state_received.emit(payload)
-                        elif kind == "shared_frame":
-                            meta = data.get("meta")
-                            try:
-                                jpeg = base64.b64decode(str(data.get("jpeg") or ""), validate=False)
-                            except Exception:
-                                jpeg = b""
-                            if isinstance(meta, dict) and jpeg:
-                                self.shared_frame_received.emit(dict(meta), jpeg)
                         elif kind == "input_error" or kind == "control_error":
                             self.input_error.emit(
                                 str(data.get("code") or "ERROR"),

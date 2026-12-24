@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from windows_mcp_isolated import UPSTREAM_BASELINE, __version__
-from windows_mcp_isolated.config import DEFAULT_PREVIEW_RESOLUTION, PREVIEW_RESOLUTIONS, Settings
+from windows_mcp_isolated.config import DEFAULT_PREVIEW_RESOLUTION, PREVIEW_FPS_CAPS, PREVIEW_RESOLUTIONS, Settings
 from windows_mcp_isolated.controller.gate import Gate
 from windows_mcp_isolated.controller.shared_desktop import SharedDesktopManager
 from windows_mcp_isolated.controller.snapshot_cache import SnapshotCache
@@ -40,7 +40,7 @@ class IsolationSession:
         self.snapshot_cache = SnapshotCache()
         # Shared real-desktop windows (user-owned; AI borrows in the background). Runs in
         # this controller process on the default desktop; independent of the hidden worker.
-        self.shared = SharedDesktopManager(self.settings)
+        self.shared = SharedDesktopManager(self.settings, on_event=self._shared_event)
         self._manager = WorkerManager(self.settings)
         self._worker: WorkerHandle | None = None
         self._lifecycle_lock = threading.RLock()
@@ -58,12 +58,13 @@ class IsolationSession:
             if self.settings.preview_resolution in PREVIEW_RESOLUTIONS
             else DEFAULT_PREVIEW_RESOLUTION
         )
+        self._preview_fps = float(self.settings.preview_fps)
         self._preview_runtime: dict[str, Any] = {
             "resolution": self._preview_resolution,
             "rendering": False,
             "viewers_active": 0,
             "viewers_total": 0,
-            "fps_target": self.settings.preview_fps,
+            "fps_target": self._preview_fps,
             "fps_min": self.settings.preview_min_fps,
             "fps_actual": 0.0,
             "frame_seq": 0,
@@ -157,6 +158,23 @@ class IsolationSession:
     def preview_resolution(self) -> str:
         with self._lifecycle_lock:
             return self._preview_resolution
+
+    @property
+    def preview_fps(self) -> float:
+        with self._lifecycle_lock:
+            return float(self._preview_fps)
+
+    def _shared_event(self, kind: str, payload: dict[str, Any]) -> None:
+        if kind == "auto_approve":
+            ok = bool(payload.get("ok"))
+            self.record_action(
+                "Share:auto_approve",
+                f"window_id={payload.get('window_id')!r}, scope={payload.get('scope')!r}",
+                ok=ok,
+                duration_ms=0.0,
+                result_summary=str(payload.get("result_summary") or ""),
+            )
+        self._emit_state()
 
     # ------------------------------------------------------------------
     # Control ownership + AI lease
@@ -341,8 +359,31 @@ class IsolationSession:
             self._emit_state()
         return self.status()
 
+    def set_preview_fps(self, fps: Any) -> dict[str, Any]:
+        """Runtime target-FPS cap chosen from the monitor UI presets (30 / 10 / 5)."""
+        try:
+            value = float(fps)
+        except (TypeError, ValueError):
+            value = -1.0
+        if value not in {float(cap) for cap in PREVIEW_FPS_CAPS}:
+            raise WMISError(
+                INVALID_ARGUMENT,
+                f"Unsupported preview FPS cap {fps!r}; choose one of {list(PREVIEW_FPS_CAPS)}.",
+            )
+        changed = False
+        with self._lifecycle_lock:
+            if value != float(self._preview_fps):
+                self._preview_fps = value
+                self._preview_runtime["fps_target"] = value
+                changed = True
+        if changed:
+            self.record_action("Preview:fps", f"fps={int(value)}", ok=True, duration_ms=0.0, result_summary=f"{int(value)} fps cap")
+            self._configure_preview()
+            self._emit_state()
+        return self.status()
+
     def _configure_preview(self) -> None:
-        """Push the current preview geometry/quality to the worker (best effort)."""
+        """Push the current preview geometry/quality/fps to the worker (best effort)."""
         try:
             worker = self._preview_worker()
         except WMISError:
@@ -355,7 +396,7 @@ class IsolationSession:
                     "max_width": width,
                     "max_height": height,
                     "quality": self.settings.preview_jpeg_quality,
-                    "fps": float(self.settings.preview_fps),
+                    "fps": float(self._preview_fps),
                 },
                 timeout=2.0,
                 mutating=False,
@@ -439,13 +480,15 @@ class IsolationSession:
             },
             "settings": {
                 "preview": self.settings.preview,
-                "preview_fps": self.settings.preview_fps,
+                "preview_fps": float(self._preview_fps),
+                "preview_fps_caps": list(PREVIEW_FPS_CAPS),
                 "preview_min_fps": self.settings.preview_min_fps,
                 "preview_resolution": self._preview_resolution,
                 "preview_max_width": self.settings.preview_max_width,
                 "preview_jpeg_quality": self.settings.preview_jpeg_quality,
                 "preview_resolutions": {name: list(box) for name, box in PREVIEW_RESOLUTIONS.items()},
                 "control_consent_countdown_seconds": self.settings.control_consent_countdown_seconds,
+                "shared_consent_countdown_seconds": self.settings.shared_consent_countdown_seconds,
                 "screenshot_scale": self.settings.screenshot_scale,
                 "max_image_size": list(self.settings.max_image_size),
                 "browser_cdp": self.settings.browser_cdp,
@@ -720,7 +763,7 @@ class IsolationSession:
             "max_width": width,
             "max_height": height,
             "quality": self.settings.preview_jpeg_quality,
-            "fps": float(self.settings.preview_fps),
+            "fps": float(self._preview_fps),
         }
         try:
             return worker.rpc.request("preview.start", params, timeout=3.0, mutating=False) or {}

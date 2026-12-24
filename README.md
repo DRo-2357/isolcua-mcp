@@ -13,8 +13,9 @@ It can also **share an already-running window on the user's real desktop** with
 AI in the background (see `ShareWindow` below): the window is never moved,
 restarted, hidden or activated; other windows may cover it without blocking AI
 observation or posted-message input (it must not be minimized or hidden); the
-user approves it explicitly, can revoke it at any time, and AI yields
-automatically as soon as the user touches it.
+request surfaces and focuses the monitor window and is approved by the user or
+automatically after a 10 s consent countdown unless denied; the user can revoke
+it at any time, and AI yields automatically as soon as the user touches it.
 
 > **Project status:** `0.1.0`, under active development. APIs, tools, and
 > behavior may change before a stable release.
@@ -33,13 +34,21 @@ automatically as soon as the user touches it.
   tray "exit" action confirm before stopping the hidden desktop. Debug info is
   hidden by default (`WMIS_MONITOR_DEBUG=1` enables diagnostics).
 - **On-demand full-screen preview:** rendering only runs while a viewer is
-  visible and connected. `WMIS_PREVIEW_FPS` accepts 1–10; the actual frame rate
-  is the hidden desktop's render speed (no frame reuse or minimum-FPS fallback).
+  visible and connected to that source. Target FPS cap presets are `30` / `10` /
+  `5` (default `10`; `WMIS_PREVIEW_FPS` accepts 1–30). They are upper bounds:
+  actual FPS is still bounded by hidden-desktop render / shared PrintWindow
+  speed (no frame reuse or minimum-FPS fallback). The same cap applies to shared
+  window previews.
 - **Resolution presets:** default `1080p` (16:10 virtual screen 2560×1600 →
   1728×1080), switchable to `720p` (1152×720) or `480p` (768×480); always the
-  complete virtual screen, never a cropped single window.
+  complete virtual screen, never a cropped single window. Shared window previews
+  fit inside the same box without cropping/stretching (shared window native size
+  is never upscaled), and the selected preset applies to both sources.
 - **AI logical pointer:** when AI holds control, the monitor draws an AI pointer
   and click ripple over the frame (client-side only; never written to screenshots).
+  Shared-window views reuse the same overlay: shared `Click/Type/Scroll` update
+  the shared session's logical pointer (screen coordinates), so the user sees
+  where AI acted without touching the physical cursor.
 - **Control consent (Windows-MCP-style):** the user owns control by default.
   AI requests control via `IsolationControl(action='request_control', reason=...)`;
   the monitor shows allow/deny with a countdown (default 10 s). If nobody denies
@@ -61,18 +70,21 @@ automatically as soon as the user touches it.
   clipboard). Other windows may cover the shared window: occlusion does not
   block `PrintWindow` observation or background input — only the shared
   window's own client area is checked — but the window must not be minimized or
-  hidden. The share stays pending until the **user** approves it in the
-  monitor window; AI cannot approve itself. The user can revoke at any time, and
-  AI yields automatically when the target window (or another window of the same
-  app) is in the foreground, when physical input was just seen, when the window
-  moved/resized, when it is hidden/minimized (for example in the tray), or when
-  an action makes the app open a new top-level window (call `Snapshot` again to
-  acknowledge it). Use
-  `target="shared:<share_id>"` with `Screenshot` / `Snapshot` / `Click` / `Type` /
-  `Scroll`. While a monitor viewer is visible, the controller also streams
-  read-only `shared_frame` preview JPEGs; the monitor's **共享预览** button opens
-  a secondary window showing the shared window's latest frame and AI/yield state
-  (the real window stays on the user's desktop).
+  hidden. A share request surfaces and focuses the monitor window; it stays
+  pending until the **user** approves it, or is approved automatically when the
+  consent countdown (default 10 s) ends unless the user denies it; AI cannot
+  approve itself. The user can revoke at any time, and AI yields automatically
+  when the target window (or another window of the same app) is in the
+  foreground, when physical input was just seen, when the window moved/resized,
+  when it is hidden/minimized (for example in the tray), or when an action makes
+  the app open a new top-level window (call `Snapshot` again to acknowledge it).
+  Use `target="shared:<share_id>"` with `Screenshot` / `Snapshot` / `Click` /
+  `Type` / `Scroll`. All pictures (virtual desktop and shared windows) are shown
+  inside the **single main monitor window** via a read-only picture-source
+  selector; shared frames are streamed as binary `frame_meta + JPEG` (with
+  `source="shared"`, `share_id`, logical pointer and state metadata) and paced by
+  the selected FPS cap and resolution preset. The real window stays on the user's
+  desktop; the shared view never sends monitor input back to it.
 - **Single-source rendering:** every frame pixel comes from each window's own
   `PrintWindow(PW_RENDERFULLCONTENT)` bitmap, captured in an independent helper
   process with shared-memory zero-copy buffers. CDP is used only for input,
@@ -101,12 +113,14 @@ uv run isolcua-mcp serve --no-preview
 - 项目级 `opencode.json` 提供了一个 OpenCode 本地 MCP 配置示例：server key 为 `isolcua`，命令为 `uv run isolcua-mcp serve`，环境变量包含 `WMIS_PREVIEW_FPS=10`、`WMIS_PREVIEW_RESOLUTION=1080p`、`WMIS_MONITOR=on`。该文件只作用于本项目，不代表全局安装。
 - 首次启动隐藏桌面（`IsolationControl(action='start')` 或任意桌面工具自动启动）后，监控窗口自动弹出；启动完成后用户默认持有控制权。
 - 监控窗口操作：
-  - AI 发起申请后，顶部显示申请原因、倒计时与 **允许 / 拒绝**；倒计时结束且无人拒绝、用户也未操作画面时自动允许；
+  - AI 发起控制申请后，顶部显示申请原因、倒计时与 **允许 / 拒绝**；倒计时结束且无人拒绝、用户也未操作画面时自动允许；
+  - AI 发起共享申请时，监控窗口会被自动恢复/显示并聚焦（本来已打开则置前；监控进程已退出而共享申请到达时会重新拉起监控，`WMIS_MONITOR=off` 除外）；顶部显示共享申请、倒计时与 **允许共享 / 拒绝共享**，倒计时结束且未拒绝会自动共享；
+  - 有共享窗口时，工具栏出现 **画面** 下拉框：`虚拟桌面` 或各共享窗口（新共享批准后自动切到该共享源，全部收回/丢失后自动切回虚拟桌面）；共享源在主窗口内**只读观察**，不把输入回传给共享窗口，并显示与虚拟桌面一致的 AI 逻辑指针/点击涟漪；
   - **AI 控制中** 时显示橙色状态与 AI 指针；点击 **接管控制** 立即收回控制权，AI 之后的操作被拒绝；
-  - **你在控制** 时可直接操作画面；AI 需要继续操作时会重新申请；
-  - 分辨率下拉框可选 `1080p` / `720p` / `480p`，立即生效；
+  - **你在控制** 时可直接操作虚拟桌面画面；AI 需要继续操作时会重新申请；
+  - 分辨率下拉框可选 `1080p` / `720p` / `480p`，帧率上限下拉框可选 `30` / `10` / `5` fps（默认 10），两者对虚拟桌面和共享画面源立即生效；
   - 窗口 X 只隐藏到托盘（托盘可重新打开，虚拟桌面与监控进程继续运行，不调用停止）；**关闭虚拟桌面** 会先确认，然后停止隐藏桌面并整体退出窗口与托盘；
-  - 托盘图标随状态变色，菜单包含打开窗口、允许/拒绝、接管控制、预览分辨率、**退出**；虚拟桌面运行/暂停时点击「退出」等同关闭整个虚拟桌面（先确认再停止；即使窗口隐藏到托盘，确认框也会置顶显示），未运行时才直接退出监控。
+  - 托盘图标随状态变色，菜单包含打开窗口、允许/拒绝、接管控制、预览分辨率、帧率上限、**退出**；虚拟桌面运行/暂停时点击「退出」等同关闭整个虚拟桌面（先确认再停止；即使窗口隐藏到托盘，确认框也会置顶显示），未运行时才直接退出监控。
 - 本地回环预览页仍保留作为调试入口，地址写入 `.runtime/preview-url.txt`（需要随机 token，仅绑定 `127.0.0.1`）；正常使用请用原生监控窗口。
 - 用于调研的历史文档仍保留在 `docs/feasibility-analysis.md`。
 
@@ -115,7 +129,7 @@ uv run isolcua-mcp serve --no-preview
 | 类别 | 工具 |
 |---|---|
 | 隔离管理 | `IsolationStatus`, `IsolationControl(action=start\|pause\|resume\|stop\|cleanup\|request_control)` |
-| 共享真实窗口 | `ShareWindow(action=list\|start\|status\|release)`（用户批准/收回只在监视窗口或本地控制接口；`target="shared:<share_id>"`） |
+| 共享真实窗口 | `ShareWindow(action=list\|start\|status\|release)`（申请显示/聚焦监控窗口，10 秒倒计时内未拒绝即自动共享；批准/收回入口在监视窗口或本地控制接口；`target="shared:<share_id>"`） |
 | 观察 | `Screenshot`, `Snapshot`（标注 + label 缓存；`use_dom=True` 需已附加 CDP 的浏览器） |
 | 输入 | `Click`, `Type`, `Scroll`, `Move`, `Shortcut`, `Wait`, `WaitFor` |
 | 应用/显示 | `App`（`launch` / `launch_executable` / `resize` / `switch`）, `DisplayInventory` |
@@ -138,8 +152,8 @@ OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
                           │      ▲ 回环 WS + token：帧 / 状态 / 输入 / 分辨率 / 控制结果
                           │      │
                           │   PySide6 Monitor（独立进程，用户默认桌面）
-                          │      ├─ 原生窗口：画面 + AI 指针 + 降级描边 + 工具（允许/拒绝、接管、分辨率、关闭虚拟桌面）
-                          │      ├─ 状态与审批在左；右侧固定宽度信息区：帧率 · 新画面 / 画面未更新 / 降级 N 窗口
+                          │      ├─ 单一原生窗口：画面源（虚拟桌面 / 共享窗口只读）+ AI 指针 + 降级描边 + 工具（允许/拒绝、接管、分辨率、帧率上限、关闭虚拟桌面）
+                          │      ├─ 状态与审批在左；右侧固定宽度信息区：帧率 · 新画面 / 画面未更新 / 降级 N 窗口；共享申请自动唤出/聚焦窗口并显示倒计时
                           │      ├─ FrameDecoder：后台线程解码 JPEG、只保留最新帧（GUI 线程只绘制）
                           │      ├─ 系统托盘：关闭窗口后驻留，可重新唤起；桌面关闭后退出
                           │      └─ 日志只写 .runtime/logs/monitor-<port>.log，默认界面无调试信息
@@ -167,30 +181,30 @@ OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
 - **帧通道**：worker 在 preview 激活期间按 fps 自主推送帧到独立管道（写超时即自毁并自动回退 `preview.capture` RPC），控制器不再轮询；`IsolationStatus.preview.diagnostics` 输出帧/采集计数、延迟分位数、helper 状态与隔离窗口列表。
 - **画面稳定性**：帧签名使用**内容校验**（不再用对象身份）；工具路径与预览按输出几何隔离缩放缓存；冷启动不缺窗口；WS 重连不停止/重启管线。详见 [docs/implementation-plan.md §14.5 / §15](docs/implementation-plan.md)。
 - **1080p**：档位表示最大边界框，2560×1600 隐藏桌面等比缩放：1080p → 1728×1080，720p → 1152×720，480p → 768×480；`WMIS_PREVIEW_MAX_WIDTH` 可作额外宽度上限（默认 0 = 不限制）。
-- **AI 指针**：worker 在 AI 的点击/移动/拖拽/滚轮/输入动作时记录虚拟屏坐标；帧元数据携带 `pointer {x,y,visible,down,seq,press_seq,press_ts,action,source}`；监控窗口只在 `control_owner=ai` 时绘制指针与点击波纹，接管后隐藏。
+- **AI 指针**：worker 在 AI 的点击/移动/拖拽/滚轮/输入动作时记录虚拟屏坐标；共享会话也在后台 `Click/Type/Scroll` 时记录自己的逻辑指针。帧元数据携带 `pointer {x,y,visible,down,seq,press_seq,press_ts,action,source}`（共享帧为窗口屏幕坐标，配合 `origin_x/origin_y` 与 `capture_width/capture_height` 映射）；监控窗口在虚拟桌面 `control_owner=ai` 时绘制指针与点击波纹，接管后隐藏；共享源只读显示时始终允许绘制该共享会话的 AI 逻辑指针，不绘制也不移动物理光标。
 - **控制申请**：服务端计时，`pending_request` 到期且 `user_active=false` 时自动转为 `owner=ai`；用户点击「拒绝」或倒计时期间在预览画面输入任意桌面操作，都不会自动放行。AI 控制无到期时间；用户 `takeover` 立即收回，`release` 只结束用户输入态，不会把控制权自动交还 AI。
-- **共享真实窗口（`ShareWindow`）流程**：`ShareWindow(action='list')` 查看真实桌面候选窗口 → `start(window_id=..., scope='observe'|'interact')` 发起申请（保持 `pending_user_approval`，**不会自动批准**）→ 监视窗口显示“允许共享 / 拒绝共享”，由用户点头；批准后得到 `share_id`，用 `target="shared:<share_id>"` 调 `Screenshot/Snapshot/Click/Type/Scroll`（只观察 scope 下输入返回 `SHARE_READ_ONLY`）；监视窗口「收回共享」或用户点目标窗口即收回/让位。共享逻辑在控制器的真实桌面进程运行：隐藏桌面 worker 与共享互不影响，共享不需要隐藏桌面运行（但监视窗口仅在虚拟桌面运行期间显示，本地控制接口 `/api/control` 的 `approve_share`/`deny_share`/`revoke_share`/`resume_share` 为受 token 保护的用户入口）。监视窗口接入预览查看者且可见时，预览服务还以只读方式按需抓取共享窗口，缩放成 JPEG 通过回环 WebSocket 文本消息 `shared_frame` 推送（内容签名未变化不重复推）；共享批准后第一帧会自动弹出独立只读预览窗（之后可用工具栏「共享预览 N」按钮重开），显示标题、共享号、授权范围与“AI 处理中 / AI 已让位（原因）”，共享结束或收回时自动隐藏。
+- **共享真实窗口（`ShareWindow`）流程**：`ShareWindow(action='list')` 查看真实桌面候选窗口 → `start(window_id=..., scope='observe'|'interact')` 发起申请（`pending_user_approval`，带 `remaining_seconds` / `expires_at` / `auto_approve`；监控窗口会被唤出/聚焦）→ 监视窗口显示“允许共享 / 拒绝共享”和倒计时；用户允许立即生效，拒绝取消，倒计时（`WMIS_SHARED_CONSENT_SECONDS`，默认 10 s）结束且未拒绝时自动共享并记录 `Share:auto_approve`（AI 始终不能自行批准）；批准后得到 `share_id`，用 `target="shared:<share_id>"` 调 `Screenshot/Snapshot/Click/Type/Scroll`（只观察 scope 下输入返回 `SHARE_READ_ONLY`）；监视窗口「收回共享」或用户点目标窗口即收回/让位。共享逻辑在控制器的真实桌面进程运行：隐藏桌面 worker 与共享互不影响，共享不需要隐藏桌面运行（但监视窗口仅在虚拟桌面运行期间显示，本地控制接口 `/api/control` 的 `approve_share`/`deny_share`/`revoke_share`/`resume_share` 为受 token 保护的用户入口）。预览服务按当前可见查看者订阅的源按需抓取共享窗口：直接由 `PrintWindow` 位图缩放编码 JPEG（按 1080p/720p/480p 最大框，不裁剪/拉伸/放大），按运行时帧率上限（30/10/5）节流，与隐藏桌面共用 `frame_meta + 二进制 JPEG` 协议（meta 带 `source="shared"`, `share_id`, 共享逻辑指针、窗口原点/尺寸、状态/遮挡，以及 `content_source`/`content_stale_risk`/`content_hint`/`is_chromium`/`anti_occlusion`），在主监控窗口的「画面」源选择器中只读显示；内容或指针/状态签名未变化时不重复推帧，新订阅者会立即收到当前帧。不再有独立的共享预览窗口。
 - **共享窗口/让位仲裁**：每次只读观察或输入前评估：目标窗口或同进程窗口在前台（`target_foreground`）、最近 `WMIS_SHARED_YIELD_IDLE_MS` 内有物理输入（`user_input_recent`）、窗口几何与上次 Snapshot 基线不一致（`geometry_changed`）、窗口隐藏/最小化（`window_hidden`，报 `WINDOW_NOT_RENDERABLE`）、动作后同进程出现新的顶层可见窗口（`app_window_opened`，返回 `WINDOW_YIELDED`，调用一次新 `Snapshot` 确认后解除）或无法唯一找回（`window_lost`）。命中即返回 `WINDOW_YIELDED`/对应错误，隐藏桌面操作不受影响；条件解除后自动回到 `active`。窗口被销毁重建（同 PID + 同窗口类且唯一）时透明重绑并清除标签与几何基线。**遮挡不阻止观察或输入**：输入仅校验落点在共享窗口自己的客户区内，并只遍历共享窗口自己的子窗口树（不查桌面 z-order；跳过 `WS_EX_TRANSPARENT` 渲染表面）：Chromium 的透明 `Intermediate D3D Window` 被跳过，消息落到 `Chrome_WidgetWin_1`；经典控件仍落到按钮/输入框等；被其他窗口（含全屏终端）完全遮挡时仍可后台 `Click/Type/Scroll` 且绝不激活或置前共享窗口；`Screenshot/Snapshot` 仍用 `PrintWindow` 抓窗口自己的位图，并在 `occluded` 字段/文本中提示遮挡（不影响状态）。
 - **CDP 稳定性与多标签/多窗口跟随**：CDP 收发分离（独立 writer 线程发送，reader 只读响应）；主线程仅在请求队列空闲时（每 ≥1.5 秒、UIA 超时 0.2 秒）读取浏览器当前选中的 TabItem 并自动重连到对应页面目标，输入热路径不再做任何 UIA/切目标查询；服务端只对无按键的悬停 move 做队列合并，拖拽 move（`buttons != 0`）按顺序全部送入 worker，避免长按拖动丢步；输入超时后也会重连当前活动目标并重试一次。
 - **人工接管输入（拖拽/键盘/浏览器外壳）**：页面内点击/拖动/滚轮/键盘走 CDP，并在浏览器窗口移动、缩放、最大化后刷新 CDP 几何缓存；点击页面输入框后普通字符、退格/回车等特殊键与中文输入法提交均正确路由。浏览器地址栏、标签与工具栏通过 UIA 回退聚焦/触发，地址栏与工具栏输入框的文本与退格通过 UI Automation 值写入并回读（首次输入替换地址栏整段内容）；带标题的浏览器气泡（如 Edge「还原页面」）不再被当作模态弹窗吞掉页面点击/移动，弹窗关闭失败时继续正常路由输入，残留的 pointer-swallow/手势状态在新按下、接管时会清理。
 - **多浏览器窗口 CDP 跟随**：同一浏览器进程存在多个顶层窗口时，CDP 活动目标解析按 EnumWindows 的 z 序优先选择最顶层浏览器窗口；`App(mode="switch")` 及 CDP AI 点击发现目标窗口不是当前顶层浏览器窗口时会自动重连到该窗口当前选中的标签页，避免切到另一个 Edge 窗口后仍操作旧窗口的页面。
 - **AI Computer Use 窗口操控**：`Click` / `Move(drag=True)` 与预览输入共用 `WM_NCHITTEST` 非客户区逻辑：AI 可直接点击标题栏最小化/最大化/关闭、双击标题栏最大化/还原、从标题栏拖动窗口、点击被遮挡窗口的可见区域自动置前激活；`App(mode='switch')` 支持按名称或 Snapshot `window_id` 还原已最小化窗口并置前；CDP 点击/输入/滚轮先校验落点最顶层窗口，避免窗口重叠时把输入穿透到后台浏览器的旧页面。
 - **隐藏桌面窗口手动操控**：监控窗口工具栏新增“窗口”下拉列表（来自帧元数据，含已最小化窗口），选择即可把对应窗口还原到前台并激活；在预览画面里拖动窗口标题栏可移动窗口、双击标题栏最大化/还原、拖动边框可调整大小、点击最小化/最大化/关闭按钮直接作用到顶层窗口；点击被遮挡窗口的可见区域会像真实桌面一样把它置前激活。修复监控窗口最小化后无法恢复/无法置前的问题（UI 线程显式清除最小化状态并通过 Win32 置顶再取消置顶把窗口带到前台）。
-- **帧率口径**：监控窗口右侧信息区（窗口选择之后、接管控制之前）显示两个数——`帧率` = 最近 1 秒收到的帧数（`stale=false` 且序号变化），`新画面` = 其中画面真正变化的帧数（`unchanged=false`）；2 s 没有新帧时显示"画面未更新 Ns"；有降级窗口时显示"降级 N 窗口"。状态与审批位于工具栏左侧，信息标签宽度按字体度量一次算定，因此 FPS 数字位数变化不会移动状态、审批或其他按钮；空白的"画面未更新 / 降级"不占位。
+- **帧率口径**：监控窗口右侧信息区（窗口选择之后、接管控制之前）显示当前活动画面源的两个数——`帧率` = 最近 1 秒收到的帧数（`stale=false` 且序号变化），`新画面` = 其中画面真正变化的帧数（`unchanged=false`）；2 s 没有新帧时显示"画面未更新 Ns"；有降级窗口时显示"降级 N 窗口"。目标帧率上限由工具栏/托盘的 `30 / 10 / 5 fps` 选择（默认 10），同时作用于隐藏桌面 worker 和共享预览循环；它只是上限，实际帧率仍受渲染/抓取速度限制（`IsolationStatus.preview.fps_target` 为当前上限，`fps_actual` 为实际值）。状态与审批位于工具栏左侧，信息标签宽度按字体度量一次算定，因此 FPS 数字位数变化不会移动状态、审批或其他按钮；空白的"画面未更新 / 降级"不占位。
 - **输入路由**：UIA Patterns（Invoke/Toggle/Select/Value/Scroll 等）→ `PostMessage/SendMessageTimeoutW` 窗口消息 → 浏览器 CDP。**不使用** `SetCursorPos` / `mouse_event` / `keybd_event` / `SendInput` / 默认桌面截屏/系统剪贴板。
 - **浏览器**：`App` 启动 Chrome/Edge/Brave 时自动附加固定持久化专用 `--user-data-dir=<runtime>/profiles/persistent-<browser>`、`--remote-debugging-port=0` 与抗遮挡/后台节流启动参数（保留 `--disable-sync` 避免账号同步弹窗），通过 `DevToolsActivePort` 连接回环 CDP；跨会话保留 Cookie、登录状态、历史、扩展与保存的密码自动填充，仍不触碰真实 Edge/Chrome 的用户资料目录。`Snapshot(use_dom=True)` 返回页面 DOM 元素，点击/输入/滚动走 CDP；画面不依赖 CDP。
 - **不静默回退**：不支持的应用/操作（GPU 直绘/游戏/Canvas、部分 WPF、Store/UWP、需要真实指针/输入法的控件、依赖系统键盘状态的快捷键等）返回明确的 `Error[CODE]`，绝不退回用户默认桌面执行。共享真实窗口（`ShareWindow`）是**显式、逐窗经用户批准**的独立通道，不是回退。
-- **共享真实窗口（Route A）的实测依据与边界**：Phase 0 实测发现隐藏桌面进程**完全无法访问**用户桌面的 HWND（`IsWindow` 为假、UIA 失败），因此共享逻辑运行在控制器的真实桌面进程，而不是隐藏 worker；`DWMWA_CLOAK` 对外部进程返回 `E_ACCESSDENIED`，所以共享窗口**不会被隐藏**，始终留在用户桌面上。标准 Win32 控件的 `PrintWindow`、只读 UIA 树、无激活 `PostMessage` 点击与 `WM_SETTEXT` 输入可用（实测焦点不变）；UIA 的 `ValuePattern.SetValue` 会把目标窗口带到前台，因此共享模式**禁止 UIA 写入**。实测微信（`Weixin.exe`，Qt 自绘 `Qt51514QWindowIcon`）的 UIA 树只有 3 个 Pane、无任何 Pattern：可以抓图观察，但后台消息输入对该类应用**未验证且很可能无效**，能力预检会在 Snapshot 中明确提示；需要在前台/激活才能生效的操作在共享模式下只报错、不抢焦点。共享不是隔离：AI 操作的是用户的真实会话与数据，拒绝/收回靠用户点窗口、监视窗口「收回共享」或直接接管。允许遮挡后的已知边界：被遮挡的 Chromium/Edge 仍接受发往顶层窗口 `Chrome_WidgetWin_1` 的 posted 鼠标消息（透明 `Intermediate D3D Window` 不处理输入，代码遍历共享窗口自己的子窗口树并跳过 `WS_EX_TRANSPARENT` 子窗，消息落到顶层窗口；实测遮挡下点击历史对话/「开启新对话」使地址栏路由变化，会话保持 `active`、前台不变）；但被遮挡时 Chromium 可能节流重绘，renderer 内容画面会停在旧帧（`PrintWindow` 只反映浏览器外壳更新，恢复可见后才呈现），对部分无焦点输入（如滚轮、文本输入）也可能无响应，页面内控件也可能不在只读 UIA 树中（实测仅到整页 `Document`）；经典 Win32 控件不受遮挡影响。这些属于应用自身行为，共享模式不会置前窗口来“激活”它；后续可按实测叠加 WGC 抓帧或浏览器 CDP（需事先以调试端口启动）等应用层通道。
+- **共享真实窗口（Route A）的实测依据与边界**：Phase 0 实测发现隐藏桌面进程**完全无法访问**用户桌面的 HWND（`IsWindow` 为假、UIA 失败），因此共享逻辑运行在控制器的真实桌面进程，而不是隐藏 worker；`DWMWA_CLOAK` 对外部进程返回 `E_ACCESSDENIED`，所以共享窗口**不会被隐藏**，始终留在用户桌面上。标准 Win32 控件的 `PrintWindow`、只读 UIA 树、无激活 `PostMessage` 点击与 `WM_SETTEXT` 输入可用（实测焦点不变）；UIA 的 `ValuePattern.SetValue` 会把目标窗口带到前台，因此共享模式**禁止 UIA 写入**。实测微信（`Weixin.exe`，Qt 自绘 `Qt51514QWindowIcon`）的 UIA 树只有 3 个 Pane、无任何 Pattern：可以抓图观察，但后台消息输入对该类应用**未验证且很可能无效**，能力预检会在 Snapshot 中明确提示；需要在前台/激活才能生效的操作在共享模式下只报错、不抢焦点。共享不是隔离：AI 操作的是用户的真实会话与数据，拒绝/收回靠用户点窗口、监视窗口「收回共享」或直接接管。允许遮挡后的已知边界：被遮挡的 Chromium/Edge 仍接受发往顶层窗口 `Chrome_WidgetWin_1` 的 posted 鼠标消息（透明 `Intermediate D3D Window` 不处理输入，代码遍历共享窗口自己的子窗口树并跳过 `WS_EX_TRANSPARENT` 子窗，消息落到顶层窗口；实测遮挡下点击历史对话/「开启新对话」使地址栏路由变化，会话保持 `active`、前台不变）。**被遮挡 Chromium/Edge 的网页正文刷新**：Chromium 检测到窗口被完全遮挡时会暂停页面合成/重绘，`PrintWindow` 只更新浏览器外壳、网页正文停在上一帧（实测 B 站点赞 JS 状态已切换为灰色，截图 2s/3s 后仍完全一致地显示蓝色，直到窗口恢复可见或页面被触发重绘）。实测 `RedrawWindow`、`InvalidateRect`+`UpdateWindow`、`WM_PAINT`、`DwmFlush` 以及各 `PrintWindow` flags 都无法在遮挡下强制产生新帧；且 Edge D3D 模式下 `Chrome_RenderWidgetHostHWND` 可能被移到隐藏顶层 `Chrome_WidgetWin_0` 且不可见（抓取为全黑），所以只有可见 render host 模式下才能用子窗口合成兜底（当前仍保留：检测到可见 `Chrome_RenderWidgetHostHWND` 时 `PrintWindow` 子窗口并合成覆盖到顶层位图，`content_source="render_child"`）。可行解法是让浏览器启动时就关闭遮挡节流：`--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling`。启动一次后只要该 Edge 进程存活，后续反复共享接管都无需再重启；采用普通方式重开后才需再次带参数启动。项目提供 `scripts/start-sharing-edge.ps1`（先关闭所有 Edge 窗口后运行；`-RestoreLastSession` 恢复标签页、`-Url` 指定页面；使用默认 profile 保留登录/书签，不改系统设置）。实测带参数后全遮挡（临时置顶全屏遮挡窗）下共享点击点赞，0.6s 内截图即从蓝色切到灰色、再点击又回蓝色，且 `occluded=true`、Edge 保持可见未最小化、前台焦点未被抢走。代价是被遮挡时浏览器仍持续渲染，CPU/GPU/耗电略增（视频页可能继续解码）。未带抗遮挡参数且被遮挡的 Chromium 窗口会诚实标记 `content_source="printwindow_top"`, `content_stale_risk=true`, `content_hint=<提示>`，监控源 tooltip/信息区显示「页面可能未刷新」，`Screenshot`/`Snapshot` 文本带 `Stale-content warning`，不会伪装成实时画面；窗口恢复可见或启用抗遮挡参数后 `content_stale_risk=false`。`ShareWindow(action='list')` 候选带 `is_chromium` / `anti_occlusion` 供判断。CDP 页面截图（Edge 136+/159 要求非默认 `--user-data-dir`，需新 profile 重新登录）未作为当前默认方案，留作后续可选。对部分无焦点输入（如滚轮、文本输入）也可能无响应，页面内控件也可能不在只读 UIA 树中（实测仅到整页 `Document`）；经典 Win32 控件不受遮挡影响。这些属于应用自身行为，共享模式不会置前窗口来“激活”它。
 
 ## 已知边界
 
 - 隐藏桌面**不是沙盒**：同账号、同文件系统、同网络。
-- AI 指针是**逻辑叠加层**，不代表隐藏桌面里的物理系统光标；纯 UIA Invoke/键盘操作不会产生真实光标轨迹。它只显示在监控窗口，不写入 `Screenshot` 等工具截图。
+- AI 指针是**逻辑叠加层**，不代表隐藏桌面或共享窗口里的物理系统光标；纯 UIA Invoke/键盘操作不会产生真实光标轨迹。共享模式的 AI 逻辑指针由后台 `Click/Type/Scroll` 的屏幕坐标驱动，共享画面不显示、也不移动用户的物理光标。它只显示在监控窗口，不写入 `Screenshot` 等工具截图。
 - 输入是 UIA + 窗口消息（+ 浏览器 CDP），不是真实键鼠；拖拽、菜单、依赖真实光标/Raw Input 的控件可能不可用或未校验。
 - 预览是逐窗 `PrintWindow` 合成（单一来源），不是物理显示器；始终显示完整虚拟屏，不按单窗口裁剪。
 - 无响应窗口（模态弹窗、GPU 窗口、卡死应用）不会阻塞管线：采集子进程超时即被杀掉重拉，该窗口进入指数退避隔离并沿用上一张有效位图（帧元数据 `degraded_windows` 标注，监控窗口画橙色描边）；被隔离窗口的画面可能滞后，直到它恢复响应。
 - 窗口缓存/遮挡剔除/预算调度会让**未被遮挡但未到刷新年龄**的后台窗口沿用上一帧位图（顶层窗口每帧重采）；工具路径（`Screenshot`/`Snapshot`）会强制刷新所有可见窗口。
-- 画面更新频率 = 隐藏桌面渲染速度：最大化 2560×1600 浏览器窗口实测约 8.7 fps（单帧采集 p50 ≈ 83 ms）；帧不复用，没有最低帧率保底——渲染变慢时画面更新随之变慢（工具条提示「画面未更新 Ns」）。浏览器窗口刚创建或几何刚变化的瞬间，`PrintWindow` 可能返回纯色表面（Chromium 尚未重绘）；管线对这种情况**重试一次**（`capture_uniform_retry`），仍为纯色则如实显示。
+- 画面更新频率 = 隐藏桌面渲染速度：最大化 2560×1600 浏览器窗口实测约 8.7 fps（单帧采集 p50 ≈ 83 ms）；即使帧率上限选 30 fps，实际帧率仍受渲染/抓取速度限制（帧不复用，没有最低帧率保底——渲染变慢时画面更新随之变慢，工具条提示「画面未更新 Ns」）。共享窗口预览受 `PrintWindow` 抓取速度影响；Chromium/Edge 被遮挡时若未启用抗遮挡参数会暂停重绘（元数据 `content_stale_risk=true`，监控显示「页面可能未刷新」），以 `scripts/start-sharing-edge.ps1` 的参数启动后实测全遮挡下页面仍实时更新。浏览器窗口刚创建或几何刚变化的瞬间，`PrintWindow` 可能返回纯色表面（Chromium 尚未重绘）；管线对这种情况**重试一次**（`capture_uniform_retry`），仍为纯色则如实显示。
 - 预览输入依赖隐藏桌面的 UIA/窗口消息/CDP 能力：浏览器页面内容与经典 Win32 控件可用；浏览器顶栏/地址栏通过 UIA 回退支持聚焦、文本与退格（地址栏特殊快捷键、系统级快捷键等仍受隐藏桌面限制）；中文输入走输入法文本事件（不转发系统剪贴板）。
 - 通过浏览器菜单新建/切换标签页后，CDP 仍附着原页面目标，尚未实现多标签目标跟随。
 - `App(mode="launch")` 只解析经典 exe（PATH / App Paths），不使用 ShellExecute/Start Menu；Store/UWP/执行别名/`explorer.exe` 明确拒绝。
@@ -204,7 +218,7 @@ OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
 | `WMIS_TRANSPORT` | `stdio` | MCP transport（`serve --transport` 优先） |
 | `WMIS_PREVIEW` | `on` | 预览开关（`serve --no-preview` 强制关闭） |
 | `WMIS_PREVIEW_PORT` | `0` | 0 = 随机空闲端口 |
-| `WMIS_PREVIEW_FPS` | `2` | 目标帧率，1–10（项目 `opencode.json` 设为 10） |
+| `WMIS_PREVIEW_FPS` | `10` | 目标帧率上限，1–30（项目 `opencode.json` 设为 10；界面/运行时预设 `30 / 10 / 5`，实际受渲染速度限制） |
 | `WMIS_PREVIEW_MIN_FPS` | `1` | **已废弃**（帧不再复用，无最低帧率保证；保留解析仅为兼容） |
 | `WMIS_PREVIEW_RESOLUTION` | `1080p` | 预览档位：`1080p` / `720p` / `480p`，保持比例适应，不裁剪 |
 | `WMIS_PREVIEW_MAX_WIDTH` | `0` | 可选的额外预览宽度上限（px），0 = 不限制 |
@@ -217,6 +231,7 @@ OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
 | `WMIS_MONITOR` | `on` | 虚拟桌面启动时自动弹出原生监控窗口（`off` 关闭） |
 | `WMIS_MONITOR_DEBUG` | `0` | 为 `1` 时监控窗口提供默认隐藏的「诊断」开关 |
 | `WMIS_CONTROL_CONSENT_SECONDS` | `10` | AI 控制申请倒计时；到期且无人拒绝、用户未操作时自动允许 AI 接管 |
+| `WMIS_SHARED_CONSENT_SECONDS` | `10` | 共享窗口申请倒计时；到期且未被拒绝时自动共享（之后仍按用户优先规则自动让位） |
 | `WMIS_SCREENSHOT_SCALE` | `1.0` | 截图缩放（0.1–1.0） |
 | `WMIS_MAX_IMAGE_SIZE` | `1920x1080` | 截图输出上限 |
 | `WMIS_CAPTURE_TIMEOUT` / `WMIS_UIA_TIMEOUT` / `WMIS_STEP_TIMEOUT` | `15` / `30` / `30` 秒 | 各阶段超时 |

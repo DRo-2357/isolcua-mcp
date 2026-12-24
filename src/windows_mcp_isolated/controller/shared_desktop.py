@@ -38,8 +38,9 @@ import ctypes
 import queue
 import threading
 import time
+from ctypes import wintypes
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from windows_mcp_isolated.config import Settings
 from windows_mcp_isolated.errors import (
@@ -82,6 +83,28 @@ SHARED_INPUT_NOTE = (
     "the shared window (an occluded app may throttle repaint or ignore posted input)."
 )
 
+CHROMIUM_EXES = {
+    "msedge.exe",
+    "chrome.exe",
+    "brave.exe",
+    "bravebrowser.exe",
+    "chromium.exe",
+    "vivaldi.exe",
+    "opera.exe",
+}
+ANTI_OCCLUSION_FLAG = "--disable-features=CalculateNativeWinOcclusion"
+SHARED_BROWSER_FLAGS = (
+    "--disable-features=CalculateNativeWinOcclusion "
+    "--disable-backgrounding-occluded-windows "
+    "--disable-renderer-backgrounding "
+    "--disable-background-timer-throttling"
+)
+CONTENT_STALE_HINT = (
+    "Occluded Chromium/Edge page may keep showing an old frame: this browser was not started "
+    "with anti-occlusion flags. Bring the window into view or restart the browser with "
+    f"{SHARED_BROWSER_FLAGS} (see README)."
+)
+
 
 @dataclass
 class SharedSession:
@@ -103,6 +126,30 @@ class SharedSession:
     # Visible top-level windows of the same PID acknowledged at approval / last
     # Snapshot. A new one after an action means the app reacted by opening a window.
     top_windows: set[int] = field(default_factory=set)
+    # Logical AI pointer in screen coordinates, updated by shared background actions.
+    pointer: dict[str, Any] = field(
+        default_factory=lambda: {
+            "visible": False,
+            "x": 0,
+            "y": 0,
+            "down": False,
+            "seq": 0,
+            "press_seq": 0,
+            "press_ts": 0.0,
+            "action": "",
+            "source": "shared",
+        }
+    )
+    # Cached top-level bitmap (browser chrome) for Chromium preview composition.
+    preview_base: Any = field(default=None, repr=False, compare=False)
+    preview_base_at: float = 0.0
+    preview_base_size: tuple[int, int] = field(default=(0, 0), repr=False, compare=False)
+    # Chromium/Edge pages can stop repainting while fully occluded unless the browser
+    # was launched with anti-occlusion flags. Captured content health is reported per frame.
+    is_chromium: bool = False
+    anti_occlusion: bool = False
+    content_source: str = "printwindow_top"
+    content_stale_risk: bool = False
 
     def public(self) -> dict[str, Any]:
         return {
@@ -119,6 +166,10 @@ class SharedSession:
             "created_at": self.created_at,
             "last_action_at": self.last_action_at,
             "uia_interactive": self.uia_interactive,
+            "is_chromium": self.is_chromium,
+            "anti_occlusion": self.anti_occlusion,
+            "content_source": self.content_source,
+            "content_stale_risk": self.content_stale_risk,
         }
 
 
@@ -241,6 +292,168 @@ def _child_at_point(parent: int, x: int, y: int) -> int:
         except Exception:
             continue
     return 0
+
+
+def _chromium_render_child(hwnd: int) -> int:
+    """Child surface hosting Chromium's live page content, if present.
+
+    When a Chromium window is covered by another window, PrintWindow on the top-level
+    window reflects browser chrome (tabs/address bar) updates but its page body can stay
+    on the old frame. Chromium's own Chrome_RenderWidgetHostHWND child still renders the
+    current DOM through PrintWindow even while occluded, so shared capture composites it
+    over the top-level bitmap.
+    """
+    try:
+        for child in api.enum_child_windows(hwnd):
+            try:
+                if not api.is_window(child) or not api.is_window_visible(child):
+                    continue
+                if api.get_class_name(child) == "Chrome_RenderWidgetHostHWND":
+                    return int(child)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return 0
+
+
+def _overlay_bgr(base: Any, child: Any, dx: int, dy: int) -> Any:
+    """Return a copy of ``base`` with ``child`` pasted at (dx, dy), clipped to bounds."""
+    h, w = int(base.shape[0]), int(base.shape[1])
+    ch, cw = int(child.shape[0]), int(child.shape[1])
+    x0 = max(0, int(dx))
+    y0 = max(0, int(dy))
+    x1 = min(w, int(dx) + cw)
+    y1 = min(h, int(dy) + ch)
+    if x1 <= x0 or y1 <= y0:
+        return base
+    out = base.copy()
+    out[y0:y1, x0:x1] = child[y0 - int(dy) : y1 - int(dy), x0 - int(dx) : x1 - int(dx)]
+    return out
+
+
+def _is_chromium_exe(exe: str) -> bool:
+    name = str(exe or "").replace("/", "\\").split("\\")[-1].strip().lower()
+    return name in CHROMIUM_EXES
+
+
+def _command_line_has_anti_occlusion_flags(command_line: str) -> bool:
+    """True when a Chromium command line disables native window occlusion calculation."""
+    text = str(command_line or "").lower()
+    marker = "--disable-features="
+    start = 0
+    while True:
+        idx = text.find(marker, start)
+        if idx < 0:
+            return False
+        value_start = idx + len(marker)
+        value_end = value_start
+        while value_end < len(text) and not text[value_end].isspace():
+            value_end += 1
+        value = text[value_start:value_end].strip("\"'")
+        if "calculatenativewinocclusion" in {part.strip() for part in value.split(",")}:
+            return True
+        start = value_end
+
+
+_CMDLINE_API: dict[str, Any] | None = None
+_CMDLINE_API_LOCK = threading.Lock()
+
+
+class _UNICODE_STRING(ctypes.Structure):
+    _fields_ = [
+        ("Length", wintypes.USHORT),
+        ("MaximumLength", wintypes.USHORT),
+        ("Buffer", ctypes.c_void_p),
+    ]
+
+
+def _cmdline_api() -> dict[str, Any]:
+    global _CMDLINE_API
+    with _CMDLINE_API_LOCK:
+        if _CMDLINE_API is None:
+            ntdll = ctypes.WinDLL("ntdll")
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            ntdll.NtQueryInformationProcess.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wintypes.ULONG,
+                ctypes.POINTER(wintypes.ULONG),
+            ]
+            ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            _CMDLINE_API = {"ntdll": ntdll, "kernel32": kernel32}
+        return _CMDLINE_API
+
+
+def read_process_command_line(pid: int) -> str:
+    """Read another process' command line (read-only, PROCESS_QUERY_LIMITED_INFORMATION).
+
+    Uses NtQueryInformationProcess(ProcessCommandLineInformation=60), available since
+    Windows 8.1, so no external WMI/PowerShell process is spawned. Returns "" on failure.
+    """
+    try:
+        pid = int(pid)
+        if pid <= 0:
+            return ""
+        api_bundle = _cmdline_api()
+        kernel32 = api_bundle["kernel32"]
+        ntdll = api_bundle["ntdll"]
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ""
+        try:
+            size = 8192
+            for _ in range(2):
+                buf = ctypes.create_string_buffer(size)
+                ret_len = wintypes.ULONG(0)
+                status = ntdll.NtQueryInformationProcess(handle, 60, buf, len(buf), ctypes.byref(ret_len))
+                status_u = int(status) & 0xFFFFFFFF
+                if status_u == 0xC0000004 and ret_len.value > len(buf):  # STATUS_BUFFER_TOO_SMALL
+                    size = int(ret_len.value) + 32
+                    continue
+                if status_u != 0:
+                    return ""
+                ustr = _UNICODE_STRING.from_buffer(buf)
+                if ustr.Length <= 0:
+                    return ""
+                base = ctypes.addressof(buf)
+                if ustr.Buffer and base <= int(ustr.Buffer) < base + len(buf):
+                    raw = ctypes.string_at(int(ustr.Buffer), int(ustr.Length))
+                else:
+                    raw = ctypes.string_at(base + ctypes.sizeof(_UNICODE_STRING), int(ustr.Length))
+                return raw.decode("utf-16-le", errors="replace")
+            return ""
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return ""
+
+
+def _browser_share_flags(pid: int, exe: str) -> tuple[bool, bool]:
+    """Return (is_chromium, anti_occlusion_enabled) for a window's process."""
+    if not _is_chromium_exe(exe):
+        return False, False
+    try:
+        cmdline = read_process_command_line(int(pid))
+    except Exception:
+        cmdline = ""
+    return True, _command_line_has_anti_occlusion_flags(cmdline)
+
+
+def _content_health(*, is_chromium: bool, anti_occlusion: bool, occluded: bool, source: str) -> dict[str, Any]:
+    """Classify where shared pixels came from and whether they may be a stale page frame."""
+    if source == "render_child":
+        return {"content_source": "render_child", "content_stale_risk": False, "content_hint": ""}
+    risk = bool(is_chromium and occluded and not anti_occlusion)
+    return {
+        "content_source": source,
+        "content_stale_risk": risk,
+        "content_hint": CONTENT_STALE_HINT if risk else "",
+    }
 
 
 def _window_occluded(hwnd: int) -> bool:
@@ -426,7 +639,7 @@ def _snapshot_walk(
 class SharedDesktopManager:
     """Controller-side (real default desktop) manager for user-owned shared windows."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, on_event: Callable[[str, dict[str, Any]], None] | None = None) -> None:
         self.settings = settings
         api.set_dpi_awareness()
         self._lock = threading.RLock()
@@ -434,9 +647,34 @@ class SharedDesktopManager:
         self._sessions: dict[str, SharedSession] = {}
         self._candidates: dict[str, dict[str, Any]] = {}
         self._pending: dict[str, Any] | None = None
+        self._pending_timer: threading.Timer | None = None
         self._request_counter = 0
         self._share_counter = 0
         self._uia: _UiaWorker | None = None
+        self._on_event = on_event
+
+    def _emit_event(self, kind: str, payload: dict[str, Any]) -> None:
+        callback = self._on_event
+        if callback is None:
+            return
+        try:
+            callback(kind, payload)
+        except Exception:
+            pass
+
+    def _cancel_pending_timer_locked(self) -> None:
+        timer, self._pending_timer = self._pending_timer, None
+        if timer is not None:
+            timer.cancel()
+
+    @staticmethod
+    def _public_pending_locked(request: dict[str, Any]) -> dict[str, Any]:
+        remaining = max(0.0, float(request["expires_mono"]) - time.monotonic())
+        public = {k: v for k, v in request.items() if k not in {"hwnd", "expires_mono"}}
+        public["remaining_seconds"] = round(remaining, 3)
+        public["expires_at"] = round(time.time() + remaining, 3)
+        public["auto_approve"] = True
+        return public
 
     def _uia_worker(self) -> _UiaWorker:
         with self._lock:
@@ -451,12 +689,17 @@ class SharedDesktopManager:
         own_pid = int(api.kernel32.GetCurrentProcessId())
         items: list[dict[str, Any]] = []
         new_map: dict[str, dict[str, Any]] = {}
+        browser_cache: dict[int, tuple[bool, bool]] = {}
         for hwnd in api.enum_windows():
             if not api.is_window(hwnd):
                 continue
             try:
-                if not api.is_window_visible(hwnd) or api.is_window_cloaked(hwnd):
+                if not api.is_window_visible(hwnd):
                     continue
+                # Windows on another virtual desktop (Win+Tab desktop 2, cloaked=True)
+                # still have a valid HWND and render through PrintWindow; background
+                # posted messages reach them too, so they are valid share candidates.
+                cloaked = bool(api.is_window_cloaked(hwnd))
                 pid = api.get_window_pid(hwnd)
                 if pid == own_pid or pid <= 0:
                     continue
@@ -472,6 +715,12 @@ class SharedDesktopManager:
                 exe_path = api.get_process_path(pid)
                 exe = exe_path.replace("/", "\\").split("\\")[-1] if exe_path else ""
                 window_id = f"win-{int(hwnd):x}"
+                flags = browser_cache.get(int(pid))
+                if flags is None:
+                    flags = _browser_share_flags(int(pid), exe)
+                    if flags[0]:
+                        browser_cache[int(pid)] = flags
+                is_chromium, anti_occlusion = flags
                 entry = {
                     "window_id": window_id,
                     "hwnd": int(hwnd),
@@ -481,6 +730,9 @@ class SharedDesktopManager:
                     "class_name": cls,
                     "rect": rect.to_dict(),
                     "minimized": api.is_iconic(hwnd),
+                    "cloaked": cloaked,
+                    "is_chromium": is_chromium,
+                    "anti_occlusion": anti_occlusion,
                 }
                 items.append(entry)
                 new_map[window_id] = entry
@@ -516,11 +768,14 @@ class SharedDesktopManager:
         if scope not in {"observe", "interact"}:
             raise ValueError("scope must be 'observe' or 'interact'")
         cand = self._candidate(window_id)
+        countdown = max(0.0, float(self.settings.shared_consent_countdown_seconds))
         with self._lock:
             for session in self._sessions.values():
                 if session.hwnd == cand["hwnd"] and session.scope == scope:
                     return {"status": "already_shared", "session": session.public()}
             self._request_counter += 1
+            now_mono = time.monotonic()
+            now_wall = time.time()
             request = {
                 "id": self._request_counter,
                 "window_id": window_id,
@@ -531,30 +786,64 @@ class SharedDesktopManager:
                 "class_name": cand["class_name"],
                 "scope": scope,
                 "reason": str(reason or ""),
-                "created_at": time.time(),
+                "created_at": now_wall,
+                "expires_mono": now_mono + countdown,
+                "expires_at": now_wall + countdown,
             }
+            self._cancel_pending_timer_locked()
             self._pending = request
+            if countdown > 0:
+                timer = threading.Timer(countdown, self._on_pending_timer, args=(int(request["id"]),))
+                timer.daemon = True
+                self._pending_timer = timer
+                timer.start()
+            public_request = self._public_pending_locked(request)
             return {
                 "status": "pending_user_approval",
-                "request": {k: v for k, v in request.items() if k != "hwnd"},
-                "note": "Waiting for the user to approve in the monitor window. AI cannot approve its own request.",
+                "request": public_request,
+                "note": (
+                    "Waiting for the user to approve in the monitor window; if nobody answers, "
+                    "the share is approved automatically after the countdown. AI cannot approve its own request."
+                ),
             }
 
     def pending_request(self) -> dict[str, Any] | None:
+        expired: dict[str, Any] | None = None
         with self._lock:
             pending = self._pending
             if pending is None:
                 return None
-            return {k: v for k, v in pending.items() if k != "hwnd"}
+            if time.monotonic() >= float(pending["expires_mono"]):
+                self._pending = None
+                self._cancel_pending_timer_locked()
+                expired = pending
+                public = None
+            else:
+                public = self._public_pending_locked(pending)
+        if expired is not None:
+            self._complete_auto_grant(expired)
+        return public
 
-    def approve_share(self, request_id: int | None = None) -> dict[str, Any]:
+    def _on_pending_timer(self, request_id: int) -> None:
+        pending: dict[str, Any] | None = None
         with self._lock:
-            pending = self._pending
-            if pending is None:
-                raise WMISError(SHARE_REQUEST_NOT_FOUND, "No pending share request to approve.")
-            if request_id is not None and int(request_id) != int(pending["id"]):
-                raise WMISError(SHARE_REQUEST_NOT_FOUND, f"Pending share request id {request_id!r} does not match.")
+            self._pending_timer = None
+            request = self._pending
+            if request is None or int(request["id"]) != int(request_id):
+                return
+            remaining = float(request["expires_mono"]) - time.monotonic()
+            if remaining > 0.005:
+                timer = threading.Timer(remaining, self._on_pending_timer, args=(int(request["id"]),))
+                timer.daemon = True
+                self._pending_timer = timer
+                timer.start()
+                return
             self._pending = None
+            pending = request
+        if pending is not None:
+            self._complete_auto_grant(pending)
+
+    def _grant_request(self, pending: dict[str, Any]) -> dict[str, Any]:
         hwnd = int(pending["hwnd"])
         if not api.is_window(hwnd):
             raise WMISError(WINDOW_LOST, "The requested window no longer exists.")
@@ -571,6 +860,7 @@ class SharedDesktopManager:
                     return {"status": "approved", "session": session.public()}
             self._share_counter += 1
             share_id = f"s{self._share_counter}"
+            is_chromium, anti_occlusion = _browser_share_flags(int(pending["pid"]), str(pending["exe"]))
             session = SharedSession(
                 share_id=share_id,
                 window_id=str(pending["window_id"]),
@@ -582,9 +872,52 @@ class SharedDesktopManager:
                 scope=str(pending["scope"]),
                 rect=_rect_dict(hwnd),
                 top_windows=_same_pid_top_windows(int(pending["pid"])),
+                is_chromium=is_chromium,
+                anti_occlusion=anti_occlusion,
             )
             self._sessions[share_id] = session
             return {"status": "approved", "session": session.public()}
+
+    def _complete_auto_grant(self, pending: dict[str, Any]) -> None:
+        try:
+            result = self._grant_request(pending)
+        except Exception as exc:  # noqa: BLE001
+            self._emit_event(
+                "auto_approve",
+                {
+                    "ok": False,
+                    "request_id": pending.get("id"),
+                    "window_id": pending.get("window_id"),
+                    "scope": pending.get("scope"),
+                    "error": str(exc),
+                    "code": getattr(exc, "code", "ERROR"),
+                    "result_summary": f"auto approval failed: {exc}",
+                },
+            )
+            return
+        session = result["session"]
+        self._emit_event(
+            "auto_approve",
+            {
+                "ok": True,
+                "request_id": pending.get("id"),
+                "window_id": pending.get("window_id"),
+                "scope": session.get("scope"),
+                "share_id": session.get("share_id"),
+                "result_summary": f"share {session.get('share_id')} granted after consent countdown",
+            },
+        )
+
+    def approve_share(self, request_id: int | None = None) -> dict[str, Any]:
+        with self._lock:
+            pending = self._pending
+            if pending is None:
+                raise WMISError(SHARE_REQUEST_NOT_FOUND, "No pending share request to approve.")
+            if request_id is not None and int(request_id) != int(pending["id"]):
+                raise WMISError(SHARE_REQUEST_NOT_FOUND, f"Pending share request id {request_id!r} does not match.")
+            self._pending = None
+            self._cancel_pending_timer_locked()
+        return self._grant_request(pending)
 
     def deny_share(self, request_id: int | None = None) -> dict[str, Any]:
         with self._lock:
@@ -594,6 +927,7 @@ class SharedDesktopManager:
             if request_id is not None and int(request_id) != int(pending["id"]):
                 raise WMISError(SHARE_REQUEST_NOT_FOUND, f"Pending share request id {request_id!r} does not match.")
             self._pending = None
+            self._cancel_pending_timer_locked()
         return {"status": "denied"}
 
     def release_share(self, share_id: str) -> dict[str, Any]:
@@ -631,10 +965,38 @@ class SharedDesktopManager:
         with self._lock:
             self._sessions.clear()
             self._pending = None
+            self._cancel_pending_timer_locked()
 
     def active_sessions(self) -> list[SharedSession]:
         with self._lock:
             return list(self._sessions.values())
+
+    def _update_pointer(
+        self,
+        session: SharedSession,
+        x: int,
+        y: int,
+        *,
+        action: str,
+        down: bool = False,
+        press: bool = False,
+    ) -> None:
+        with self._lock:
+            pointer = session.pointer
+            pointer["visible"] = True
+            pointer["x"] = int(x)
+            pointer["y"] = int(y)
+            pointer["down"] = bool(down)
+            pointer["action"] = str(action)
+            pointer["source"] = "shared"
+            pointer["seq"] = int(pointer.get("seq") or 0) + 1
+            if press:
+                pointer["press_seq"] = int(pointer.get("press_seq") or 0) + 1
+                pointer["press_ts"] = time.time()
+
+    def _pointer_copy(self, session: SharedSession) -> dict[str, Any]:
+        with self._lock:
+            return dict(session.pointer)
 
     # ------------------------------------------------------------------
     # Status / yield arbitration
@@ -752,6 +1114,9 @@ class SharedDesktopManager:
         return {"yielded_after": False, "state": session.state, "state_reason": ""}
 
     def status_snapshot(self) -> dict[str, Any]:
+        # Settle an expired pending request first so the returned sessions already
+        # include an auto-approved share.
+        pending = self.pending_request()
         with self._lock:
             sessions = list(self._sessions.values())
         public_sessions = []
@@ -761,14 +1126,14 @@ class SharedDesktopManager:
         return {
             "mode": "shared-real-desktop",
             "yield_idle_ms": self.settings.shared_yield_idle_ms,
-            "pending_request": self.pending_request(),
+            "pending_request": pending,
             "sessions": public_sessions,
         }
 
     # ------------------------------------------------------------------
     # Capture (real desktop PrintWindow; read-only)
     # ------------------------------------------------------------------
-    def _capture(self, session: SharedSession) -> dict[str, Any]:
+    def _capture_geometry(self, session: SharedSession) -> tuple[int, Any, int, int]:
         hwnd = self._resolve_hwnd(session)
         if hwnd is None:
             with self._lock:
@@ -780,16 +1145,75 @@ class SharedDesktopManager:
         w, h = rect.width(), rect.height()
         if w <= 0 or h <= 0:
             raise WMISError(CAPTURE_UNAVAILABLE, "The shared window has an empty rectangle.")
-        t0 = time.perf_counter()
+        return int(hwnd), rect, int(w), int(h)
+
+    def _capture_top_bgr(self, hwnd: int, rect: Any, w: int, h: int) -> Any:
         data = api.capture_window_bitmap(hwnd, w, h)
         if data is None:
-            raise WMISError(CAPTURE_UNAVAILABLE, "PrintWindow could not capture the shared window.")
+            return None
+        import numpy as np
+
+        return np.frombuffer(data, dtype=np.uint8).reshape(h, w, 4)[:, :, :3]
+
+    def _capture_child_bgr(self, hwnd: int, rect: Any) -> Any:
+        child = _chromium_render_child(hwnd)
+        if not child:
+            return None
         try:
-            import cv2
             import numpy as np
 
-            arr = np.frombuffer(data, dtype=np.uint8).reshape(h, w, 4)
-            bgr = arr[:, :, :3]
+            cr = api.get_window_rect(child)
+            cw, ch = cr.width(), cr.height()
+            if cw <= 1 or ch <= 1:
+                return None
+            cdata = api.capture_window_bitmap(child, cw, ch)
+            if cdata is None:
+                return None
+            cimg = np.frombuffer(cdata, dtype=np.uint8).reshape(ch, cw, 4)[:, :, :3]
+            return cimg, int(cr.left - rect.left), int(cr.top - rect.top)
+        except Exception:
+            return None
+
+    def _capture_composed_bgr(self, hwnd: int, rect: Any, w: int, h: int) -> Any:
+        """Return (bgr, content_source) or None."""
+        base = self._capture_top_bgr(hwnd, rect, w, h)
+        if base is None:
+            return None
+        child = self._capture_child_bgr(hwnd, rect)
+        if child is not None:
+            cimg, dx, dy = child
+            return _overlay_bgr(base, cimg, dx, dy), "render_child"
+        return base, "printwindow_top"
+
+    def _content_meta_locked(self, session: SharedSession, hwnd: int, source: str) -> dict[str, Any]:
+        occluded = bool(_window_occluded(hwnd))
+        health = _content_health(
+            is_chromium=session.is_chromium,
+            anti_occlusion=session.anti_occlusion,
+            occluded=occluded,
+            source=source,
+        )
+        with self._lock:
+            session.content_source = health["content_source"]
+            session.content_stale_risk = bool(health["content_stale_risk"])
+        return {
+            "occluded": occluded,
+            **health,
+            "is_chromium": session.is_chromium,
+            "anti_occlusion": session.anti_occlusion,
+        }
+
+    def _capture(self, session: SharedSession) -> dict[str, Any]:
+        hwnd, rect, w, h = self._capture_geometry(session)
+        t0 = time.perf_counter()
+        composed = self._capture_composed_bgr(hwnd, rect, w, h)
+        if composed is None:
+            raise WMISError(CAPTURE_UNAVAILABLE, "PrintWindow could not capture the shared window.")
+        bgr, content_source = composed
+        health_meta = self._content_meta_locked(session, hwnd, content_source)
+        try:
+            import cv2
+
             std = float(bgr.std())
             ok, encoded = cv2.imencode(".png", bgr)
             if not ok:
@@ -797,12 +1221,16 @@ class SharedDesktopManager:
             png = encoded.tobytes()
         except Exception as exc:  # noqa: BLE001
             raise WMISError(CAPTURE_UNAVAILABLE, f"Failed to encode shared-window capture: {exc}") from exc
-        session.title = api.get_window_text(hwnd) or session.title
+        title = api.get_window_text(hwnd)
+        with self._lock:
+            if title:
+                session.title = title
+            title = session.title
         meta = {
             "source": "shared",
             "share_id": session.share_id,
             "window_id": session.window_id,
-            "title": session.title,
+            "title": title,
             "exe": session.exe,
             "pid": session.pid,
             "rect": rect.to_dict(),
@@ -814,56 +1242,141 @@ class SharedDesktopManager:
             "capture_height": h,
             "scale": 1.0,
             "uniform": bool(std < 1.0),
-            "occluded": _window_occluded(hwnd),
+            **health_meta,
             "capture_ms": round((time.perf_counter() - t0) * 1000, 1),
             "captured_at": time.time(),
             "windows": [],
         }
         return {"meta": meta, "data": png}
 
-    def preview_jpeg(self, share_id: str, *, max_width: int = 640, quality: int = 70) -> dict[str, Any]:
-        """Read-only preview frame for the monitor window (JPEG, downscaled; never mutates)."""
-        with self._op_lock:
-            session = self._get_session(share_id)
-            self._evaluate(session)
-            captured = self._capture(session)
-            meta = captured["meta"]
-            try:
-                import cv2
-                import numpy as np
+    def preview_raw(
+        self,
+        share_id: str,
+        *,
+        max_width: int | None = None,
+        max_height: int | None = None,
+    ) -> dict[str, Any]:
+        """Read-only preview capture scaled into a fitting box (raw BGR ndarray)."""
+        session = self._get_session(share_id)
+        self._evaluate(session)
+        hwnd, rect, w, h = self._capture_geometry(session)
+        try:
+            import cv2
 
-                arr = cv2.imdecode(np.frombuffer(captured["data"], dtype=np.uint8), cv2.IMREAD_COLOR)
-                if arr is None:
-                    raise RuntimeError("decode failed")
-                h, w = arr.shape[:2]
-                cap = max(160, int(max_width))
-                if w > cap:
-                    scale = cap / float(w)
-                    arr = cv2.resize(arr, (cap, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
-                ok, encoded = cv2.imencode(".jpg", arr, [int(cv2.IMWRITE_JPEG_QUALITY), int(max(30, min(95, quality)))])
-                if not ok:
-                    raise RuntimeError("JPEG encode failed")
-                jpeg = encoded.tobytes()
-                ph, pw = arr.shape[:2]
-            except Exception as exc:  # noqa: BLE001
-                raise WMISError(CAPTURE_UNAVAILABLE, f"Failed to encode shared preview frame: {exc}") from exc
-            preview_meta = {
-                "source": "shared",
-                "share_id": session.share_id,
-                "title": meta["title"],
-                "exe": meta["exe"],
-                "scope": session.scope,
-                "state": session.state,
-                "state_reason": session.state_reason,
-                "rect": meta["rect"],
-                "width": w,
-                "height": h,
-                "preview_width": pw,
-                "preview_height": ph,
-                "occluded": bool(meta.get("occluded")),
-                "captured_at": time.time(),
-            }
-            return {"meta": preview_meta, "data": jpeg}
+            bgr: Any = None
+            content_source = "printwindow_top"
+            child = _chromium_render_child(hwnd)
+            if child:
+                # Legacy/visible render-host mode: PrintWindow on the render-widget child
+                # prints live DOM even when the top-level page body lags. Cache the browser
+                # chrome (top-level) briefly and composite the fresh child content on top.
+                now = time.monotonic()
+                with self._lock:
+                    base = session.preview_base
+                    base_at = session.preview_base_at
+                    base_size = tuple(session.preview_base_size or (0, 0))
+                if base is None or base_size != (w, h) or now - base_at >= 0.5:
+                    base = self._capture_top_bgr(hwnd, rect, w, h)
+                    if base is not None:
+                        with self._lock:
+                            session.preview_base = base
+                            session.preview_base_at = time.monotonic()
+                            session.preview_base_size = (w, h)
+                if base is not None:
+                    child_part = self._capture_child_bgr(hwnd, rect)
+                    if child_part is not None:
+                        cimg, dx, dy = child_part
+                        bgr = _overlay_bgr(base, cimg, dx, dy)
+                        content_source = "render_child"
+                    else:
+                        bgr = base
+            if bgr is None:
+                bgr = self._capture_top_bgr(hwnd, rect, w, h)
+            if bgr is None:
+                raise RuntimeError("PrintWindow could not capture the shared window")
+            box_w = int(max_width) if max_width else w
+            box_h = int(max_height) if max_height else h
+            box_w = max(1, box_w)
+            box_h = max(1, box_h)
+            scale = min(box_w / float(w), box_h / float(h), 1.0)
+            pw = max(1, int(round(w * scale)))
+            ph = max(1, int(round(h * scale)))
+            if (pw, ph) != (w, h):
+                bgr = cv2.resize(bgr, (pw, ph), interpolation=cv2.INTER_AREA)
+        except WMISError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise WMISError(CAPTURE_UNAVAILABLE, f"Failed to prepare shared preview frame: {exc}") from exc
+        health_meta = self._content_meta_locked(session, hwnd, content_source)
+        title = api.get_window_text(hwnd)
+        with self._lock:
+            if title:
+                session.title = title
+            title = session.title
+            scope = session.scope
+            state = session.state
+            state_reason = session.state_reason
+            pointer = dict(session.pointer)
+        preview_meta = {
+            "source": "shared",
+            "share_id": session.share_id,
+            "window_id": session.window_id,
+            "title": title,
+            "exe": session.exe,
+            "pid": session.pid,
+            "scope": scope,
+            "state": state,
+            "state_reason": state_reason,
+            "rect": rect.to_dict(),
+            "origin_x": rect.left,
+            "origin_y": rect.top,
+            "width": w,
+            "height": h,
+            "capture_width": w,
+            "capture_height": h,
+            "preview_width": pw,
+            "preview_height": ph,
+            "scale": round(pw / float(w), 5),
+            "fullscreen": False,
+            "pointer": pointer,
+            **health_meta,
+            "captured_at": time.time(),
+            "windows": [],
+            "degraded_windows": [],
+        }
+        return {"meta": preview_meta, "bgr": bgr}
+
+    def preview_jpeg(
+        self,
+        share_id: str,
+        *,
+        max_width: int | None = None,
+        max_height: int | None = None,
+        quality: int = 70,
+    ) -> dict[str, Any]:
+        """Read-only preview frame for the monitor window (direct BGR -> JPEG; never mutates).
+
+        ``max_width`` / ``max_height`` form a fitting box (the same PREVIEW_RESOLUTIONS
+        tiers used for the hidden desktop): the shared window is scaled to fit without
+        cropping or stretching and is never upscaled beyond its native size.
+        """
+        try:
+            import cv2
+        except Exception as exc:  # noqa: BLE001
+            raise WMISError(CAPTURE_UNAVAILABLE, f"Failed to encode shared preview frame: {exc}") from exc
+        raw = self.preview_raw(share_id, max_width=max_width, max_height=max_height)
+        try:
+            ok, encoded = cv2.imencode(
+                ".jpg",
+                raw["bgr"],
+                [int(cv2.IMWRITE_JPEG_QUALITY), int(max(30, min(95, quality)))],
+            )
+            if not ok:
+                raise RuntimeError("JPEG encode failed")
+            jpeg = encoded.tobytes()
+        except Exception as exc:  # noqa: BLE001
+            raise WMISError(CAPTURE_UNAVAILABLE, f"Failed to encode shared preview frame: {exc}") from exc
+        return {"meta": raw["meta"], "data": jpeg}
 
     def screenshot(self, share_id: str) -> dict[str, Any]:
         with self._op_lock:
@@ -885,6 +1398,11 @@ class SharedDesktopManager:
                 lines.append(
                     "Occlusion note: other windows cover the shared window at its client center. "
                     "Observation still uses PrintWindow and background messages still go to the shared window."
+                )
+            if meta.get("content_stale_risk"):
+                lines.append(
+                    f"Stale-content warning (content_source={meta.get('content_source')}): "
+                    f"{meta.get('content_hint') or CONTENT_STALE_HINT}"
                 )
             return {"meta": meta, "data": result["data"], "text": "\n".join(lines)}
 
@@ -945,6 +1463,12 @@ class SharedDesktopManager:
                     "Observation still uses PrintWindow and background messages still go to the shared window "
                     "(an occluded app may throttle repaint or ignore posted input)."
                 )
+                if meta.get("content_stale_risk"):
+                    lines.append(
+                        f"Stale-content warning (content_source={meta.get('content_source')}): "
+                        f"{meta.get('content_hint') or CONTENT_STALE_HINT}"
+                    )
+            if meta.get("occluded"):
                 lines.append("")
             if labels:
                 lines.append("Interactive / Scrollable Elements (label -> target):")
@@ -1047,6 +1571,7 @@ class SharedDesktopManager:
             session = self._get_session(share_id)
             hwnd = self._require_active(session, mutating=True)
             target = self._target_at(session, hwnd, int(x), int(y))
+            self._update_pointer(session, int(x), int(y), action="click", down=clicks > 0, press=clicks > 0)
             cx, cy = api.screen_to_client(target, int(x), int(y))
             lp = self._mouse_lparam(cx, cy)
             api.post_message(target, api.WM_MOUSEMOVE, 0, lp)
@@ -1064,6 +1589,7 @@ class SharedDesktopManager:
                         api.post_message(target, dbl, mk, lp)
                     if clicks > 1:
                         time.sleep(0.05)
+            self._update_pointer(session, int(x), int(y), action="click", down=False, press=False)
             after = self._after_action(session)
             result: dict[str, Any] = {
                 "ok": True,
@@ -1098,6 +1624,7 @@ class SharedDesktopManager:
         with self._op_lock:
             session = self._get_session(share_id)
             hwnd = self._require_active(session, mutating=True)
+            self._update_pointer(session, int(x), int(y), action="type", down=False, press=False)
             target = self._target_at(session, hwnd, int(x), int(y))
             cls = api.get_class_name(target)
             lower = cls.lower()
@@ -1156,6 +1683,7 @@ class SharedDesktopManager:
         with self._op_lock:
             session = self._get_session(share_id)
             hwnd = self._require_active(session, mutating=True)
+            self._update_pointer(session, int(x), int(y), action="scroll", down=False, press=False)
             target = self._target_at(session, hwnd, int(x), int(y))
             lparam = self._mouse_lparam(int(x), int(y))
             wparam = (int(delta) & 0xFFFF) << 16

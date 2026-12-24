@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
+from collections import deque
+
+import cv2
 import json
 import logging
 import os
@@ -25,7 +27,7 @@ from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from windows_mcp_isolated.config import Settings
+from windows_mcp_isolated.config import PREVIEW_RESOLUTIONS, Settings
 from windows_mcp_isolated.controller.preview_broker import PreviewBroker
 from windows_mcp_isolated.controller.session import IsolationSession
 
@@ -52,6 +54,11 @@ class PreviewServer:
         self._clients: dict[str, WebSocket] = {}
         self._clients_lock = threading.RLock()
         self._frame_states: dict[str, dict[str, Any]] = {}
+        self._viewer_sources: dict[str, dict[str, Any]] = {}
+        self._shared_latest: dict[str, tuple[dict[str, Any], bytes]] = {}
+        self._shared_seq: dict[str, int] = {}
+        self._shared_wake = threading.Event()
+        self._shared_resend = False
         self._stop_event = threading.Event()
         self._listener = self._on_session_event
         self._started = False
@@ -196,6 +203,7 @@ class PreviewServer:
             "approve_control": lambda: self.session.approve_control(payload.get("request_id")),
             "deny_control": lambda: self.session.deny_control(payload.get("request_id")),
             "set_resolution": lambda: self.session.set_preview_resolution(str(payload.get("resolution") or "")),
+            "set_preview_fps": lambda: self.session.set_preview_fps(payload.get("fps")),
             # User-only shared-window controls. AI cannot approve its own share request.
             "approve_share": _share_action(lambda: self.session.shared.approve_share(payload.get("request_id"))),
             "deny_share": _share_action(lambda: self.session.shared.deny_share(payload.get("request_id"))),
@@ -226,6 +234,7 @@ class PreviewServer:
         viewer_id = websocket.query_params.get("vid") or secrets.token_hex(8)
         with self._clients_lock:
             self._clients[viewer_id] = websocket
+            self._viewer_sources[viewer_id] = {"source": "desktop", "share_id": None, "active": False}
         self.broker.viewer_connected(viewer_id, False)
         try:
             await self._send_json(websocket, {"type": "state", "data": self._status_payload()})
@@ -242,8 +251,11 @@ class PreviewServer:
                 msg_type = message.get("type")
                 if msg_type == "viewer":
                     active = bool(message.get("active"))
-                    self.broker.viewer_update(viewer_id, active)
-                    if active:
+                    source = str(message.get("source") or "desktop").strip().lower()
+                    share_id_raw = message.get("share_id")
+                    share_id = str(share_id_raw) if share_id_raw else None
+                    self._apply_viewer_subscription(viewer_id, active, source, share_id)
+                    if active and source != "shared":
                         # Frames are never reused, so a viewer that becomes visible must
                         # be handed the current picture instead of waiting for the next
                         # render (which may never come if the desktop is idle or stalled).
@@ -254,6 +266,16 @@ class PreviewServer:
                 elif msg_type == "resolution":
                     try:
                         await asyncio.to_thread(self.session.set_preview_resolution, str(message.get("resolution") or ""))
+                        self._shared_wake.set()
+                    except Exception as exc:
+                        await self._send_json(
+                            websocket,
+                            {"type": "control_error", "code": getattr(exc, "code", "ERROR"), "message": str(exc)},
+                        )
+                elif msg_type == "fps":
+                    try:
+                        await asyncio.to_thread(self.session.set_preview_fps, message.get("fps"))
+                        self._shared_wake.set()
                     except Exception as exc:
                         await self._send_json(
                             websocket,
@@ -270,6 +292,7 @@ class PreviewServer:
                 is_current = self._clients.get(viewer_id) is websocket
                 if is_current:
                     self._clients.pop(viewer_id, None)
+                    self._viewer_sources.pop(viewer_id, None)
             state = self._frame_states.get(viewer_id)
             if state is not None and state.get("websocket") is websocket:
                 state["latest"] = None
@@ -279,6 +302,7 @@ class PreviewServer:
             # would be stopped (and restarted) while it is still streaming.
             if is_current:
                 self.broker.viewer_disconnected(viewer_id)
+                self._shared_wake.set()
 
     async def _send_json(self, websocket: WebSocket, message: dict[str, Any]) -> None:
         try:
@@ -287,7 +311,7 @@ class PreviewServer:
             pass
 
     async def _send_latest_frame(self, websocket: WebSocket) -> None:
-        """Hand the current newest frame to one viewer (initial picture, not a resend loop)."""
+        """Hand the current newest desktop frame to one viewer (initial picture, not a resend loop)."""
         try:
             latest = self.broker.latest_frame()
         except Exception:
@@ -295,12 +319,15 @@ class PreviewServer:
         if latest is None:
             return
         meta, jpeg = latest
+        meta = dict(meta)
+        meta.setdefault("source", "desktop")
         message = {
             "type": "frame_meta",
             "meta": meta,
             "seq": meta.get("seq"),
             "stale": False,
             "fullscreen": True,
+            "source": "desktop",
             "fps_actual": meta.get("fps_actual"),
             "fps_target": meta.get("fps_target"),
             "sent_at": meta.get("sent_at"),
@@ -310,6 +337,58 @@ class PreviewServer:
             await websocket.send_bytes(jpeg)
         except Exception:
             pass
+
+    def _apply_viewer_subscription(self, viewer_id: str, active: bool, source: str, share_id: str | None) -> None:
+        source = "shared" if source == "shared" else "desktop"
+        share_id = share_id if source == "shared" and share_id else None
+        with self._clients_lock:
+            self._viewer_sources[viewer_id] = {"source": source, "share_id": share_id, "active": bool(active)}
+        # Desktop capture runs only while a visible viewer is subscribed to it.
+        self.broker.viewer_update(viewer_id, bool(active) and source == "desktop")
+        if source != "desktop":
+            state = self._frame_states.get(viewer_id)
+            if state is not None:
+                state["latest"] = None
+        # A new shared subscription must receive the current picture even if the window
+        # itself has not changed since the previous capture.
+        self._shared_resend = True
+        self._shared_wake.set()
+
+    def _active_desktop_viewers_locked(self) -> list[tuple[str, WebSocket]]:
+        return [
+            (viewer_id, ws)
+            for viewer_id, ws in self._clients.items()
+            if (self._viewer_sources.get(viewer_id) or {}).get("active")
+            and (self._viewer_sources.get(viewer_id) or {}).get("source") == "desktop"
+        ]
+
+    def _active_shared_targets(self) -> tuple[set[str], bool]:
+        with self._clients_lock:
+            targets: set[str] = set()
+            wildcard = False
+            for viewer_id, sub in self._viewer_sources.items():
+                if not sub.get("active") or sub.get("source") != "shared":
+                    continue
+                if viewer_id not in self._clients:
+                    continue
+                share_id = sub.get("share_id")
+                if share_id:
+                    targets.add(str(share_id))
+                else:
+                    wildcard = True
+            return targets, wildcard
+
+    def _shared_viewer_ids_locked(self, share_id: str) -> list[str]:
+        ids: list[str] = []
+        for viewer_id, sub in self._viewer_sources.items():
+            if viewer_id not in self._clients:
+                continue
+            if not sub.get("active") or sub.get("source") != "shared":
+                continue
+            target = sub.get("share_id")
+            if target in (None, share_id):
+                ids.append(viewer_id)
+        return ids
 
     # ------------------------------------------------------------------
     # Frame/state broadcasting
@@ -361,9 +440,10 @@ class PreviewServer:
         if state != "running" or not sid:
             return
         with self._monitor_lock:
-            if self._monitor_sid == sid:
+            proc = self._monitor_proc
+            if self._monitor_sid == sid and proc is not None and proc.poll() is None:
                 return
-            old = self._monitor_proc
+            old = proc
             if old is not None and old.poll() is None:
                 try:
                     old.terminate()
@@ -393,6 +473,7 @@ class PreviewServer:
                 self._ensure_monitor(data)
             except Exception:
                 pass
+            self._shared_wake.set()
         if event not in {"state", "action"}:
             return
         loop = self._loop
@@ -433,13 +514,35 @@ class PreviewServer:
         await asyncio.gather(*(self._send_json(ws, message) for ws in clients), return_exceptions=True)
 
     async def _dispatch_frame(self, meta: dict[str, Any], jpeg: bytes) -> None:
-        """Hand the frame to every viewer; each viewer keeps only its newest frame.
+        """Hand a desktop frame to every active desktop viewer; newest frame wins.
 
         A slow viewer used to stall everyone (frames were broadcast with a single
         ``asyncio.gather``); now every viewer has its own size-1 slot and drain task.
         """
+        meta = dict(meta)
+        meta.setdefault("source", "desktop")
         with self._clients_lock:
-            clients = list(self._clients.items())
+            clients = self._active_desktop_viewers_locked()
+        self._queue_viewer_frames(clients, meta, jpeg)
+
+    async def _dispatch_shared_frame(self, meta: dict[str, Any], jpeg: bytes) -> None:
+        share_id = str(meta.get("share_id") or "")
+        if not share_id:
+            return
+        with self._clients_lock:
+            clients = [
+                (viewer_id, self._clients[viewer_id])
+                for viewer_id in self._shared_viewer_ids_locked(share_id)
+                if viewer_id in self._clients
+            ]
+        self._queue_viewer_frames(clients, meta, jpeg)
+
+    def _queue_viewer_frames(
+        self,
+        clients: list[tuple[str, WebSocket]],
+        meta: dict[str, Any],
+        jpeg: bytes,
+    ) -> None:
         for viewer_id, websocket in clients:
             state = self._frame_states.get(viewer_id)
             if state is None or state.get("websocket") is not websocket:
@@ -462,16 +565,20 @@ class PreviewServer:
                     return
                 state["latest"] = None
                 current_meta, current_jpeg = item
+                source = str(current_meta.get("source") or "desktop")
                 frame_message = {
                     "type": "frame_meta",
                     "meta": current_meta,
                     "seq": current_meta.get("seq"),
                     "stale": bool(current_meta.get("stale")),
-                    "fullscreen": bool(current_meta.get("fullscreen", True)),
+                    "fullscreen": bool(current_meta.get("fullscreen", source == "desktop")),
+                    "source": source,
                     "fps_actual": current_meta.get("fps_actual"),
                     "fps_target": current_meta.get("fps_target"),
                     "sent_at": current_meta.get("sent_at"),
                 }
+                if source == "shared":
+                    frame_message["share_id"] = current_meta.get("share_id")
                 try:
                     await websocket.send_json(frame_message)
                     await websocket.send_bytes(current_jpeg)
@@ -494,6 +601,9 @@ class PreviewServer:
         if state is not None and (websocket is None or state.get("websocket") is websocket):
             state["latest"] = None
             self._frame_states.pop(viewer_id, None)
+        with self._clients_lock:
+            self._viewer_sources.pop(viewer_id, None)
+        self._shared_wake.set()
         if current is not None:
             try:
                 asyncio.get_running_loop().create_task(current.close())
@@ -501,60 +611,107 @@ class PreviewServer:
                 pass
 
     # ------------------------------------------------------------------
-    # Shared real-window preview (read-only, on demand; text JSON frames avoid
-    # interleaving with the hidden-desktop binary frame stream)
+    # Shared real-window preview: binary frame_meta + JPEG, on demand, paced
+    # by the runtime preview FPS cap and the selected resolution box.
     # ------------------------------------------------------------------
     def _shared_preview_loop(self) -> None:
-        last_sig: dict[str, str] = {}
+        last_img_hash: dict[str, str] = {}
+        last_jpeg: dict[str, bytes] = {}
+        next_due: dict[str, float] = {}
+        fps_times: dict[str, deque[float]] = {}
         while not self._stop_event.is_set():
+            self._shared_wake.clear()
+            if self._shared_resend:
+                self._shared_resend = False
+                next_due.clear()
             try:
-                try:
-                    viewers_active = int((self.broker.status() or {}).get("viewers_active") or 0)
-                except Exception:
-                    viewers_active = 0
-                has_clients = bool(self._clients) and viewers_active > 0
-                sessions = self.session.shared.active_sessions() if has_clients else []
+                targets, wildcard = self._active_shared_targets()
+                sessions = self.session.shared.active_sessions() if (targets or wildcard) else []
             except Exception:
-                sessions = []
-                has_clients = False
-            if not has_clients or not sessions:
-                last_sig.clear()
-                self._stop_event.wait(0.3)
+                targets, wildcard, sessions = set(), False, []
+            if not sessions:
+                last_img_hash.clear()
+                last_jpeg.clear()
+                next_due.clear()
+                fps_times.clear()
+                self._shared_latest.clear()
+                self._shared_wake.wait(0.2)
                 continue
+            active_ids = {s.share_id for s in sessions}
+            desired = active_ids if wildcard else (active_ids & targets)
+            for key in list(last_img_hash):
+                if key not in desired:
+                    last_img_hash.pop(key, None)
+                    last_jpeg.pop(key, None)
+                    next_due.pop(key, None)
+                    fps_times.pop(key, None)
+                    self._shared_latest.pop(key, None)
+            if not desired:
+                self._shared_wake.wait(0.2)
+                continue
+            fps_target = float(self.session.preview_fps)
+            interval = 1.0 / max(1.0, fps_target)
+            resolution = self.session.preview_resolution
+            box = PREVIEW_RESOLUTIONS.get(resolution, PREVIEW_RESOLUTIONS["1080p"])
+            quality = int(max(30, min(95, self.settings.preview_jpeg_quality)))
+            now = time.monotonic()
             for session in sessions:
-                if self._stop_event.is_set():
-                    break
+                sid = session.share_id
+                if sid not in desired or self._stop_event.is_set():
+                    continue
+                if now < next_due.get(sid, 0.0):
+                    continue
+                started = time.monotonic()
+                next_due[sid] = started + interval
                 try:
-                    frame = self.session.shared.preview_jpeg(
-                        session.share_id,
-                        max_width=640,
-                        quality=self.settings.preview_jpeg_quality,
+                    frame = self.session.shared.preview_raw(
+                        sid,
+                        max_width=box[0],
+                        max_height=box[1],
                     )
                 except Exception:
-                    last_sig.pop(session.share_id, None)
                     continue
-                sig = hashlib.md5(frame["data"], usedforsecurity=False).hexdigest()
-                if last_sig.get(session.share_id) == sig:
+                meta = dict(frame["meta"])
+                bgr = frame["bgr"]
+                img_hash = hashlib.md5(bgr.tobytes(), usedforsecurity=False).hexdigest()
+                unchanged = last_img_hash.get(sid) == img_hash
+                if unchanged:
+                    data = last_jpeg.get(sid)
+                else:
+                    ok, encoded = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+                    if not ok:
+                        continue
+                    data = encoded.tobytes()
+                    last_img_hash[sid] = img_hash
+                    last_jpeg[sid] = data
+                if not data:
                     continue
-                last_sig[session.share_id] = sig
+                times = fps_times.setdefault(sid, deque(maxlen=240))
+                ts = time.monotonic()
+                times.append(ts)
+                window = max(0.25, min(2.0, ts - times[0])) if times else 1.0
+                recent = sum(1 for t in times if ts - t <= 2.0)
+                meta["unchanged"] = unchanged
+                meta["fps_target"] = fps_target
+                meta["fps_actual"] = round(recent / window, 2) if window > 0 else 0.0
+                meta["resolution"] = resolution
+                meta["sent_at"] = time.time()
+                meta["frame_ts"] = meta["sent_at"]
+                meta["stale"] = False
+                self._shared_seq[sid] = int(self._shared_seq.get(sid, 0)) + 1
+                meta["seq"] = self._shared_seq[sid]
+                self._shared_latest[sid] = (dict(meta), data)
                 loop = self._loop
                 if loop is not None and loop.is_running():
                     try:
-                        asyncio.run_coroutine_threadsafe(self._broadcast_shared_frame(frame["meta"], frame["data"]), loop)
+                        asyncio.run_coroutine_threadsafe(self._dispatch_shared_frame(meta, data), loop)
                     except Exception:
                         pass
-            self._stop_event.wait(0.4)
-
-    async def _broadcast_shared_frame(self, meta: dict[str, Any], jpeg: bytes) -> None:
-        clients = await self._clients_snapshot()
-        if not clients:
-            return
-        message = {
-            "type": "shared_frame",
-            "meta": meta,
-            "jpeg": base64.b64encode(jpeg).decode("ascii"),
-        }
-        await asyncio.gather(*(self._send_json(ws, message) for ws in clients), return_exceptions=True)
+            pending_due = [next_due[sid] for sid in desired if sid in next_due]
+            timeout = 0.2
+            if pending_due:
+                timeout = max(0.002, min(0.2, min(pending_due) - time.monotonic()))
+            self._shared_wake.wait(timeout)
 
     # ------------------------------------------------------------------
     # Preview input worker (off the event loop)

@@ -24,7 +24,7 @@
 ### 1.2 技术边界
 
 - 本机：Windows 11 家庭版 Build 26200.9168，无 child session / RDP 宿主。
-- 不采用：虚拟机、重装系统、升级 Pro、RDPWrap、虚拟显示器。
+- 不采用：虚拟机、重装系统、升级 Pro、RDPWrap。（初版也不采用虚拟显示器；后续路线 3 在用户手动安装签名版 MttVDD 的前提下可选启用虚拟显示器，见 §16。）
 - 隐藏桌面不是沙盒：同账号、同文件系统、同网络。
 - 输入不是真实键鼠，而是 **UIA Patterns → 窗口消息 → 浏览器 CDP**。
 - 不支持的应用或操作必须显式返回错误，**不允许静默回退到用户默认桌面**。
@@ -1036,3 +1036,11 @@ controller
 - 实测（隔离运行时，60 s，最大化 Edge 2586×1626）：外框空白 0、失败 0、legacy 0、降级 0；单帧采集 p50 83 ms / p95 104 ms；约 8.7 fps，**每帧都重新采集顶层窗口**；helper 请求 p50 52 ms / p95 64 ms。
 - 双窗口（Edge 顶层 + 被遮挡的测试窗口，30 s）：顶层每帧采集，后台窗口约 0.9 次/秒刷新（防饿死下限生效），无降级。
 - 采集耗时偶发离群（>500 ms，约 0.8% 帧）来自 worker 侧大位图处理而非 `PrintWindow`；因此把预览单窗口截止时间放宽到 1.0 s。
+
+## 16. 三路线统一口径与 VDD 默认策略（2026-12-25）
+
+- **路线 1 隔离桌面**：隐藏 `CreateDesktop` 桌面内 AI 新开自己的窗口；保留，不与 2/3 混用——“虚拟桌面”专指路线 3 的 VDD 虚拟显示器，非 Windows 任务视图虚拟桌面。
+- **路线 2 共享桌面**：`ShareWindow` 借用用户真实桌面已有窗口，`PrintWindow` 直抓 + posted 输入，零安装；明写缺点（被遮挡 Chromium/视频可能停止重绘、GPU/DRM 表面可能抓不到、Qt 自绘输入未验证、非隔离）。
+- **路线 3 虚拟桌面（VDD）**：共享窗口经批准临时移到虚拟显示器，WGC 抓帧走真实 DWM/GPU 渲染；依赖用户手动安装的签名版 MttVDD 驱动，推荐在具备条件时使用。
+- `WMIS_VDD_MODE` 默认由 `off` 改为 `prefer`（auto）：安全 VDD + WGC 可用时 `ShareWindow(placement='auto')` 默认走路线 3，否则静默回退路线 2 并返回 `fallback_reason`；`off` 强制 2，`require` / `placement='virtual'` 不可用时报 `VDD_UNAVAILABLE`。WGC 建链失败时还原窗口并回退路线 2（`fallback_reason=wgc_unavailable`）。申请沿用监控窗口自动唤起 + 10 秒倒计时默认同意，文案明确迁移/还原。
+- 共享会话与状态暴露 `route`（`shared-desktop` / `shared-vdd`）、`route_name`、`limitations`、`fallback_reason`；`opencode.json` 移除硬编码 `DISPLAY9` 与尺寸，依赖自动选择。

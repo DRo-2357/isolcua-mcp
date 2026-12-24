@@ -31,7 +31,13 @@ class _Rect:
         }
 
 
-def _make_manager(monkeypatch: pytest.MonkeyPatch, colors: list[tuple[int, int, int]]) -> tuple[SharedDesktopManager, list[tuple[int, int, int]]]:
+def _make_manager(
+    monkeypatch: pytest.MonkeyPatch,
+    colors: list[tuple[int, int, int]],
+    *,
+    vdd_mode: str = "off",
+    runtime_dir=None,
+) -> tuple[SharedDesktopManager, list[tuple[int, int, int]]]:
     calls: list[tuple[int, int, int]] = []
     monkeypatch.setattr(shared_desktop, "_window_occluded", lambda hwnd: True)
     monkeypatch.setattr(shared_desktop.api, "is_window", lambda hwnd: True)
@@ -53,7 +59,10 @@ def _make_manager(monkeypatch: pytest.MonkeyPatch, colors: list[tuple[int, int, 
 
     monkeypatch.setattr(shared_desktop.api, "capture_window_bitmap", fake_capture)
     monkeypatch.setattr(shared_desktop.api, "enum_child_windows", lambda hwnd: [9999])
-    manager = SharedDesktopManager(Settings())
+    kwargs = {"vdd_mode": vdd_mode}
+    if runtime_dir is not None:
+        kwargs["runtime_dir"] = runtime_dir
+    manager = SharedDesktopManager(Settings(**kwargs))
     return manager, calls
 
 
@@ -77,6 +86,11 @@ def test_capture_uses_only_the_top_level_printwindow(monkeypatch: pytest.MonkeyP
     assert calls == [(555, 120, 80)]
     meta = result["meta"]
     assert meta["source"] == "shared"
+    assert meta["route"] == "shared-desktop"
+    assert meta["route_name"] == "共享桌面 (Route 2)"
+    assert meta["capture_backend"] == "printwindow"
+    assert meta["limitations"] and any("occluded" in item for item in meta["limitations"])
+    assert meta["fallback_reason"] == ""
     assert meta["width"] == 120 and meta["height"] == 80
     assert meta["occluded"] is True
     # No Chromium/anti-occlusion content-health fields remain in capture metadata.
@@ -148,9 +162,7 @@ def test_minimized_cloaked_browser_uses_normal_rect_for_candidate(monkeypatch: p
     assert edge["rect"]["width"] == 1000 and edge["rect"]["height"] == 700
 
 
-def test_vdd_prefer_moves_window_on_approval_and_restores_on_release(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import json
-
+def _setup_vdd_manager(tmp_path, monkeypatch: pytest.MonkeyPatch, *, wgc_ok: bool):
     display = {
         "device": "\\\\.\\DISPLAY2",
         "rect": {"left": 1920, "top": 0, "right": 3840, "bottom": 1080, "width": 1920, "height": 1080},
@@ -161,20 +173,46 @@ def test_vdd_prefer_moves_window_on_approval_and_restores_on_release(tmp_path, m
         "is_virtual": True,
     }
     moved = {"value": False}
+    restored_calls = {"count": 0}
     saved_state = {"hwnd": 555, "pid": 4242, "monitor_device": "\\\\.\\DISPLAY1", "placement": {"showCmd": 1}, "rect": {"left": 10, "top": 20, "right": 130, "bottom": 100, "width": 120, "height": 80}}
 
     monkeypatch.setattr(shared_desktop, "_window_occluded", lambda hwnd: False)
     monkeypatch.setattr(shared_desktop, "_same_pid_top_windows", lambda pid: set())
     monkeypatch.setattr(shared_desktop, "probe_virtual_display", lambda settings=None: {"available": True, "selected": display, "candidates": [display], "monitors": [], "reason": ""})
     monkeypatch.setattr(shared_desktop, "save_window_state", lambda hwnd: saved_state)
-    monkeypatch.setattr(shared_desktop, "move_window_to_display", lambda hwnd, disp, **kw: (moved.update(value=True) or {"ok": True, "saved": saved_state, "target_placement": {}, "result_rect": {}}))
-    monkeypatch.setattr(shared_desktop, "restore_window", lambda hwnd, saved, **kw: {"restored": True, "reason": "", "result_rect": saved_state["rect"]})
 
-    class _FakeWgc:
-        def __init__(self, *a, **k):
-            raise RuntimeError("no wgc in unit test")
+    def fake_move(hwnd, disp, **kw):
+        moved["value"] = True
+        return {"ok": True, "saved": saved_state, "target_placement": {}, "result_rect": {}}
+
+    def fake_restore(hwnd, saved, **kw):
+        restored_calls["count"] += 1
+        moved["value"] = False
+        return {"restored": True, "reason": "", "result_rect": saved_state["rect"]}
+
+    monkeypatch.setattr(shared_desktop, "move_window_to_display", fake_move)
+    monkeypatch.setattr(shared_desktop, "restore_window", fake_restore)
 
     import windows_mcp_isolated.runtime.wgc_capture as wgc_mod
+
+    if wgc_ok:
+        class _FakeWgc:
+            def __init__(self, *a, **k):
+                self.closed = False
+                self.error = None
+
+            def wait_for_frame(self, timeout):
+                return True
+
+            def latest_frame(self, max_age_s=None):
+                return object()
+
+            def close(self):
+                self.closed = True
+    else:
+        class _FakeWgc:
+            def __init__(self, *a, **k):
+                raise RuntimeError("no wgc in unit test")
 
     monkeypatch.setattr(wgc_mod, "WgcSession", _FakeWgc)
     monkeypatch.setattr(shared_desktop.api, "is_window", lambda hwnd: True)
@@ -193,16 +231,30 @@ def test_vdd_prefer_moves_window_on_approval_and_restores_on_release(tmp_path, m
     settings = Settings(vdd_mode="prefer", runtime_dir=tmp_path, shared_consent_countdown_seconds=5.0)
     manager = SharedDesktopManager(settings)
     manager._candidates = {"win-22b": {"window_id": "win-22b", "hwnd": 555, "pid": 4242, "exe": "msedge.exe", "title": "Shared Test", "class_name": "Chrome_WidgetWin_1", "rect": {"left": 10, "top": 20, "right": 130, "bottom": 100, "width": 120, "height": 80}, "minimized": False, "cloaked": False}}
+    return manager, moved, restored_calls
+
+
+def test_vdd_prefer_routes_to_virtual_desktop_when_wgc_works(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    manager, moved, restored_calls = _setup_vdd_manager(tmp_path, monkeypatch, wgc_ok=True)
     requested = manager.request_share("win-22b", "vdd test", "observe", "auto")
     assert requested["status"] == "pending_user_approval"
     assert requested["request"]["placement"] == "virtual"
+    assert requested["request"]["route"] == "shared-vdd"
+    assert requested["request"]["will_move_window"] is True
+    assert any("MttVDD" in item for item in requested["request"]["limitations"])
     approved = manager.approve_share(requested["request"]["id"])
     assert approved["status"] == "approved"
     session = approved["session"]
     assert session["placement"] == "virtual"
-    assert session["capture_backend"] == "printwindow"
+    assert session["capture_backend"] == "wgc"
+    assert session["route"] == "shared-vdd"
+    assert session["route_name"] == "虚拟桌面 (Route 3, VDD)"
+    assert session["fallback_reason"] == ""
     assert session["rect"]["left"] == 1920
     assert moved["value"] is True
+    assert restored_calls["count"] == 0
     journal_path = tmp_path / "vdd-journal.json"
     assert journal_path.exists()
     entries = json.loads(journal_path.read_text(encoding="utf-8"))
@@ -211,13 +263,70 @@ def test_vdd_prefer_moves_window_on_approval_and_restores_on_release(tmp_path, m
     released = manager.release_share(session["share_id"])
     assert released["status"] == "released"
     assert released["restored"] is True
+    assert restored_calls["count"] == 1
+    assert moved["value"] is False
     assert not journal_path.exists()
+
+
+def test_vdd_prefer_falls_back_to_route2_when_wgc_fails(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, moved, restored_calls = _setup_vdd_manager(tmp_path, monkeypatch, wgc_ok=False)
+    requested = manager.request_share("win-22b", "vdd test", "observe", "auto")
+    assert requested["request"]["placement"] == "virtual"
+    approved = manager.approve_share(requested["request"]["id"])
+    assert approved["status"] == "approved"
+    session = approved["session"]
+    assert session["placement"] == "physical"
+    assert session["capture_backend"] == "printwindow"
+    assert session["route"] == "shared-desktop"
+    assert session["fallback_reason"] == "wgc_unavailable"
+    assert any("Qt/WeChat" in item for item in session["limitations"])
+    assert restored_calls["count"] == 1
+    assert moved["value"] is False
+    assert not (tmp_path / "vdd-journal.json").exists()
+
+    released = manager.release_share(session["share_id"])
+    assert released["restored"] is True
+    assert restored_calls["count"] == 1  # already restored on fallback; not moved again
+
+
+def test_vdd_auto_falls_back_to_route2_when_no_safe_display(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, _ = _make_manager(monkeypatch, [(1, 2, 3)], vdd_mode="prefer", runtime_dir=tmp_path)
+    monkeypatch.setattr(shared_desktop, "probe_virtual_display", lambda settings=None: {"available": False, "selected": None, "candidates": [], "monitors": [], "reason": "no_virtual_display"})
+    monkeypatch.setattr(manager, "_candidate", lambda wid: {"hwnd": 555, "pid": 4242, "exe": "msedge.exe", "title": "T", "class_name": "Chrome_WidgetWin_1", "rect": {}})
+    requested = manager.request_share("win-1", "", "observe", "auto")
+    req = requested["request"]
+    assert req["placement"] == "keep"
+    assert req["route"] == "shared-desktop"
+    assert req["will_move_window"] is False
+    assert req["fallback_reason"] == "vdd_unavailable:no_virtual_display"
+    assert req["limitations"]
+    approved = manager.approve_share(req["id"])
+    session = approved["session"]
+    assert session["route"] == "shared-desktop"
+    assert session["fallback_reason"] == "vdd_unavailable:no_virtual_display"
+
+
+def test_vdd_require_and_explicit_virtual_raise_when_unavailable(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from windows_mcp_isolated.errors import VDD_UNAVAILABLE, WMISError
+
+    manager, _ = _make_manager(monkeypatch, [(1, 2, 3)], vdd_mode="require", runtime_dir=tmp_path)
+    monkeypatch.setattr(shared_desktop, "probe_virtual_display", lambda settings=None: {"available": False, "selected": None, "candidates": [], "monitors": [], "reason": "no_virtual_display"})
+    monkeypatch.setattr(manager, "_candidate", lambda wid: {"hwnd": 555, "pid": 4242, "exe": "msedge.exe", "title": "T", "class_name": "Chrome_WidgetWin_1", "rect": {}})
+    with pytest.raises(WMISError) as excinfo:
+        manager.request_share("win-1", "", "observe", "auto")
+    assert excinfo.value.code == VDD_UNAVAILABLE
+
+    manager2, _ = _make_manager(monkeypatch, [(1, 2, 3)], vdd_mode="prefer", runtime_dir=tmp_path)
+    monkeypatch.setattr(manager2, "_candidate", lambda wid: {"hwnd": 555, "pid": 4242, "exe": "msedge.exe", "title": "T", "class_name": "Chrome_WidgetWin_1", "rect": {}})
+    with pytest.raises(WMISError) as excinfo:
+        manager2.request_share("win-1", "", "observe", "virtual")
+    assert excinfo.value.code == VDD_UNAVAILABLE
 
 
 def test_vdd_off_rejects_explicit_virtual_placement(monkeypatch: pytest.MonkeyPatch) -> None:
     from windows_mcp_isolated.errors import VDD_UNAVAILABLE, WMISError
 
-    manager, _ = _make_manager(monkeypatch, [(1, 2, 3)])
+    manager, _ = _make_manager(monkeypatch, [(1, 2, 3)], vdd_mode="off")
     monkeypatch.setattr(manager, "_candidate", lambda wid: {"hwnd": 555, "pid": 4242, "exe": "msedge.exe", "title": "T", "class_name": "Chrome_WidgetWin_1", "rect": {}})
     with pytest.raises(WMISError) as excinfo:
         manager.request_share("win-1", "", "observe", "virtual")

@@ -1039,9 +1039,16 @@ class MonitorWindow(QMainWindow):
                 tooltip += f"\n理由：{reason}"
             tooltip += "\n倒计时结束后将自动允许；点击“拒绝共享”可取消。"
             if virtual:
-                tooltip += "\n允许后会把该窗口临时移到虚拟显示器（离开你的物理屏），释放/收回时自动还原；虚拟显示器不是输入隔离，窗口上的输入仍由 AI 后台通道发送。"
+                tooltip += (
+                    "\n路线 3 虚拟桌面（虚拟显示器 VDD，非 Windows 任务视图虚拟桌面）：允许后会把该窗口临时移到虚拟显示器"
+                    "（离开你的物理屏），释放/收回时自动还原；虚拟显示器不是输入隔离，窗口上的输入仍由 AI 后台通道发送。"
+                )
             else:
-                tooltip += "\n窗口留在你的桌面上；允许后 AI 不激活窗口、不动键鼠，你一碰窗口它就让位。"
+                fallback = str(req.get("fallback_reason") or "").strip()
+                tooltip += "\n路线 2 共享桌面（PrintWindow 直抓）：窗口留在你的桌面上；允许后 AI 不激活窗口、不动键鼠，你一碰窗口它就让位。"
+                tooltip += "\n路线 2 已知限制：被遮挡的 Chromium/视频可能停止刷新、GPU/DRM 表面可能抓不到、Qt 自绘应用后台输入未验证。"
+                if fallback:
+                    tooltip += f"\n路线 3 虚拟桌面不可用（{fallback}），本次默认走路线 2。"
             color, tray_color = "#60a5fa", "#3b82f6"
         elif state == "paused":
             text = "虚拟桌面已暂停"
@@ -1136,8 +1143,17 @@ class MonitorWindow(QMainWindow):
         if reason:
             state_text += f"（{reason}）"
         extra = ""
-        if str(session.get("placement")) == "virtual":
+        route = str(session.get("route") or "")
+        backend = str(session.get("capture_backend") or "")
+        if route == "shared-vdd":
+            extra += f" · 路线 3 虚拟桌面(VDD){('·' + backend) if backend else ''}"
+        elif route == "shared-desktop":
+            extra += f" · 路线 2 共享桌面{('·' + backend) if backend else ''}"
+        elif str(session.get("placement")) == "virtual":
             extra += " · 虚拟显示器"
+        fallback = str(session.get("fallback_reason") or "").strip()
+        if fallback:
+            extra += f" · 已回退：{fallback}"
         latest = self._latest_frames.get(self._source_to_key(self._source))
         if latest is not None and bool(latest[0].get("occluded")):
             extra += " · 被其他窗口遮挡"

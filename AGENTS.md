@@ -24,11 +24,11 @@
 
 ## 产品目标与边界
 
-- 目标：让 AI 在**独立的隐藏 Win32 桌面**（`CreateDesktop`）内操作，不影响用户的鼠标、键盘、前台焦点与屏幕画面；用户通过独立的 PySide6 原生监控窗口与系统托盘查看 AI 屏幕、批准控制申请、接管操作、切换预览分辨率并关闭整个虚拟桌面。隐藏桌面之外另有两域并存的**共享真实窗口**模式（Route A）：用户逐窗批准后，AI 在后台借用留在真实桌面上的用户窗口（例如已登录的微信），不迁移、不重启。
+- 目标：让 AI 在**独立的隐藏 Win32 桌面**（`CreateDesktop`）内操作，不影响用户的鼠标、键盘、前台焦点与屏幕画面；用户通过独立的 PySide6 原生监控窗口与系统托盘查看 AI 屏幕、批准控制申请、接管操作、切换预览分辨率并关闭整个虚拟桌面。项目统一使用三条路线的口径：**路线 1 隔离桌面**（隐藏 `CreateDesktop` 桌面，AI 新开自己的窗口）、**路线 2 共享桌面**（`ShareWindow` 借用用户真实桌面已有窗口，`PrintWindow` 直抓，零安装默认）、**路线 3 虚拟桌面**（VDD 虚拟显示器 + WGC 抓帧；文档首现须注明指虚拟显示器 VDD，非 Windows 任务视图虚拟桌面）。路线 1 与 2/3 解决不同问题（新开隔离环境 vs 实时接管用户正在用的窗口），2/3 共享同一套审批/让位/输入栈，3 是 2 的增强档；2 的缺点（遮挡下 Chromium/视频可能停止刷新、GPU/DRM 表面、Qt 自绘输入未验证）须如实写明并推荐有条件时用 3。
 - 强制验收：
   1. **隐藏桌面不影响用户使用**：隐藏桌面 worker 中禁止调用 `SetCursorPos`、`mouse_event`、`keybd_event`、`SendInput`、`BitBlt(GetDC(NULL))` 等依赖输入桌面/活动桌面的原语。
   2. **可预览 AI 屏幕**：预览由隐藏桌面内逐窗 `PrintWindow` 等合成帧提供，不向用户默认桌面注入输入。
-  3. **共享真实窗口的用户优先规则**：真实屏幕、物理键鼠、前台焦点、窗口位置/显隐都归用户；AI 对共享窗口禁止激活/置顶/移动/缩放/隐藏/cloak、禁止物理输入、禁止系统剪贴板、禁止 UIA 写入（`ValuePattern.SetValue` 实测会抢前台），输入仅限 posted/sent 窗口消息；共享必须经用户在监视窗口（或受 token 保护的本地控制接口）逐窗批准，AI 不能自行批准；用户一碰窗口、有最近物理输入、目标（或同进程）窗口在前台、窗口几何变化、窗口隐藏/最小化或动作后同进程出现新的顶层可见窗口（重新 `Snapshot` 确认后解除）时 AI 自动让位（`WINDOW_YIELDED`）。**被其他窗口遮挡不阻止 AI 观察或后台输入**：输入只校验落点在共享窗口自己的客户区内，只遍历共享窗口自己的子窗口树（不查桌面 z-order，跳过 `WS_EX_TRANSPARENT` 子窗，如 Chromium `Intermediate D3D Window`），`PrintWindow` 抓取不受遮挡影响；共享窗口仍不允许被 AI 最小化/隐藏，也绝不激活或置前。共享模式只在控制器的真实桌面进程实现（隐藏桌面进程实测无法访问真实桌面 HWND）。
+  3. **共享真实窗口的用户优先规则**：真实屏幕、物理键鼠、前台焦点、窗口位置/显隐都归用户；AI 对共享窗口禁止激活/置顶/移动/缩放/隐藏/cloak（唯一例外：路线 3 经监控窗口 10 秒倒计时同意/用户批准后由控制器临时迁移到虚拟显示器，释放/收回/让位与失败回退时必须恢复原 `WINDOWPLACEMENT`）、禁止物理输入、禁止系统剪贴板、禁止 UIA 写入（`ValuePattern.SetValue` 实测会抢前台），输入仅限 posted/sent 窗口消息；共享必须经用户在监视窗口（或受 token 保护的本地控制接口）逐窗批准，AI 不能自行批准；用户一碰窗口、有最近物理输入、目标（或同进程）窗口在前台、窗口几何变化、窗口隐藏/最小化或动作后同进程出现新的顶层可见窗口（重新 `Snapshot` 确认后解除）时 AI 自动让位（`WINDOW_YIELDED`）。**被其他窗口遮挡不阻止 AI 观察或后台输入**：输入只校验落点在共享窗口自己的客户区内，只遍历共享窗口自己的子窗口树（不查桌面 z-order，跳过 `WS_EX_TRANSPARENT` 子窗，如 Chromium `Intermediate D3D Window`），`PrintWindow` 抓取不受遮挡影响；共享窗口仍不允许被 AI 最小化/隐藏，也绝不激活或置前。共享模式只在控制器的真实桌面进程实现（隐藏桌面进程实测无法访问真实桌面 HWND）。
 - **绝不静默回退**：不支持的应用/操作（GPU 直绘、部分 WPF、Store/UWP、需要真实指针/输入法的控件等）必须显式返回错误，不允许退回用户默认桌面执行。共享真实窗口是用户显式批准的独立通道，不是回退；对无 UIA 树的自绘应用（如 Qt/微信）能力预检如实提示“只能观察，消息输入未验证”。
 - 隐藏桌面不是安全沙盒：同一账号、同一文件系统与网络；文档中不得把它描述为沙盒。
 - 已验证环境：Windows 11 家庭版 Build 26200.9168（无 child session / RDP 宿主）；不要规划依赖 Pro/Enterprise 或虚拟机的路线。
@@ -47,7 +47,7 @@
 - MCP 框架为 FastMCP 4.x；工具名与 schema 尽量对齐 Windows-MCP（如 `Screenshot`、`Snapshot`、`Click`、`Type`、`WaitFor`），便于复用既有提示词与工作流。
 - 工具注解要诚实：只读工具标 `readOnlyHint=True`；未实现能力必须返回明确状态或错误，不得伪造成功。
 - 预览与门控只绑定 `127.0.0.1`；运行时产物放 `.runtime/`（已忽略），不要提交密钥、日志或临时帧。
-- 可选虚拟显示器（VDD）共享模式：`WMIS_VDD_MODE=prefer|require` **必须先由用户手动安装签名版 Virtual-Display-Driver（MttVDD）驱动** 才能使用；项目不打包、不自动安装驱动、不自动提权、不修改 Test Signing/Secure Boot；未安装/不可用时 `prefer` 回退现有 PrintWindow 共享路径、`require` 报 `VDD_UNAVAILABLE`；窗口迁移/WGC 抓帧/释放还原实现见 `controller/virtual_display.py`、`window_mover.py`、`runtime/wgc_capture.py`，第三方借鉴说明见 `third_party/virtual-display/UPSTREAM.md`。
+- 路线 3 虚拟桌面（VDD）共享模式：`WMIS_VDD_MODE` 默认 `prefer`（auto，安全 VDD + WGC 可用时默认走 3，否则静默走 2），`off` 强制路线 2，`require` 不可用时报 `VDD_UNAVAILABLE`；**必须先由用户手动安装签名版 Virtual-Display-Driver（MttVDD）驱动** 才能使用；项目不打包、不自动安装驱动、不自动提权、不修改 Test Signing/Secure Boot；申请时监控窗口自动唤起 + 10 秒倒计时默认同意并明确提示迁移/还原；窗口迁移/WGC 抓帧/释放还原实现见 `controller/virtual_display.py`、`window_mover.py`、`runtime/wgc_capture.py`，第三方借鉴说明见 `third_party/virtual-display/UPSTREAM.md`；共享结果暴露 `route`/`route_name`/`limitations`/`fallback_reason`（`shared-desktop` 路线 2、`shared-vdd` 路线 3）。
 
 ## 文档索引
 

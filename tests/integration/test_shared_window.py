@@ -131,7 +131,7 @@ def test_window(tmp_path: Path):
 
 @pytest.fixture()
 def manager() -> SharedDesktopManager:
-    return SharedDesktopManager(Settings(shared_yield_idle_ms=300, shared_uia_timeout=8.0))
+    return SharedDesktopManager(Settings(shared_yield_idle_ms=300, shared_uia_timeout=8.0, vdd_mode="off"))
 
 
 def _candidate_for(manager: SharedDesktopManager, hwnd: int) -> dict:
@@ -436,7 +436,7 @@ def _post_control(port: int, token: str, payload: dict) -> dict:
 
 
 def test_preview_control_api_is_the_user_approval_entry(tmp_path: Path, test_window: _SharedWindow):
-    settings = Settings(preview=True, monitor=False, runtime_dir=tmp_path / "runtime", shared_yield_idle_ms=300, shared_uia_timeout=8.0)
+    settings = Settings(preview=True, monitor=False, runtime_dir=tmp_path / "runtime", shared_yield_idle_ms=300, shared_uia_timeout=8.0, vdd_mode="off")
     session = IsolationSession(settings)
     preview = PreviewServer(session, settings)
     preview.start()
@@ -475,7 +475,7 @@ def test_preview_control_api_is_the_user_approval_entry(tmp_path: Path, test_win
 
 
 def test_shared_preview_jpeg_and_monitor_stream(tmp_path: Path, test_window: _SharedWindow, monkeypatch: pytest.MonkeyPatch):
-    settings = Settings(preview=True, monitor=False, runtime_dir=tmp_path / "runtime", shared_yield_idle_ms=300, shared_uia_timeout=8.0, preview_jpeg_quality=70)
+    settings = Settings(preview=True, monitor=False, runtime_dir=tmp_path / "runtime", shared_yield_idle_ms=300, shared_uia_timeout=8.0, preview_jpeg_quality=70, vdd_mode="off")
     session = IsolationSession(settings)
     share_id = _share(session.shared, test_window.hwnd, "interact")
     # Deterministic live click for the pointer assertion, independent of the user's real input.
@@ -545,6 +545,7 @@ def test_share_request_auto_approves_after_countdown(tmp_path: Path, test_window
         shared_yield_idle_ms=300,
         shared_uia_timeout=8.0,
         shared_consent_countdown_seconds=0.3,
+        vdd_mode="off",
     )
     session = IsolationSession(settings)
     try:
@@ -570,7 +571,7 @@ def test_share_request_auto_approves_after_countdown(tmp_path: Path, test_window
         session.stop()
 
     # Denying before the countdown cancels the auto approval.
-    manager = SharedDesktopManager(Settings(shared_consent_countdown_seconds=5.0))
+    manager = SharedDesktopManager(Settings(shared_consent_countdown_seconds=5.0, vdd_mode="off"))
     cand = _candidate_for(manager, test_window.hwnd)
     requested = manager.request_share(cand["window_id"], "deny me", scope="interact")
     denied = manager.deny_share(requested["request"]["id"])

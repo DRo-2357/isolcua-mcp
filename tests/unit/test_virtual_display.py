@@ -30,6 +30,18 @@ def _device(name: str, string: str, *, primary: bool = False) -> dict:
     }
 
 
+def test_settings_default_vdd_mode_is_prefer(monkeypatch) -> None:
+    monkeypatch.delenv("WMIS_VDD_MODE", raising=False)
+    assert Settings().vdd_mode == "prefer"
+    assert Settings.from_env().vdd_mode == "prefer"
+    monkeypatch.setenv("WMIS_VDD_MODE", "off")
+    assert Settings.from_env().vdd_mode == "off"
+    monkeypatch.setenv("WMIS_VDD_MODE", "require")
+    assert Settings.from_env().vdd_mode == "require"
+    monkeypatch.setenv("WMIS_VDD_MODE", "bogus")
+    assert Settings.from_env().vdd_mode == "off"
+
+
 def test_probe_selects_safe_non_primary_virtual_display(monkeypatch) -> None:
     monitors = [
         _monitor("\\\\.\\DISPLAY1", 0, 0, 1920, 1080, primary=True),

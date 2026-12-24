@@ -1,4 +1,4 @@
-"""Shared real-desktop window mode ("Route A"): user-owned windows, AI borrows in background.
+"""Shared real-desktop window mode (Route 2 共享桌面 / Route 3 虚拟桌面): user-owned windows, AI borrows in background.
 
 Design constraints (confirmed with the user):
 
@@ -96,6 +96,40 @@ SHARED_INPUT_NOTE = (
     "the shared window (an occluded app may throttle repaint or ignore posted input)."
 )
 
+# Route names used in results/tool descriptions (unified with README/AGENTS):
+# Route 1 = isolated desktop (hidden CreateDesktop worker, not this module)
+# Route 2 = shared desktop (real desktop window, PrintWindow + posted messages)
+# Route 3 = virtual desktop (shared window moved to a VDD virtual display, WGC capture)
+ROUTE_SHARED_DESKTOP = "shared-desktop"  # Route 2
+ROUTE_SHARED_VDD = "shared-vdd"  # Route 3
+
+ROUTE_NAMES = {
+    ROUTE_SHARED_DESKTOP: "共享桌面 (Route 2)",
+    ROUTE_SHARED_VDD: "虚拟桌面 (Route 3, VDD)",
+}
+
+SHARED_DESKTOP_LIMITATIONS = [
+    "occluded Chromium/video windows may stop repainting and produce no new frames (PrintWindow reads the window's own surface)",
+    "GPU/DRM-protected surfaces may not be capturable",
+    "background input into custom-drawn windows (e.g. Qt/WeChat) is unverified and may have no effect",
+    "not isolated: AI shares the user's real session, account, files and notifications",
+]
+
+SHARED_VDD_LIMITATIONS = [
+    "requires the user-installed signed MttVDD virtual-display driver",
+    "the shared window is temporarily moved to the virtual display and restored on release/revoke",
+    "not isolated: AI shares the user's real session, account, files and notifications",
+]
+
+
+def _route_name(route: str) -> str:
+    return ROUTE_NAMES.get(route, ROUTE_NAMES[ROUTE_SHARED_DESKTOP])
+
+
+def _limitations_for(route: str) -> list[str]:
+    return list(SHARED_VDD_LIMITATIONS if route == ROUTE_SHARED_VDD else SHARED_DESKTOP_LIMITATIONS)
+
+
 @dataclass
 class SharedSession:
     share_id: str
@@ -119,6 +153,8 @@ class SharedSession:
     vdd_display: dict[str, Any] | None = None
     vdd_restore_status: str = ""
     capture_backend: str = "printwindow"
+    # Set when the effective route is Route 2 although Route 3 was preferred/requested.
+    fallback_reason: str = ""
     wgc_session: Any = field(default=None, repr=False, compare=False)
     # Visible top-level windows of the same PID acknowledged at approval / last
     # Snapshot. A new one after an action means the app reacted by opening a window.
@@ -137,7 +173,14 @@ class SharedSession:
             "source": "shared",
         }
     )
+    def route(self) -> str:
+        """Effective route: Route 3 only when placed on VDD and captured through WGC."""
+        if self.placement == "virtual" and self.capture_backend == "wgc":
+            return ROUTE_SHARED_VDD
+        return ROUTE_SHARED_DESKTOP
+
     def public(self) -> dict[str, Any]:
+        route = self.route()
         return {
             "share_id": self.share_id,
             "window_id": self.window_id,
@@ -152,6 +195,10 @@ class SharedSession:
             "created_at": self.created_at,
             "last_action_at": self.last_action_at,
             "uia_interactive": self.uia_interactive,
+            "route": route,
+            "route_name": _route_name(route),
+            "limitations": _limitations_for(route),
+            "fallback_reason": self.fallback_reason,
             "placement": self.placement,
             "capture_backend": self.capture_backend,
             "vdd_restore_status": self.vdd_restore_status,
@@ -536,6 +583,12 @@ class SharedDesktopManager:
         public["remaining_seconds"] = round(remaining, 3)
         public["expires_at"] = round(time.time() + remaining, 3)
         public["auto_approve"] = True
+        route = str(public.get("route") or (ROUTE_SHARED_VDD if public.get("placement") == "virtual" else ROUTE_SHARED_DESKTOP))
+        public["route"] = route
+        public["route_name"] = _route_name(route)
+        public.setdefault("will_move_window", public.get("placement") == "virtual")
+        public.setdefault("fallback_reason", "")
+        public.setdefault("limitations", _limitations_for(route))
         return public
 
     def _uia_worker(self) -> _UiaWorker:
@@ -641,6 +694,7 @@ class SharedDesktopManager:
                 hint="Set WMIS_VDD_MODE=prefer (or require) and install/configure the virtual display driver first.",
             )
         resolved_placement = "keep"
+        fallback_reason = ""
         if placement_raw == "virtual":
             resolved_placement = "virtual"
         elif placement_raw == "auto" and vdd_mode in {"prefer", "require"}:
@@ -656,6 +710,23 @@ class SharedDesktopManager:
                         hint="Install the signed Virtual-Display-Driver (MttVDD), configure one non-primary extended virtual monitor, and keep it non-overlapping with physical displays.",
                     )
                 resolved_placement = "keep"
+                fallback_reason = f"vdd_unavailable:{probe.get('reason') or 'unavailable'}"
+            else:
+                from windows_mcp_isolated.runtime.wgc_capture import wgc_available
+
+                if not wgc_available():
+                    if vdd_mode == "require" or placement_raw == "virtual":
+                        raise WMISError(
+                            VDD_UNAVAILABLE,
+                            "Windows Graphics Capture (windows-capture) is unavailable.",
+                            details={"reason": "wgc_unavailable", "probe": probe},
+                            hint="Install the windows-capture dependency (uv sync), or use WMIS_VDD_MODE=off / placement='keep' for Route 2 (shared desktop PrintWindow).",
+                        )
+                    resolved_placement = "keep"
+                    fallback_reason = "wgc_unavailable"
+        route = ROUTE_SHARED_VDD if resolved_placement == "virtual" else ROUTE_SHARED_DESKTOP
+        will_move_window = resolved_placement == "virtual"
+        route_limitations = _limitations_for(route)
         cand = self._candidate(window_id)
         countdown = max(0.0, float(self.settings.shared_consent_countdown_seconds))
         with self._lock:
@@ -675,6 +746,10 @@ class SharedDesktopManager:
                 "class_name": cand["class_name"],
                 "scope": scope,
                 "placement": resolved_placement,
+                "route": route,
+                "will_move_window": will_move_window,
+                "limitations": route_limitations,
+                "fallback_reason": fallback_reason,
                 "reason": str(reason or ""),
                 "created_at": now_wall,
                 "expires_mono": now_mono + countdown,
@@ -831,6 +906,28 @@ class SharedDesktopManager:
         entry.update({"saved": saved_final, "phase": "placed", "placed_rect": session.rect})
         journal.upsert(entry)
         self._start_wgc(session)
+        if session.wgc_session is None or session.capture_backend != "wgc":
+            self._fallback_from_virtual(session, "wgc_unavailable")
+
+    def _fallback_from_virtual(self, session: SharedSession, reason: str) -> None:
+        """WGC failed after the move: restore the window and fall back to Route 2."""
+        restored = self._restore_session_window(session)
+        if restored.get("restored"):
+            session.fallback_reason = reason
+            session.vdd_display = None
+            session.original_placement = None
+        else:
+            session.fallback_reason = f"{reason};restore_failed:{restored.get('reason') or 'restore_failed'}"
+        self._emit_event(
+            "vdd_fallback",
+            {
+                "share_id": session.share_id,
+                "hwnd": session.hwnd,
+                "reason": session.fallback_reason,
+                "restored": bool(restored.get("restored")),
+                "result_summary": "Route 3 unavailable; falling back to Route 2 (shared desktop)",
+            },
+        )
 
     def _restore_session_window(self, session: SharedSession) -> dict[str, Any]:
         self._close_wgc(session)
@@ -872,52 +969,56 @@ class SharedDesktopManager:
         hwnd = int(pending["hwnd"])
         if not api.is_window(hwnd):
             raise WMISError(WINDOW_LOST, "The requested window no longer exists.")
-        created_new = False
-        with self._lock:
-            # Upgrade an existing session on the same window instead of duplicating it.
-            session = next((s for s in self._sessions.values() if s.hwnd == hwnd), None)
-            if session is not None:
-                if pending["scope"] == "interact":
-                    session.scope = "interact"
+        # Serialize approval/migration with captures and input, and only publish a new
+        # session after placement/WGC setup has settled (so status never observes a
+        # half-migrated Route 3 session).
+        with self._op_lock:
+            created_new = False
+            with self._lock:
+                # Upgrade an existing session on the same window instead of duplicating it.
+                session = next((s for s in self._sessions.values() if s.hwnd == hwnd), None)
+                if session is not None:
+                    if pending["scope"] == "interact":
+                        session.scope = "interact"
+                    session.state = "active"
+                    session.state_reason = ""
+                    session.rect = _rect_dict(hwnd)
+                    session.top_windows = _same_pid_top_windows(session.pid)
+                else:
+                    self._share_counter += 1
+                    share_id = f"s{self._share_counter}"
+                    session = SharedSession(
+                        share_id=share_id,
+                        window_id=str(pending["window_id"]),
+                        hwnd=hwnd,
+                        pid=int(pending["pid"]),
+                        exe=str(pending["exe"]),
+                        class_name=str(pending["class_name"]),
+                        title=str(pending["title"]),
+                        scope=str(pending["scope"]),
+                        rect=_rect_dict(hwnd),
+                        top_windows=_same_pid_top_windows(int(pending["pid"])),
+                    )
+                    created_new = True
+            placement = str(pending.get("placement") or "keep")
+            requested_fallback = str(pending.get("fallback_reason") or "")
+            if requested_fallback and not session.fallback_reason:
+                session.fallback_reason = requested_fallback
+            if placement == "virtual" and session.placement != "virtual":
+                self._apply_virtual_placement(session)
+            elif session.placement == "virtual" and session.wgc_session is None:
+                self._start_wgc(session)
+                if session.wgc_session is None or session.capture_backend != "wgc":
+                    self._fallback_from_virtual(session, "wgc_unavailable")
+            with self._lock:
                 session.state = "active"
                 session.state_reason = ""
                 session.rect = _rect_dict(hwnd)
                 session.top_windows = _same_pid_top_windows(session.pid)
-            else:
-                self._share_counter += 1
-                share_id = f"s{self._share_counter}"
-                session = SharedSession(
-                    share_id=share_id,
-                    window_id=str(pending["window_id"]),
-                    hwnd=hwnd,
-                    pid=int(pending["pid"]),
-                    exe=str(pending["exe"]),
-                    class_name=str(pending["class_name"]),
-                    title=str(pending["title"]),
-                    scope=str(pending["scope"]),
-                    rect=_rect_dict(hwnd),
-                    top_windows=_same_pid_top_windows(int(pending["pid"])),
-                )
-                self._sessions[share_id] = session
-                created_new = True
-        placement = str(pending.get("placement") or "keep")
-        if placement == "virtual" and session.placement != "virtual":
-            try:
-                self._apply_virtual_placement(session)
-            except Exception:
                 if created_new:
-                    with self._lock:
-                        self._sessions.pop(session.share_id, None)
-                raise
-        elif session.placement == "virtual" and session.wgc_session is None:
-            self._start_wgc(session)
-        with self._lock:
-            session.state = "active"
-            session.state_reason = ""
-            session.rect = _rect_dict(hwnd)
-            session.top_windows = _same_pid_top_windows(session.pid)
-            public = session.public()
-        return {"status": "approved", "session": public}
+                    self._sessions[session.share_id] = session
+                public = session.public()
+            return {"status": "approved", "session": public}
 
     def _complete_auto_grant(self, pending: dict[str, Any]) -> None:
         try:
@@ -1266,11 +1367,15 @@ class SharedDesktopManager:
                 else:
                     with self._lock:
                         session.capture_backend = "printwindow"
+                        if session.placement == "virtual" and not session.fallback_reason:
+                            session.fallback_reason = "wgc_session_closed"
             except Exception:
                 pass
         bgr = self._capture_top_bgr(hwnd, rect, w, h)
         with self._lock:
             session.capture_backend = "printwindow"
+            if session.placement == "virtual" and not session.fallback_reason:
+                session.fallback_reason = "wgc_session_closed"
         return bgr, rect, "printwindow", None
 
     def _capture(self, session: SharedSession) -> dict[str, Any]:
@@ -1297,8 +1402,14 @@ class SharedDesktopManager:
             title = session.title
             placement = session.placement
             display_device = str((session.vdd_display or {}).get("device", "")) if session.vdd_display else ""
+            fallback_reason = session.fallback_reason
+        route = ROUTE_SHARED_VDD if placement == "virtual" and capture_source == "wgc" else ROUTE_SHARED_DESKTOP
         meta = {
             "source": "shared",
+            "route": route,
+            "route_name": _route_name(route),
+            "limitations": _limitations_for(route),
+            "fallback_reason": fallback_reason,
             "share_id": session.share_id,
             "window_id": session.window_id,
             "title": title,
@@ -1368,8 +1479,14 @@ class SharedDesktopManager:
             pointer = dict(session.pointer)
             placement = session.placement
             display_device = str((session.vdd_display or {}).get("device", "")) if session.vdd_display else ""
+            fallback_reason = session.fallback_reason
+        route = ROUTE_SHARED_VDD if placement == "virtual" and capture_source == "wgc" else ROUTE_SHARED_DESKTOP
         preview_meta = {
             "source": "shared",
+            "route": route,
+            "route_name": _route_name(route),
+            "limitations": _limitations_for(route),
+            "fallback_reason": fallback_reason,
             "share_id": session.share_id,
             "window_id": session.window_id,
             "title": title,
@@ -1443,6 +1560,8 @@ class SharedDesktopManager:
             meta = result["meta"]
             lines = [
                 "Shared Window Screenshot (real desktop, user-owned; background observation)",
+                f"Route: {meta.get('route_name')} — capture={meta.get('capture_backend')}"
+                + (f" (fallback: {meta.get('fallback_reason')})" if meta.get("fallback_reason") else ""),
                 f"Share: {session.share_id}  Window: {session.title!r} ({session.exe})  State: {session.state}"
                 + (f" [{session.state_reason}]" if session.state_reason else ""),
                 f"Screenshot Size: {meta['width']}x{meta['height']}  Origin: ({meta['origin_x']},{meta['origin_y']}) — image pixel (0, 0) is screen coordinate ({meta['origin_x']},{meta['origin_y']}).",
@@ -1454,6 +1573,8 @@ class SharedDesktopManager:
                 ),
                 SHARED_INPUT_NOTE,
             ]
+            if meta.get("route") == ROUTE_SHARED_DESKTOP and meta.get("limitations"):
+                lines.append("Route 2 limitations: " + "; ".join(meta.get("limitations") or []))
             if meta.get("uniform"):
                 lines.append("Capture warning: the window bitmap is uniform (the app may not have painted yet).")
             if meta.get("occluded"):
@@ -1510,12 +1631,16 @@ class SharedDesktopManager:
                 state_reason = session.state_reason
             lines = [
                 "Shared Window Snapshot (real desktop, user-owned; background observation)",
+                f"Route: {meta.get('route_name')} — capture={meta.get('capture_backend')}"
+                + (f" (fallback: {meta.get('fallback_reason')})" if meta.get("fallback_reason") else ""),
                 f"Share: {session.share_id}  Window: {session.title!r} ({session.exe})  PID: {session.pid}  Scope: {session.scope}  State: {state}"
                 + (f" [{state_reason}]" if state_reason else ""),
                 f"Screenshot Size: {meta['width']}x{meta['height']}  Origin: ({meta['origin_x']},{meta['origin_y']}) — image pixel (0, 0) is screen coordinate ({meta['origin_x']},{meta['origin_y']}); use those screen coordinates with target='shared:{session.share_id}'.",
                 f"Client Area: {client_rect[0]},{client_rect[1]} - {client_rect[2]},{client_rect[3]} (only client-area content is shared; title bar / window buttons are excluded)",
                 "",
             ]
+            if meta.get("route") == ROUTE_SHARED_DESKTOP and meta.get("limitations"):
+                lines.append("Route 2 limitations: " + "; ".join(meta.get("limitations") or []))
             if meta.get("occluded"):
                 lines.append(
                     "Occlusion note: other windows cover the shared window at its client center. "

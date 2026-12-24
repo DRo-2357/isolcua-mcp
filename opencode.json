@@ -24,10 +24,6 @@
           "WMIS_MONITOR": "on",
           "WMIS_MONITOR_DEBUG": "0",
           "WMIS_CONTROL_CONSENT_SECONDS": "10",
-          "WMIS_VDD_MODE": "prefer",
-          "WMIS_VDD_DISPLAY_DEVICE": "\\\\.\\DISPLAY9",
-          "WMIS_VDD_WIDTH": "1920",
-          "WMIS_VDD_HEIGHT": "1080",
           "WMIS_SHARED_CONSENT_SECONDS": "10",
           "WMIS_SHARED_YIELD_IDLE_MS": "500"
         },

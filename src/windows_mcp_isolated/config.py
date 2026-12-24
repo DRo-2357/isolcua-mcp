@@ -99,10 +99,11 @@ class Settings:
     # Shared real-desktop windows: any physical input within this window makes AI yield.
     shared_yield_idle_ms: int = 500
     shared_uia_timeout: float = 8.0
-    # Optional virtual-display (IddCx/MttVDD) mode for shared real-desktop windows.
-    # off: existing PrintWindow path only; prefer: use a detected virtual display when
-    # the user approves moving the window; require: fail loudly unless VDD is usable.
-    vdd_mode: str = "off"
+    # Virtual-display (IddCx/MttVDD) mode for shared real-desktop windows.
+    # off: Route 2 (PrintWindow) only; prefer (default, auto): use Route 3 (VDD + WGC)
+    # when a safe virtual display and WGC are available, otherwise silently use Route 2;
+    # require: fail loudly unless VDD is usable.
+    vdd_mode: str = "prefer"
     vdd_display_device: str = ""
     vdd_display_width: int = 1920
     vdd_display_height: int = 1080
@@ -133,7 +134,7 @@ class Settings:
         monitor = monitor_raw not in {"0", "false", "no", "off", "none", "disabled"}
         consent_seconds = max(0.05, _env_float("WMIS_CONTROL_CONSENT_SECONDS", 10.0))
         shared_consent_seconds = max(0.05, _env_float("WMIS_SHARED_CONSENT_SECONDS", 10.0))
-        vdd_mode = os.getenv("WMIS_VDD_MODE", "off").strip().lower()
+        vdd_mode = os.getenv("WMIS_VDD_MODE", "prefer").strip().lower()
         if vdd_mode not in {"off", "prefer", "require"}:
             logging.getLogger(__name__).warning("Invalid WMIS_VDD_MODE=%r, using off", vdd_mode)
             vdd_mode = "off"

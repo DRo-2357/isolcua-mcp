@@ -1,146 +1,127 @@
-"""Unit tests for shared Chromium child-surface capture composition."""
+"""Unit tests for shared-window capture strategy (direct top-level PrintWindow)."""
 
 from __future__ import annotations
-
-import os
-import sys
 
 import numpy as np
 import pytest
 
+from windows_mcp_isolated.config import Settings
 from windows_mcp_isolated.controller import shared_desktop
-from windows_mcp_isolated.controller.shared_desktop import (
-    SharedSession,
-    _browser_share_flags,
-    _command_line_has_anti_occlusion_flags,
-    _content_health,
-    _is_chromium_exe,
-    _overlay_bgr,
-    read_process_command_line,
-)
+from windows_mcp_isolated.controller.shared_desktop import SharedDesktopManager, SharedSession
 
 
-def test_overlay_bgr_pastes_child_and_clips_to_window_bounds() -> None:
-    base = np.zeros((4, 5, 3), dtype=np.uint8)
-    base[:, :] = (10, 20, 30)
-    child = np.full((3, 4, 3), 200, dtype=np.uint8)
-    out = _overlay_bgr(base, child, dx=2, dy=1)
-    # Original base must not be mutated.
-    assert int(base.max()) == 30
-    # Pixels inside the window are replaced by the child surface.
-    assert tuple(out[1, 2]) == (200, 200, 200)
-    assert tuple(out[3, 4]) == (200, 200, 200)
-    # Outside the child overlay the top-level chrome stays intact.
-    assert tuple(out[0, 0]) == (10, 20, 30)
-    assert tuple(out[1, 0]) == (10, 20, 30)
-    assert tuple(out[0, 4]) == (10, 20, 30)
+class _Rect:
+    def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+        self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+    def width(self) -> int:
+        return self.right - self.left
+
+    def height(self) -> int:
+        return self.bottom - self.top
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "left": self.left,
+            "top": self.top,
+            "right": self.right,
+            "bottom": self.bottom,
+            "width": self.width(),
+            "height": self.height(),
+        }
 
 
-def test_overlay_bgr_handles_completely_outside_child() -> None:
-    base = np.full((3, 3, 3), 5, dtype=np.uint8)
-    child = np.full((2, 2, 3), 99, dtype=np.uint8)
-    out = _overlay_bgr(base, child, dx=50, dy=-10)
-    assert np.array_equal(out, base)
+def _make_manager(monkeypatch: pytest.MonkeyPatch, colors: list[tuple[int, int, int]]) -> tuple[SharedDesktopManager, list[tuple[int, int, int]]]:
+    calls: list[tuple[int, int, int]] = []
+    monkeypatch.setattr(shared_desktop, "_window_occluded", lambda hwnd: True)
+    monkeypatch.setattr(shared_desktop.api, "is_window", lambda hwnd: True)
+    monkeypatch.setattr(shared_desktop.api, "get_window_pid", lambda hwnd: 4242)
+    monkeypatch.setattr(shared_desktop.api, "get_class_name", lambda hwnd: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(shared_desktop.api, "is_window_visible", lambda hwnd: True)
+    monkeypatch.setattr(shared_desktop.api, "is_iconic", lambda hwnd: False)
+    monkeypatch.setattr(shared_desktop.api, "get_window_rect", lambda hwnd: _Rect(10, 20, 130, 100))
+    monkeypatch.setattr(shared_desktop.api, "get_window_text", lambda hwnd: "Shared Test")
+    monkeypatch.setattr(shared_desktop.api, "get_last_input_age_ms", lambda: 10_000_000)
+    monkeypatch.setattr(shared_desktop.api, "get_foreground_window", lambda: 0)
+
+    def fake_capture(hwnd: int, w: int, h: int) -> bytes:
+        calls.append((int(hwnd), int(w), int(h)))
+        idx = min(len(calls) - 1, len(colors) - 1)
+        arr = np.zeros((h, w, 4), dtype=np.uint8)
+        arr[:, :, :3] = colors[idx]
+        return arr.tobytes()
+
+    monkeypatch.setattr(shared_desktop.api, "capture_window_bitmap", fake_capture)
+    monkeypatch.setattr(shared_desktop.api, "enum_child_windows", lambda hwnd: [9999])
+    manager = SharedDesktopManager(Settings())
+    return manager, calls
 
 
-@pytest.mark.parametrize(
-    ("cmdline", "expected"),
-    [
-        ('"msedge.exe" --disable-features=CalculateNativeWinOcclusion --profile-directory=Default', True),
-        ('"chrome.exe" --disable-features=SleepingTabs,CalculateNativeWinOcclusion', True),
-        ('"msedge.exe" --disable-features=calculatenativewinocclusion', True),
-        ('"msedge.exe" --disable-features=CalculateNativeWinOcclusion,TabThrottling --restore-last-session', True),
-        ('"msedge.exe" --disable-features=TabThrottling', False),
-        ('"msedge.exe" --enable-features=CalculateNativeWinOcclusion', False),
-        ('"msedge.exe" --disable-backgrounding-occluded-windows --disable-renderer-backgrounding', False),
-        ("", False),
-    ],
-)
-def test_command_line_anti_occlusion_flag_parsing(cmdline: str, expected: bool) -> None:
-    assert _command_line_has_anti_occlusion_flags(cmdline) is expected
-
-
-def test_is_chromium_exe_handles_paths_and_case() -> None:
-    assert _is_chromium_exe("msedge.exe")
-    assert _is_chromium_exe("MSEDGE.EXE")
-    assert _is_chromium_exe(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-    assert _is_chromium_exe("chrome.exe")
-    assert _is_chromium_exe("brave.exe")
-    assert not _is_chromium_exe("Weixin.exe")
-    assert not _is_chromium_exe("firefox.exe")
-    assert not _is_chromium_exe("")
-
-
-def test_content_health_marks_only_occluded_non_flagged_chromium_as_stale_risk() -> None:
-    risk = _content_health(is_chromium=True, anti_occlusion=False, occluded=True, source="printwindow_top")
-    assert risk["content_source"] == "printwindow_top"
-    assert risk["content_stale_risk"] is True
-    assert "CalculateNativeWinOcclusion" in risk["content_hint"]
-
-    flagged = _content_health(is_chromium=True, anti_occlusion=True, occluded=True, source="printwindow_top")
-    assert flagged["content_stale_risk"] is False and flagged["content_hint"] == ""
-
-    visible = _content_health(is_chromium=True, anti_occlusion=False, occluded=False, source="printwindow_top")
-    assert visible["content_stale_risk"] is False and visible["content_hint"] == ""
-
-    other_app = _content_health(is_chromium=False, anti_occlusion=False, occluded=True, source="printwindow_top")
-    assert other_app["content_stale_risk"] is False
-
-    child = _content_health(is_chromium=True, anti_occlusion=False, occluded=True, source="render_child")
-    assert child["content_source"] == "render_child"
-    assert child["content_stale_risk"] is False and child["content_hint"] == ""
-
-
-def test_browser_share_flags_uses_process_command_line_for_chromium(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[int] = []
-
-    def fake_cmdline(pid: int) -> str:
-        calls.append(pid)
-        return '"msedge.exe" --disable-features=CalculateNativeWinOcclusion'
-
-    monkeypatch.setattr(shared_desktop, "read_process_command_line", fake_cmdline)
-    assert _browser_share_flags(4321, "msedge.exe") == (True, True)
-    assert calls == [4321]
-    monkeypatch.setattr(shared_desktop, "read_process_command_line", lambda pid: "msedge.exe --profile-directory=Default")
-    assert _browser_share_flags(4321, "msedge.exe") == (True, False)
-    # Non-browser processes are never queried and never flagged as Chromium.
-    called: list[int] = []
-    monkeypatch.setattr(shared_desktop, "read_process_command_line", lambda pid: called.append(pid) or "")
-    assert _browser_share_flags(4321, "Weixin.exe") == (False, False)
-    assert called == []
-
-
-def test_browser_share_flags_tolerates_query_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    def boom(pid: int) -> str:
-        raise OSError("denied")
-
-    monkeypatch.setattr(shared_desktop, "read_process_command_line", boom)
-    assert _browser_share_flags(4321, "chrome.exe") == (True, False)
-
-
-def test_read_process_command_line_reads_own_process() -> None:
-    cmdline = read_process_command_line(os.getpid())
-    assert os.path.basename(sys.executable).lower() in cmdline.lower()
-    assert read_process_command_line(0) == ""
-
-
-def test_shared_session_public_exposes_content_health_fields() -> None:
-    session = SharedSession(
-        share_id="s1",
+def _session(share_id: str = "s1") -> SharedSession:
+    return SharedSession(
+        share_id=share_id,
         window_id="win-1",
-        hwnd=123,
-        pid=4321,
+        hwnd=555,
+        pid=4242,
         exe="msedge.exe",
         class_name="Chrome_WidgetWin_1",
         title="Edge",
         scope="interact",
-        is_chromium=True,
-        anti_occlusion=True,
-        content_source="printwindow_top",
-        content_stale_risk=False,
     )
-    public = session.public()
-    assert public["is_chromium"] is True
-    assert public["anti_occlusion"] is True
-    assert public["content_source"] == "printwindow_top"
-    assert public["content_stale_risk"] is False
+
+
+def test_capture_uses_only_the_top_level_printwindow(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, calls = _make_manager(monkeypatch, [(10, 20, 30)])
+    session = _session()
+    result = manager._capture(session)
+    assert calls == [(555, 120, 80)]
+    meta = result["meta"]
+    assert meta["source"] == "shared"
+    assert meta["width"] == 120 and meta["height"] == 80
+    assert meta["occluded"] is True
+    # No Chromium/anti-occlusion content-health fields remain in capture metadata.
+    for key in (
+        "content_source",
+        "content_stale_risk",
+        "content_hint",
+        "is_chromium",
+        "anti_occlusion",
+    ):
+        assert key not in meta
+    assert result["data"][:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_preview_captures_fresh_top_level_frames_without_caching(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, calls = _make_manager(monkeypatch, [(0, 0, 255), (0, 255, 0)])
+    session = _session()
+    manager._sessions[session.share_id] = session
+
+    first = manager.preview_raw("s1", max_width=60, max_height=60)
+    assert calls == [(555, 120, 80)]
+    assert first["meta"]["preview_width"] == 60 and first["meta"]["preview_height"] == 40
+    assert first["meta"]["occluded"] is True
+    for key in ("content_source", "content_stale_risk", "content_hint", "is_chromium", "anti_occlusion"):
+        assert key not in first["meta"]
+    assert tuple(int(v) for v in first["bgr"][0, 0]) == (0, 0, 255)
+
+    second = manager.preview_raw("s1", max_width=60, max_height=60)
+    # Every preview frame re-captures the top-level window; there is no 0.5s base cache.
+    assert calls == [(555, 120, 80), (555, 120, 80)]
+    assert tuple(int(v) for v in second["bgr"][0, 0]) == (0, 255, 0)
+
+
+def test_preview_jpeg_scales_into_fit_box(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, calls = _make_manager(monkeypatch, [(40, 80, 120)])
+    session = _session()
+    manager._sessions[session.share_id] = session
+    frame = manager.preview_jpeg("s1", max_width=1920, max_height=1080, quality=70)
+    assert calls == [(555, 120, 80)]
+    assert frame["data"][:2] == b"\xff\xd8"
+    # The 120x80 source is smaller than the 1920x1080 box: never upscaled.
+    assert frame["meta"]["preview_width"] == 120 and frame["meta"]["preview_height"] == 80
+
+
+def test_shared_session_public_has_no_chromium_health_fields() -> None:
+    public = _session().public()
+    for key in ("is_chromium", "anti_occlusion", "content_source", "content_stale_risk"):
+        assert key not in public

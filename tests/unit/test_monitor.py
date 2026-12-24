@@ -206,7 +206,7 @@ def test_shared_window_buttons_status_and_single_window_source() -> None:
         window._finish_quit()
 
 
-def test_shared_content_stale_risk_warning() -> None:
+def test_shared_occluded_frame_shows_no_stale_warning() -> None:
     window = _make_window(debug=False)
     try:
         status = _status("user", state="running")
@@ -219,7 +219,7 @@ def test_shared_content_stale_risk_warning() -> None:
         window._on_state(status)
         assert window._source == "s1"
         jpeg = _jpeg_bytes(320, 200)
-        base = {
+        frame = {
             "source": "shared",
             "share_id": "s1",
             "seq": 1,
@@ -234,25 +234,14 @@ def test_shared_content_stale_risk_warning() -> None:
             "capture_height": 200,
             "pointer": {},
             "stale": False,
+            "occluded": True,
         }
-        risky = dict(
-            base,
-            occluded=True,
-            content_source="printwindow_top",
-            content_stale_risk=True,
-            content_hint="restart with --disable-features=CalculateNativeWinOcclusion",
-        )
-        window._on_frame(risky, jpeg)
-        assert window.degraded_label.text() == "页面可能未刷新"
-        assert not window.degraded_label.isHidden()
-        assert "抗遮挡" in window.degraded_label.toolTip()
-        assert "未实时刷新" in window.source_combo.toolTip()
-
-        fresh = dict(base, seq=2, occluded=False, content_source="printwindow_top", content_stale_risk=False, content_hint="")
-        window._on_frame(fresh, jpeg)
+        window._on_frame(frame, jpeg)
+        assert "被其他窗口遮挡" in window.source_combo.toolTip()
+        assert "未实时刷新" not in window.source_combo.toolTip()
+        assert "抗遮挡" not in window.source_combo.toolTip()
         assert window.degraded_label.text() == ""
         assert window.degraded_label.isHidden()
-        assert "未实时刷新" not in window.source_combo.toolTip()
     finally:
         window._finish_quit()
 

@@ -50,11 +50,7 @@ INSTRUCTIONS = dedent(
       in the foreground, or when an action makes the app open a new window (call Snapshot again).
       Only posted window messages are used for input. Shared windows are shown read-only inside the
       single main monitor window (source selector) with the same AI logical pointer overlay and the
-      shared 30/10/5 FPS cap / 1080p/720p/480p resolution presets. Occluded Chromium/Edge pages can
-      stay on an old frame unless the browser was started with anti-occlusion flags
-      (--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows
-      --disable-renderer-backgrounding); capture metadata reports content_source/content_stale_risk
-      and the monitor shows a "页面可能未刷新" warning when the risk applies.
+      shared 30/10/5 FPS cap / 1080p/720p/480p resolution presets.
     - Pause/Resume/Stop are available via IsolationControl and the localhost preview page.
       Never claim success for an unverified operation.
 

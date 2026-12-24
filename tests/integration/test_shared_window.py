@@ -179,10 +179,10 @@ def test_approval_gate_and_observe_scope(manager: SharedDesktopManager, test_win
     assert shot["meta"]["width"] == 620 and shot["meta"]["height"] == 420
     assert len(shot["data"]) > 1000
     assert "Shared Window Screenshot" in shot["text"]
-    assert shot["meta"]["content_source"] == "printwindow_top"
-    assert shot["meta"]["content_stale_risk"] is False
-    assert shot["meta"]["is_chromium"] is False and shot["meta"]["anti_occlusion"] is False
-    assert cand["is_chromium"] is False and cand["anti_occlusion"] is False
+    for key in ("content_source", "content_stale_risk", "content_hint", "is_chromium", "anti_occlusion"):
+        assert key not in shot["meta"]
+    assert "is_chromium" not in cand and "anti_occlusion" not in cand
+    assert "cloaked" in cand
 
     # Observation only: mutating input is refused with SHARE_READ_ONLY.
     rect = shot["meta"]["rect"]
@@ -301,46 +301,36 @@ def test_occluded_win32_window_still_accepts_background_input(
         cover.close()
 
 
-def test_occluded_chromium_stale_risk_metadata_and_warnings(
+def test_cloaked_occluded_window_remains_capturable_without_stale_warning(
     manager: SharedDesktopManager, test_window: _SharedWindow, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(shared_desktop.api, "get_last_input_age_ms", lambda: 10_000_000)
+    monkeypatch.setattr(shared_desktop.api, "get_foreground_window", lambda: 0)
     share_id = _share(manager, test_window.hwnd, "interact")
-    session = manager.active_sessions()[0]
-    session.is_chromium = True
-    session.anti_occlusion = False
+    # A window moved to another virtual desktop is cloaked but must still be a candidate
+    # and remain capturable/active (no cloaked-based yield, no Chromium stale warning).
+    monkeypatch.setattr(shared_desktop.api, "is_window_cloaked", lambda hwnd: int(hwnd) == int(test_window.hwnd))
     monkeypatch.setattr(shared_desktop, "_window_occluded", lambda hwnd: True)
+    cand = _candidate_for(manager, test_window.hwnd)
+    assert cand["cloaked"] is True
 
     shot = manager.screenshot(share_id)
-    assert shot["meta"]["content_source"] == "printwindow_top"
-    assert shot["meta"]["content_stale_risk"] is True
     assert shot["meta"]["occluded"] is True
-    assert "CalculateNativeWinOcclusion" in shot["meta"]["content_hint"]
-    assert "Stale-content warning" in shot["text"]
+    assert "Occlusion note" in shot["text"]
+    assert "Stale-content warning" not in shot["text"]
+    for key in ("content_source", "content_stale_risk", "content_hint", "is_chromium", "anti_occlusion"):
+        assert key not in shot["meta"]
 
     preview = manager.preview_jpeg(share_id, max_width=320, quality=70)
-    assert preview["meta"]["content_stale_risk"] is True
-    assert preview["meta"]["content_hint"]
-    assert session.content_stale_risk is True
+    for key in ("content_source", "content_stale_risk", "content_hint", "is_chromium", "anti_occlusion"):
+        assert key not in preview["meta"]
+    assert preview["meta"]["occluded"] is True
 
     snap = manager.snapshot(share_id)
-    assert snap["meta"]["content_stale_risk"] is True
-    assert "Stale-content warning" in snap["text"]
-
-    # Anti-occlusion flags keep Chromium painting while covered: no stale risk.
-    session.anti_occlusion = True
-    flagged = manager.screenshot(share_id)
-    assert flagged["meta"]["content_source"] == "printwindow_top"
-    assert flagged["meta"]["content_stale_risk"] is False
-    assert flagged["meta"]["content_hint"] == ""
-    assert "Stale-content warning" not in flagged["text"]
-
-    # A visible non-flagged browser renders normally: no stale risk either.
-    session.anti_occlusion = False
-    monkeypatch.setattr(shared_desktop, "_window_occluded", lambda hwnd: False)
-    visible = manager.screenshot(share_id)
-    assert visible["meta"]["content_stale_risk"] is False
-    assert visible["meta"]["anti_occlusion"] is False
+    assert "Stale-content warning" not in snap["text"]
+    status = manager.status_snapshot()
+    session_state = next(s for s in status["sessions"] if s["share_id"] == share_id)
+    assert session_state["state"] == "active"
 
 
 def test_transparent_overlay_child_is_skipped_like_chromium(

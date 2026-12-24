@@ -1129,11 +1129,8 @@ class MonitorWindow(QMainWindow):
             state_text += f"（{reason}）"
         extra = ""
         latest = self._latest_frames.get(self._source_to_key(self._source))
-        if latest is not None:
-            if bool(latest[0].get("content_stale_risk")):
-                extra = " · 被其他窗口遮挡 · 页面可能未实时刷新（请恢复窗口可见，或用抗遮挡参数启动浏览器）"
-            elif bool(latest[0].get("occluded")):
-                extra = " · 被其他窗口遮挡"
+        if latest is not None and bool(latest[0].get("occluded")):
+            extra = " · 被其他窗口遮挡"
         self.source_combo.setToolTip(f"共享 {self._source}：{title} · {scope} · {state_text}{extra}（只读观察）")
 
     def _update_tray_menu(self) -> None:
@@ -1162,29 +1159,19 @@ class MonitorWindow(QMainWindow):
         stale_text = f"画面未更新 {int(idle)}s" if idle is not None and idle >= STALE_PICTURE_SECONDS else ""
         self.stale_label.setText(stale_text)
         self.stale_label.setVisible(bool(stale_text))
-        if self._source == "desktop":
-            degraded_text = f"降级 {len(self._degraded_hwnds)} 窗口" if self._degraded_hwnds else ""
-            degraded_tip = "可见窗口采集失败或被隔离时沿用上一张有效位图，画面会继续更新（当前不可见窗口会显示在画面上用网格色块标注）"
-        else:
-            degraded_text = "页面可能未刷新" if bool(self._last_frame_meta.get("content_stale_risk")) else ""
-            degraded_tip = (
-                "Chromium/Edge 被遮挡时可能暂停重绘：请恢复窗口可见，或用抗遮挡参数重启浏览器"
-                "（--disable-features=CalculateNativeWinOcclusion，见 README）。"
-            )
+        degraded_text = f"降级 {len(self._degraded_hwnds)} 窗口" if self._degraded_hwnds else ""
         self.degraded_label.setText(degraded_text)
-        self.degraded_label.setToolTip(degraded_tip)
+        self.degraded_label.setToolTip(
+            "可见窗口采集失败或被隔离时沿用上一张有效位图，画面会继续更新（当前不可见窗口会显示在画面上用网格色块标注）"
+        )
         self.degraded_label.setVisible(bool(degraded_text))
 
     def _apply_fixed_info_widths(self) -> None:
         """Size the info labels once from the real (polished) font so text never resizes them."""
-        degraded_sample = max(
-            ("降级 00 窗口", "页面可能未刷新"),
-            key=lambda text: self.degraded_label.fontMetrics().horizontalAdvance(text),
-        )
         for label, sample in (
             (self.fps_label, "帧率 00.0 · 新画面 00.0 fps"),
             (self.stale_label, "画面未更新 000s"),
-            (self.degraded_label, degraded_sample),
+            (self.degraded_label, "降级 00 窗口"),
         ):
             width = label.fontMetrics().horizontalAdvance(sample) + 16
             label.setFixedWidth(width)

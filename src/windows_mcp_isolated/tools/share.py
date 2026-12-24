@@ -33,11 +33,7 @@ def register(mcp: Any) -> None:
             "after the consent countdown (default 10s) unless the USER denies it -- AI cannot approve), "
             "status (pending request + active shares and their state), release (AI gives up a share). "
             "After approval use target='shared:<share_id>' with Screenshot/Snapshot/Click/Type/Scroll. "
-            "Only posted window messages are used for input (no UIA writes, which Phase 0 showed can steal focus). "
-            "Occluded Chromium/Edge pages can keep showing an old frame unless the browser was started with "
-            "anti-occlusion flags (--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows "
-            "--disable-renderer-backgrounding); list entries report is_chromium/anti_occlusion and capture metadata "
-            "reports content_source/content_stale_risk/content_hint."
+            "Only posted window messages are used for input (no UIA writes, which Phase 0 showed can steal focus)."
         ),
         annotations=ToolAnnotations(
             title="ShareWindow",
@@ -68,10 +64,7 @@ def register(mcp: Any) -> None:
                         "note": (
                             "Call ShareWindow(action='start', window_id=..., scope='observe'|'interact') to request one; "
                             "the user can approve or deny it in the monitor window, otherwise it is approved automatically "
-                            "after the consent countdown. Candidates include is_chromium/anti_occlusion: if an occluded "
-                            "Chromium/Edge window has anti_occlusion=false, its page body may stay on an old frame; restart "
-                            "the browser with --disable-features=CalculateNativeWinOcclusion "
-                            "--disable-backgrounding-occluded-windows --disable-renderer-backgrounding (see README)."
+                            "after the consent countdown."
                         ),
                     }
                 if action == "start":

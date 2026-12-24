@@ -5,7 +5,7 @@ description = "IsolCUA — AI Computer Use on an isolated hidden Windows desktop
 readme = "README.md"
 requires-python = ">=3.14"
 license = "MIT"
-license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "third_party/windows-mcp/LICENSE.md"]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "third_party/windows-mcp/LICENSE.md", "third_party/virtual-display/LICENSE.md"]
 authors = [{ name = "Droiden" }]
 keywords = ["mcp", "computer-use", "windows", "isolated-desktop", "automation"]
 classifiers = [

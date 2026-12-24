@@ -47,6 +47,7 @@
 - MCP 框架为 FastMCP 4.x；工具名与 schema 尽量对齐 Windows-MCP（如 `Screenshot`、`Snapshot`、`Click`、`Type`、`WaitFor`），便于复用既有提示词与工作流。
 - 工具注解要诚实：只读工具标 `readOnlyHint=True`；未实现能力必须返回明确状态或错误，不得伪造成功。
 - 预览与门控只绑定 `127.0.0.1`；运行时产物放 `.runtime/`（已忽略），不要提交密钥、日志或临时帧。
+- 可选虚拟显示器（VDD）共享模式：`WMIS_VDD_MODE=prefer|require` **必须先由用户手动安装签名版 Virtual-Display-Driver（MttVDD）驱动** 才能使用；项目不打包、不自动安装驱动、不自动提权、不修改 Test Signing/Secure Boot；未安装/不可用时 `prefer` 回退现有 PrintWindow 共享路径、`require` 报 `VDD_UNAVAILABLE`；窗口迁移/WGC 抓帧/释放还原实现见 `controller/virtual_display.py`、`window_mover.py`、`runtime/wgc_capture.py`，第三方借鉴说明见 `third_party/virtual-display/UPSTREAM.md`。
 
 ## 文档索引
 

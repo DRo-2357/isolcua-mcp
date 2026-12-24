@@ -64,8 +64,51 @@ authors. At the time of writing the runtime dependencies are:
 | starlette | BSD-3-Clause |
 | uvicorn | BSD-3-Clause |
 | websockets | BSD-3-Clause |
+| windows-capture | MIT |
 
 PySide6 / Qt is available under LGPL-3.0 (or GPL). Using it as a separately
 installed Python dependency is compatible with this project's MIT license; if
 you repackage the application as a standalone binary, you are responsible for
 LGPL compliance (including notices and relinking/replacement rights).
+
+## Virtual-display / WGC references (no upstream source code copied)
+
+These projects informed the optional virtual-display (VDD) shared-window mode.
+No source code from them is vendored or copied into this repository; the
+virtual-display driver is installed separately by the user and is not
+redistributed by IsolCUA.
+
+### VirtualDrivers/Virtual-Display-Driver (MttVDD)
+
+- Repository: https://github.com/VirtualDrivers/Virtual-Display-Driver
+- Role: optional, user-installed signed Windows indirect display driver
+  (`MttVDD`) used by `WMIS_VDD_MODE=prefer|require` to expose a virtual
+  monitor for shared windows
+- License: MIT (Copyright (c) 2024 Virtual Display), see
+  `third_party/virtual-display/LICENSE.md`
+- Status: **not bundled and not installed automatically**; the project only
+  detects/uses an already-installed driver through standard Windows display
+  APIs. Driver installation and removal remain explicit user actions.
+
+### NiiightmareXD/windows-capture
+
+- Repository: https://github.com/NiiightmareXD/windows-capture
+- Role: separately installed Python dependency (`windows-capture`) used by
+  `runtime/wgc_capture.py` for Windows.Graphics.Capture (WGC) frame capture
+- License: MIT (installed from PyPI; not vendored)
+- Source: https://pypi.org/project/windows-capture/
+
+### OBS Studio (reference only)
+
+- Repository: https://github.com/obsproject/obs-studio
+- Role: behavior reference for the Windows.Graphics.Capture lifecycle
+  (`libobs-winrt/winrt-capture.cpp`, `plugins/win-capture/window-capture.c`:
+  `CreateForWindow`, Borderless capture access, `MinUpdateInterval`,
+  frame-pool size 2, client-area cropping)
+- License: GPL-2.0-or-later (OBS Studio)
+- Status: **reference only — no OBS code was copied into this project.**
+  The Python WGC wrapper was written independently around the separately
+  installed `windows-capture` package and the public Windows.Graphics.Capture
+  APIs.
+
+See `third_party/virtual-display/UPSTREAM.md` for the borrowing ledger.

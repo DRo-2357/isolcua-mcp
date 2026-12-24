@@ -297,13 +297,15 @@ CONTRIBUTING.md / SECURITY.md
 
 ## 可选：虚拟显示器（VDD）共享模式
 
+> **必须先安装驱动才能使用**：VDD 模式依赖用户手动安装的已签名 **Virtual-Display-Driver（MttVDD）** 驱动。本项目和 `isolcua-mcp` **不包含、不自动安装、不自动提权、也不会修改系统策略/Test Signing/Secure Boot**；未安装驱动或未启用虚拟显示器时，`WMIS_VDD_MODE=prefer` 会回退到原有 `PrintWindow` 共享路径，`require` 会直接报错，无法使用虚拟屏防遮挡能力。
+
 共享真实桌面窗口默认仍使用顶层 `PrintWindow` 直抓。若需要让被其他窗口完全遮挡的 Chromium/动态页面也持续产生新帧，可显式启用可选的虚拟显示器模式（`WMIS_VDD_MODE=prefer` 或 `require`）：
 
-- 依赖用户手动安装的已签名 [Virtual-Display-Driver（MttVDD）](https://github.com/VirtualDrivers/Virtual-Display-Driver)，项目不会自动安装、提权或修改系统策略；
+- **驱动要求**：先从 [Virtual-Display-Driver Releases](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) 手动下载签名版并安装（管理员/UAC）；项目只读探测已安装驱动，不打包也不自动安装；
 - 在 Windows 设置中配置一块**非主屏、扩展模式、与物理屏不重叠**的虚拟显示器（推荐 1920x1080 @ 60Hz、100% 缩放）；
 - `ShareWindow(action='start', placement='auto'|'keep'|'virtual')` 在 `prefer/require` 模式下默认请求把窗口临时移到虚拟显示器，经用户在监控窗口批准后执行；释放/收回时恢复原 `WINDOWPLACEMENT` 并清理 `.runtime/vdd-journal.json`；
 - 窗口在虚拟屏上时使用 WGC（`windows-capture` 包；不可用时回退 `PrintWindow`）抓帧，Screenshot/Snapshot/预览同源、不缓存旧页面；
 - 已知边界：Windows 虚拟桌面切换（窗口在别的虚拟桌面时仍可能被 Chromium 判定遮挡）、最小化/隐藏窗口、`WDA_EXCLUDEFROMCAPTURE`/DRM/独占全屏；虚拟显示器不是输入/焦点隔离，后台输入仍走现有 posted 消息/CDP/UIA 通道；
 - 回退：将 `WMIS_VDD_MODE` 设回 `off` 即恢复原有共享窗口路径；虚拟显示器驱动可在测试后通过 MttVDD 控制台/系统设置卸载，无需修改 Test Signing/Secure Boot。
 
-相关环境变量：`WMIS_VDD_MODE`（`off`/`prefer`/`require`，默认 `off`）、`WMIS_VDD_DISPLAY_DEVICE`、`WMIS_VDD_WIDTH`、`WMIS_VDD_HEIGHT`。`isolcua-mcp doctor` 会输出 `vdd`（只读显示器探测结果）与 `wgc`（捕获包可用性）。
+相关环境变量：`WMIS_VDD_MODE`（`off`/`prefer`/`require`，默认 `off`）、`WMIS_VDD_DISPLAY_DEVICE`、`WMIS_VDD_WIDTH`、`WMIS_VDD_HEIGHT`。`isolcua-mcp doctor` 会输出 `vdd`（只读显示器探测结果，含 `available`/`reason`）与 `wgc`（捕获包可用性）——未安装驱动时 `vdd.available=false`、`reason=no_virtual_display`。`windows-capture` 是 Python 依赖（由 `uv sync` 安装），但**虚拟显示器驱动必须另行手动安装**。

@@ -125,3 +125,100 @@ def test_shared_session_public_has_no_chromium_health_fields() -> None:
     public = _session().public()
     for key in ("is_chromium", "anti_occlusion", "content_source", "content_stale_risk"):
         assert key not in public
+
+def test_minimized_cloaked_browser_uses_normal_rect_for_candidate(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = SharedDesktopManager(Settings())
+    monkeypatch.setattr(shared_desktop.api, "enum_windows", lambda: [777])
+    monkeypatch.setattr(shared_desktop.api, "is_window", lambda hwnd: True)
+    monkeypatch.setattr(shared_desktop.api, "is_window_visible", lambda hwnd: True)
+    monkeypatch.setattr(shared_desktop.api, "is_window_cloaked", lambda hwnd: True)
+    monkeypatch.setattr(shared_desktop.api, "get_window_pid", lambda hwnd: 4242)
+    monkeypatch.setattr(shared_desktop.api, "get_class_name", lambda hwnd: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(shared_desktop.api, "is_iconic", lambda hwnd: True)
+    monkeypatch.setattr(shared_desktop.api, "get_window_rect", lambda hwnd: _Rect(-32000, -32000, -31763, -31961))
+    monkeypatch.setattr(shared_desktop.api, "get_window_normal_rect", lambda hwnd: _Rect(100, 50, 1100, 750))
+    monkeypatch.setattr(shared_desktop.api, "get_window_text", lambda hwnd: "Edge")
+    monkeypatch.setattr(shared_desktop.api, "get_process_path", lambda pid: "C:\\Program Files\\Microsoft\\Edge\\msedge.exe")
+    monkeypatch.setattr(shared_desktop.api, "kernel32", shared_desktop.api.kernel32)
+    monkeypatch.setattr(shared_desktop.api.kernel32, "GetCurrentProcessId", lambda: 9999)
+    candidates = manager.list_candidates()
+    edge = next(c for c in candidates if c["window_id"] == "win-309")
+    assert edge["minimized"] is True
+    assert edge["cloaked"] is True
+    assert edge["rect"]["width"] == 1000 and edge["rect"]["height"] == 700
+
+
+def test_vdd_prefer_moves_window_on_approval_and_restores_on_release(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    display = {
+        "device": "\\\\.\\DISPLAY2",
+        "rect": {"left": 1920, "top": 0, "right": 3840, "bottom": 1080, "width": 1920, "height": 1080},
+        "work_rect": {"left": 1920, "top": 0, "right": 3840, "bottom": 1080, "width": 1920, "height": 1080},
+        "primary": False,
+        "dpi": 96,
+        "safe": True,
+        "is_virtual": True,
+    }
+    moved = {"value": False}
+    saved_state = {"hwnd": 555, "pid": 4242, "monitor_device": "\\\\.\\DISPLAY1", "placement": {"showCmd": 1}, "rect": {"left": 10, "top": 20, "right": 130, "bottom": 100, "width": 120, "height": 80}}
+
+    monkeypatch.setattr(shared_desktop, "_window_occluded", lambda hwnd: False)
+    monkeypatch.setattr(shared_desktop, "_same_pid_top_windows", lambda pid: set())
+    monkeypatch.setattr(shared_desktop, "probe_virtual_display", lambda settings=None: {"available": True, "selected": display, "candidates": [display], "monitors": [], "reason": ""})
+    monkeypatch.setattr(shared_desktop, "save_window_state", lambda hwnd: saved_state)
+    monkeypatch.setattr(shared_desktop, "move_window_to_display", lambda hwnd, disp, **kw: (moved.update(value=True) or {"ok": True, "saved": saved_state, "target_placement": {}, "result_rect": {}}))
+    monkeypatch.setattr(shared_desktop, "restore_window", lambda hwnd, saved, **kw: {"restored": True, "reason": "", "result_rect": saved_state["rect"]})
+
+    class _FakeWgc:
+        def __init__(self, *a, **k):
+            raise RuntimeError("no wgc in unit test")
+
+    import windows_mcp_isolated.runtime.wgc_capture as wgc_mod
+
+    monkeypatch.setattr(wgc_mod, "WgcSession", _FakeWgc)
+    monkeypatch.setattr(shared_desktop.api, "is_window", lambda hwnd: True)
+    monkeypatch.setattr(shared_desktop.api, "is_window_visible", lambda hwnd: True)
+    monkeypatch.setattr(shared_desktop.api, "is_window_cloaked", lambda hwnd: False)
+    monkeypatch.setattr(shared_desktop.api, "is_iconic", lambda hwnd: False)
+    monkeypatch.setattr(shared_desktop.api, "get_window_pid", lambda hwnd: 4242)
+    monkeypatch.setattr(shared_desktop.api, "get_class_name", lambda hwnd: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(shared_desktop.api, "get_window_text", lambda hwnd: "Shared Test")
+    monkeypatch.setattr(shared_desktop.api, "get_window_rect", lambda hwnd: _Rect(1920, 0, 3840, 1080) if moved["value"] else _Rect(10, 20, 130, 100))
+    monkeypatch.setattr(shared_desktop.api, "get_last_input_age_ms", lambda: 0)
+    monkeypatch.setattr(shared_desktop.api, "get_foreground_window", lambda: 0)
+    monkeypatch.setattr(shared_desktop.api, "enum_windows", lambda: [555])
+    monkeypatch.setattr(shared_desktop, "snapshot_topology", lambda settings=None: [])
+
+    settings = Settings(vdd_mode="prefer", runtime_dir=tmp_path, shared_consent_countdown_seconds=5.0)
+    manager = SharedDesktopManager(settings)
+    manager._candidates = {"win-22b": {"window_id": "win-22b", "hwnd": 555, "pid": 4242, "exe": "msedge.exe", "title": "Shared Test", "class_name": "Chrome_WidgetWin_1", "rect": {"left": 10, "top": 20, "right": 130, "bottom": 100, "width": 120, "height": 80}, "minimized": False, "cloaked": False}}
+    requested = manager.request_share("win-22b", "vdd test", "observe", "auto")
+    assert requested["status"] == "pending_user_approval"
+    assert requested["request"]["placement"] == "virtual"
+    approved = manager.approve_share(requested["request"]["id"])
+    assert approved["status"] == "approved"
+    session = approved["session"]
+    assert session["placement"] == "virtual"
+    assert session["capture_backend"] == "printwindow"
+    assert session["rect"]["left"] == 1920
+    assert moved["value"] is True
+    journal_path = tmp_path / "vdd-journal.json"
+    assert journal_path.exists()
+    entries = json.loads(journal_path.read_text(encoding="utf-8"))
+    assert entries and entries[0]["share_id"] == session["share_id"] and entries[0]["phase"] == "placed"
+
+    released = manager.release_share(session["share_id"])
+    assert released["status"] == "released"
+    assert released["restored"] is True
+    assert not journal_path.exists()
+
+
+def test_vdd_off_rejects_explicit_virtual_placement(monkeypatch: pytest.MonkeyPatch) -> None:
+    from windows_mcp_isolated.errors import VDD_UNAVAILABLE, WMISError
+
+    manager, _ = _make_manager(monkeypatch, [(1, 2, 3)])
+    monkeypatch.setattr(manager, "_candidate", lambda wid: {"hwnd": 555, "pid": 4242, "exe": "msedge.exe", "title": "T", "class_name": "Chrome_WidgetWin_1", "rect": {}})
+    with pytest.raises(WMISError) as excinfo:
+        manager.request_share("win-1", "", "observe", "virtual")
+    assert excinfo.value.code == VDD_UNAVAILABLE

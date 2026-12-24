@@ -99,6 +99,13 @@ class Settings:
     # Shared real-desktop windows: any physical input within this window makes AI yield.
     shared_yield_idle_ms: int = 500
     shared_uia_timeout: float = 8.0
+    # Optional virtual-display (IddCx/MttVDD) mode for shared real-desktop windows.
+    # off: existing PrintWindow path only; prefer: use a detected virtual display when
+    # the user approves moving the window; require: fail loudly unless VDD is usable.
+    vdd_mode: str = "off"
+    vdd_display_device: str = ""
+    vdd_display_width: int = 1920
+    vdd_display_height: int = 1080
     runtime_dir: Path = Path(".runtime")
     log_level: str = "INFO"
 
@@ -126,6 +133,12 @@ class Settings:
         monitor = monitor_raw not in {"0", "false", "no", "off", "none", "disabled"}
         consent_seconds = max(0.05, _env_float("WMIS_CONTROL_CONSENT_SECONDS", 10.0))
         shared_consent_seconds = max(0.05, _env_float("WMIS_SHARED_CONSENT_SECONDS", 10.0))
+        vdd_mode = os.getenv("WMIS_VDD_MODE", "off").strip().lower()
+        if vdd_mode not in {"off", "prefer", "require"}:
+            logging.getLogger(__name__).warning("Invalid WMIS_VDD_MODE=%r, using off", vdd_mode)
+            vdd_mode = "off"
+        vdd_width = max(320, _env_int("WMIS_VDD_WIDTH", 1920))
+        vdd_height = max(240, _env_int("WMIS_VDD_HEIGHT", 1080))
         return cls(
             transport=os.getenv("WMIS_TRANSPORT", "stdio").strip().lower(),
             host=os.getenv("WMIS_HOST", "127.0.0.1").strip(),
@@ -153,6 +166,10 @@ class Settings:
             browser_cdp=cdp,
             shared_yield_idle_ms=max(0, _env_int("WMIS_SHARED_YIELD_IDLE_MS", 500)),
             shared_uia_timeout=max(1.0, _env_float("WMIS_SHARED_UIA_TIMEOUT", 8.0)),
+            vdd_mode=vdd_mode,
+            vdd_display_device=os.getenv("WMIS_VDD_DISPLAY_DEVICE", "").strip(),
+            vdd_display_width=vdd_width,
+            vdd_display_height=vdd_height,
             runtime_dir=runtime_dir,
             log_level=os.getenv("WMIS_LOG_LEVEL", "INFO").strip().upper(),
         )

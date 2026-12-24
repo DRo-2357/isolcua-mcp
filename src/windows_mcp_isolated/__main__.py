@@ -131,9 +131,22 @@ def doctor(probe: bool) -> None:
             "screenshot_scale": settings.screenshot_scale,
             "max_image_size": list(settings.max_image_size),
             "browser_cdp": settings.browser_cdp,
+            "vdd_mode": settings.vdd_mode,
             "runtime_dir": str(settings.runtime_dir),
         },
     }
+    try:
+        from windows_mcp_isolated.controller.virtual_display import probe_virtual_display
+
+        base["vdd"] = probe_virtual_display(settings)
+    except Exception as exc:  # noqa: BLE001
+        base["vdd"] = {"available": False, "reason": f"probe_failed: {exc}"}
+    try:
+        from windows_mcp_isolated.runtime.wgc_capture import probe_wgc
+
+        base["wgc"] = probe_wgc()
+    except Exception as exc:  # noqa: BLE001
+        base["wgc"] = {"available": False, "error": str(exc)}
     if not probe:
         click.echo(json.dumps({**base, "probe": "not run (pass --probe)"}, ensure_ascii=False, indent=2))
         return

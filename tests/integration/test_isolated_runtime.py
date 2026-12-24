@@ -380,6 +380,11 @@ def _ws_wait_thin_overlay(ws, browser_hwnd: int, timeout: float = 4.0) -> list[d
     raise AssertionError(f"thin Chromium overlay (link status bubble) did not appear, last={last}")
 
 
+def _fit_preview(vw: int, vh: int, box_w: int, box_h: int) -> tuple[int, int]:
+    scale = min(1.0, box_w / float(vw), box_h / float(vh))
+    return max(1, int(round(vw * scale))), max(1, int(round(vh * scale)))
+
+
 def test_preview_on_demand_fps_fullscreen_and_controls(tmp_path: Path) -> None:
     settings = _fast_settings(
         preview=True,
@@ -400,6 +405,9 @@ def test_preview_on_demand_fps_fullscreen_and_controls(tmp_path: Path) -> None:
         assert preview.token not in json.dumps(session.status())
         session.start()
         _grant_ai_control(session)
+        info = session.request("session.info", {}, timeout=5)
+        vw, vh = int(info["virtual_screen"]["width"]), int(info["virtual_screen"]["height"])
+        expected_preview = _fit_preview(vw, vh, 640, 1080)
         session.request(
             "app.launch",
             {
@@ -466,8 +474,8 @@ def test_preview_on_demand_fps_fullscreen_and_controls(tmp_path: Path) -> None:
         assert frame_metas, "expected frame_meta messages"
         meta = frame_metas[-1]["meta"]
         assert meta["fullscreen"] is True
-        assert meta["capture_width"] == 2560 and meta["capture_height"] == 1600
-        assert meta["width"] == 640 and meta["height"] == 400
+        assert meta["capture_width"] == vw and meta["capture_height"] == vh
+        assert (meta["width"], meta["height"]) == expected_preview
         assert meta["failed_windows"] == []
         assert any(w.get("title") == "WMIS Preview Fixture" for w in meta["windows"])
         status_live = preview._status_payload()["preview"]
@@ -541,6 +549,10 @@ def test_preview_default_1080p_resolution_switch_and_ai_pointer(tmp_path: Path) 
     try:
         session.start()
         _grant_ai_control(session)
+        info = session.request("session.info", {}, timeout=5)
+        vw, vh = int(info["virtual_screen"]["width"]), int(info["virtual_screen"]["height"])
+        expected_1080 = _fit_preview(vw, vh, 1920, 1080)
+        expected_720 = _fit_preview(vw, vh, 1280, 720)
         session.request(
             "app.launch",
             {
@@ -561,9 +573,9 @@ def test_preview_default_1080p_resolution_switch_and_ai_pointer(tmp_path: Path) 
         )
         ws.send(json.dumps({"type": "viewer", "active": True}))
         meta_1080 = _ws_recv_until(ws, {"frame_meta"}, timeout=6.0)["meta"]
-        assert (meta_1080["width"], meta_1080["height"]) == (1728, 1080)
+        assert (meta_1080["width"], meta_1080["height"]) == expected_1080
         assert meta_1080["resolution"] == "1080p"
-        assert meta_1080["capture_width"] == 2560 and meta_1080["capture_height"] == 1600
+        assert meta_1080["capture_width"] == vw and meta_1080["capture_height"] == vh
 
         # AI click records a logical pointer in the frame metadata (screen coordinates).
         snap = session.request("uia.snapshot", {"include_tree": True, "max_nodes": 400, "timeout_ms": 8000}, timeout=12)
@@ -594,12 +606,12 @@ def test_preview_default_1080p_resolution_switch_and_ai_pointer(tmp_path: Path) 
         while time.monotonic() < deadline:
             message = _ws_recv_until(ws, {"frame_meta"}, timeout=max(0.2, deadline - time.monotonic()))
             candidate = message.get("meta") or {}
-            if candidate.get("width") == 1152 and candidate.get("height") == 720:
+            if (candidate.get("width"), candidate.get("height")) == expected_720:
                 meta_720 = candidate
                 break
         assert meta_720 is not None, "720p resolution switch did not reach the frame stream"
         assert meta_720["resolution"] == "720p"
-        assert meta_720["capture_width"] == 2560 and meta_720["capture_height"] == 1600
+        assert meta_720["capture_width"] == vw and meta_720["capture_height"] == vh
     finally:
         if ws is not None:
             ws.close()
@@ -845,6 +857,7 @@ def test_browser_cdp_preview_fps_and_takeover_input(tmp_path: Path) -> None:
         info = session.request("session.info", {}, timeout=5)
         vs = info["virtual_screen"]
         vx, vy, vw, vh = vs["x"], vs["y"], vs["width"], vs["height"]
+        expected_full = _fit_preview(vw, vh, 640, 1080)
         ws = ws_connect(
             f"ws://127.0.0.1:{preview.port}/ws?token={preview.token}",
             proxy=None,
@@ -901,7 +914,7 @@ def test_browser_cdp_preview_fps_and_takeover_input(tmp_path: Path) -> None:
         assert max(gaps) <= 2.0, f"Edge preview render gap too large: {max(gaps):.2f}s"
         assert frame_metas
         meta = frame_metas[-1]["meta"]
-        assert meta["fullscreen"] is True and meta["capture_width"] == 2560 and meta["capture_height"] == 1600
+        assert meta["fullscreen"] is True and meta["capture_width"] == vw and meta["capture_height"] == vh
 
         def norm(point: list[int]) -> tuple[float, float]:
             return round((point[0] - vx) / max(1, vw - 1), 5), round((point[1] - vy) / max(1, vh - 1), 5)
@@ -1013,9 +1026,9 @@ def test_browser_cdp_preview_fps_and_takeover_input(tmp_path: Path) -> None:
         assert updated_meta is not None, "browser window geometry did not refresh after resize"
         assert updated_frame is not None
         assert updated_meta["fullscreen"] is True
-        assert updated_meta["capture_width"] == 2560 and updated_meta["capture_height"] == 1600
+        assert updated_meta["capture_width"] == vw and updated_meta["capture_height"] == vh
         # The whole-screen preview dimensions must stay unchanged after the window resize.
-        assert updated_meta["width"] == 640 and updated_meta["height"] == 400
+        assert (updated_meta["width"], updated_meta["height"]) == expected_full
         # The resized browser window is really painted in the frame (chrome + page from one
         # PrintWindow bitmap), not a flat placeholder.
         frame_image = np.asarray(Image.open(io.BytesIO(updated_frame)).convert("RGB"), dtype=np.uint8)

@@ -1029,14 +1029,19 @@ class MonitorWindow(QMainWindow):
             scope_text = "仅观察" if str(req.get("scope")) != "interact" else "后台输入"
             reason = str(req.get("reason") or "").strip()
             countdown = self._remaining_text(self._shared_pending_deadline)
-            text = f"AI 申请共享窗口：{short}（{scope_text}）"
+            placement = str(req.get("placement") or "keep")
+            virtual = placement == "virtual"
+            text = f"AI 申请共享窗口：{short}（{scope_text}{'，移到虚拟屏' if virtual else ''}）"
             if countdown:
                 text += f" · {countdown} 后自动允许"
             tooltip = f"AI 申请在后台借用真实桌面窗口：{title}（{req.get('exe')}，PID {req.get('pid')}，{scope_text}）"
             if reason:
                 tooltip += f"\n理由：{reason}"
             tooltip += "\n倒计时结束后将自动允许；点击“拒绝共享”可取消。"
-            tooltip += "\n窗口留在你的桌面上；允许后 AI 不激活窗口、不动键鼠，你一碰窗口它就让位。"
+            if virtual:
+                tooltip += "\n允许后会把该窗口临时移到虚拟显示器（离开你的物理屏），释放/收回时自动还原；虚拟显示器不是输入隔离，窗口上的输入仍由 AI 后台通道发送。"
+            else:
+                tooltip += "\n窗口留在你的桌面上；允许后 AI 不激活窗口、不动键鼠，你一碰窗口它就让位。"
             color, tray_color = "#60a5fa", "#3b82f6"
         elif state == "paused":
             text = "虚拟桌面已暂停"
@@ -1077,7 +1082,10 @@ class MonitorWindow(QMainWindow):
         self.source_label.setVisible(has_sources)
         self.source_combo.setVisible(has_sources)
         self.source_combo.setEnabled(has_sources)
-        self.fps_combo.setEnabled(running)
+        # Shared-window previews also honour the FPS cap and resolution presets, so these
+        # controls must work even when the hidden-desktop session is idle.
+        preview_adjustable = running or has_sources
+        self.fps_combo.setEnabled(preview_adjustable)
         self.fps_combo.blockSignals(True)
         fps_idx = self.fps_combo.findData(float(self._fps_cap))
         if fps_idx >= 0:
@@ -1089,7 +1097,7 @@ class MonitorWindow(QMainWindow):
             if fps_idx >= 0:
                 self.fps_combo.setCurrentIndex(fps_idx)
         self.fps_combo.blockSignals(False)
-        self.resolution_combo.setEnabled(running)
+        self.resolution_combo.setEnabled(preview_adjustable)
         self.close_btn.setEnabled(running)
         self.resolution_combo.blockSignals(True)
         idx = self.resolution_combo.findData(self._resolution)
@@ -1101,10 +1109,10 @@ class MonitorWindow(QMainWindow):
         self.window_label.setVisible(has_window)
         for name, action in self._resolution_actions.items():
             action.setChecked(name == self._resolution)
-            action.setEnabled(running)
+            action.setEnabled(preview_adjustable)
         for cap, action in self._fps_actions.items():
             action.setChecked(abs(float(cap) - float(self._fps_cap)) < 0.01)
-            action.setEnabled(running)
+            action.setEnabled(preview_adjustable)
         is_desktop = self._source == "desktop"
         self.video.set_control_state(
             user_control=running and self._owner == "user" and is_desktop,
@@ -1128,9 +1136,11 @@ class MonitorWindow(QMainWindow):
         if reason:
             state_text += f"（{reason}）"
         extra = ""
+        if str(session.get("placement")) == "virtual":
+            extra += " · 虚拟显示器"
         latest = self._latest_frames.get(self._source_to_key(self._source))
         if latest is not None and bool(latest[0].get("occluded")):
-            extra = " · 被其他窗口遮挡"
+            extra += " · 被其他窗口遮挡"
         self.source_combo.setToolTip(f"共享 {self._source}：{title} · {scope} · {state_text}{extra}（只读观察）")
 
     def _update_tray_menu(self) -> None:

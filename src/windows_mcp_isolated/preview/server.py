@@ -209,6 +209,19 @@ class PreviewServer:
             "deny_share": _share_action(lambda: self.session.shared.deny_share(payload.get("request_id"))),
             "revoke_share": _share_action(lambda: self.session.shared.revoke_share(payload.get("share_id") or None)),
             "resume_share": _share_action(lambda: self.session.shared.resume_share(payload.get("share_id") or None)),
+            # Request only (does not approve): lets local automation ask the user for a share;
+            # approval stays with the user / consent countdown.
+            "request_share": _share_action(
+                lambda: self.session.shared.request_share(
+                    str(payload.get("window_id") or ""),
+                    str(payload.get("reason") or ""),
+                    str(payload.get("scope") or "observe"),
+                    str(payload.get("placement") or "auto"),
+                )
+            ),
+            "shared_click": _share_action(lambda: self._shared_click(payload)),
+            "shared_type": _share_action(lambda: self._shared_type(payload)),
+            "shared_scroll": _share_action(lambda: self._shared_scroll(payload)),
         }
         handler = actions.get(action)
         if handler is None:
@@ -220,6 +233,50 @@ class PreviewServer:
             message = str(exc)
             code = getattr(exc, "code", "ERROR")
             return JSONResponse({"ok": False, "error": message, "code": code}, status_code=409)
+
+    def _shared_id(self, payload: dict[str, Any]) -> str:
+        sid = str(payload.get("share_id") or "")
+        if sid:
+            return sid
+        sessions = self.session.shared.active_sessions()
+        if not sessions:
+            raise RuntimeError("No active shared window session.")
+        return sessions[0].share_id
+
+    def _shared_click(self, payload: dict[str, Any]) -> Any:
+        mgr = self.session.shared
+        sid = self._shared_id(payload)
+        if payload.get("label") is not None:
+            entry = mgr.resolve_label(sid, int(payload["label"]))
+            x, y = int(entry["x"]), int(entry["y"])
+        else:
+            x, y = int(payload["x"]), int(payload["y"])
+        return mgr.click(sid, x, y, button=str(payload.get("button") or "left"), clicks=int(payload.get("clicks") or 1))
+
+    def _shared_type(self, payload: dict[str, Any]) -> Any:
+        mgr = self.session.shared
+        sid = self._shared_id(payload)
+        if payload.get("label") is not None:
+            entry = mgr.resolve_label(sid, int(payload["label"]))
+            x, y = int(entry["x"]), int(entry["y"])
+        else:
+            x, y = int(payload["x"]), int(payload["y"])
+        return mgr.type_text(
+            sid, x, y, str(payload.get("text") or ""),
+            clear=bool(payload.get("clear", False)),
+            caret_position=str(payload.get("caret_position") or "idle"),
+            press_enter=bool(payload.get("press_enter", False)),
+        )
+
+    def _shared_scroll(self, payload: dict[str, Any]) -> Any:
+        mgr = self.session.shared
+        sid = self._shared_id(payload)
+        if payload.get("label") is not None:
+            entry = mgr.resolve_label(sid, int(payload["label"]))
+            x, y = int(entry["x"]), int(entry["y"])
+        else:
+            x, y = int(payload["x"]), int(payload["y"])
+        return mgr.scroll(sid, x, y, horizontal=bool(payload.get("horizontal", False)), delta=int(payload.get("delta", -120)))
 
     # ------------------------------------------------------------------
     # WebSocket
@@ -433,12 +490,20 @@ class PreviewServer:
             return
         state = str(status.get("state") or "")
         sid = status.get("session_id")
+        shared = status.get("shared") or {}
+        has_shared_activity = bool(shared.get("pending_request")) or bool(shared.get("sessions"))
         if state in {"idle", "stopped", "failed", "stopping"}:
-            with self._monitor_lock:
-                self._monitor_sid = None
-            return
-        if state != "running" or not sid:
-            return
+            if not has_shared_activity:
+                with self._monitor_lock:
+                    self._monitor_sid = None
+                return
+            # Real-desktop sharing can be active while the hidden-desktop session is idle;
+            # keep the single monitor window available so the user can see/approve it.
+            sid = "shared"
+        elif state != "running" or not sid:
+            if not has_shared_activity:
+                return
+            sid = "shared"
         with self._monitor_lock:
             proc = self._monitor_proc
             if self._monitor_sid == sid and proc is not None and proc.poll() is None:

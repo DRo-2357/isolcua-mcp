@@ -29,6 +29,9 @@ def register(mcp: Any) -> None:
             "a window on another virtual desktop (cloaked) remains a valid candidate. "
             "Actions: list (candidate windows; read-only), "
             "start (request a share for window_id; scope='observe' default or 'interact' for background input; "
+            "placement='auto'|'keep'|'virtual' optionally requests moving the window onto a validated non-primary "
+            "virtual display for WGC capture when WMIS_VDD_MODE is prefer/require; requires the signed MttVDD driver "
+            "and user approval, and release/user revoke restores the original placement; "
             "the monitor window is surfaced/focused for the request, and the request is approved automatically "
             "after the consent countdown (default 10s) unless the USER denies it -- AI cannot approve), "
             "status (pending request + active shares and their state), release (AI gives up a share). "
@@ -49,6 +52,7 @@ def register(mcp: Any) -> None:
         share_id: str | None = None,
         reason: str | None = None,
         scope: Literal["observe", "interact"] = "observe",
+        placement: Literal["auto", "keep", "virtual"] = "auto",
     ) -> dict[str, Any]:
         session = get_session()
 
@@ -70,7 +74,7 @@ def register(mcp: Any) -> None:
                 if action == "start":
                     if not window_id:
                         raise ValueError("window_id is required for ShareWindow(action='start')")
-                    return manager.request_share(window_id, reason or "", scope)
+                    return manager.request_share(window_id, reason or "", scope, placement)
                 if action == "status":
                     return {"status": "ok", **manager.status_snapshot()}
                 if action == "release":
@@ -81,5 +85,5 @@ def register(mcp: Any) -> None:
             finally:
                 session.notify_state()
 
-        summary = f"action={action}, window_id={window_id}, share_id={share_id}, scope={scope}"
+        summary = f"action={action}, window_id={window_id}, share_id={share_id}, scope={scope}, placement={placement}"
         return run_action("ShareWindow", summary, _do, session=session)

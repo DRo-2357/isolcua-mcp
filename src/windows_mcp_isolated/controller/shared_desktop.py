@@ -54,10 +54,24 @@ from windows_mcp_isolated.errors import (
     UNSUPPORTED_INTERACTION,
     WINDOW_LOST,
     WINDOW_NOT_FOUND,
+    VDD_UNAVAILABLE,
     WINDOW_NOT_RENDERABLE,
     WINDOW_NOT_SHARED,
     WINDOW_YIELDED,
     WMISError,
+)
+from windows_mcp_isolated.controller.virtual_display import (
+    VddJournal,
+    journal_path,
+    probe_virtual_display,
+    topology_matches,
+    snapshot_topology,
+)
+from windows_mcp_isolated.controller.window_mover import (
+    WindowMoveError,
+    move_window_to_display,
+    restore_window,
+    save_window_state,
 )
 from windows_mcp_isolated.runtime import desktop_api as api
 from windows_mcp_isolated.runtime.uia import CONTROL_TYPE_NAMES, INTERACTIVE_TYPES
@@ -99,6 +113,13 @@ class SharedSession:
     rect: dict[str, int] | None = None
     labels: dict[int, dict[str, Any]] = field(default_factory=dict)
     uia_interactive: int | None = None
+    # Placement/back-end state for the optional virtual-display mode.
+    placement: str = "physical"  # physical | virtual
+    original_placement: dict[str, Any] | None = None
+    vdd_display: dict[str, Any] | None = None
+    vdd_restore_status: str = ""
+    capture_backend: str = "printwindow"
+    wgc_session: Any = field(default=None, repr=False, compare=False)
     # Visible top-level windows of the same PID acknowledged at approval / last
     # Snapshot. A new one after an action means the app reacted by opening a window.
     top_windows: set[int] = field(default_factory=set)
@@ -131,6 +152,9 @@ class SharedSession:
             "created_at": self.created_at,
             "last_action_at": self.last_action_at,
             "uia_interactive": self.uia_interactive,
+            "placement": self.placement,
+            "capture_backend": self.capture_backend,
+            "vdd_restore_status": self.vdd_restore_status,
         }
 
 
@@ -451,6 +475,45 @@ class SharedDesktopManager:
         self._share_counter = 0
         self._uia: _UiaWorker | None = None
         self._on_event = on_event
+        self._vdd_journal: VddJournal | None = None
+        if self.settings.vdd_mode != "off":
+            self._vdd_journal = VddJournal(journal_path(self.settings))
+            try:
+                self._reconcile_vdd_journal()
+            except Exception:
+                pass
+
+    def _journal(self) -> VddJournal:
+        with self._lock:
+            if self._vdd_journal is None:
+                self._vdd_journal = VddJournal(journal_path(self.settings))
+            return self._vdd_journal
+
+    def _reconcile_vdd_journal(self) -> None:
+        journal = self._vdd_journal
+        if journal is None:
+            return
+        entries = journal.load()
+        for entry in entries:
+            share_id = str(entry.get("share_id") or "")
+            saved = entry.get("saved")
+            hwnd = int(entry.get("hwnd") or 0)
+            if not share_id or not saved or not hwnd:
+                journal.remove(share_id)
+                continue
+            result = restore_window(hwnd, saved)
+            if result.get("restored"):
+                journal.remove(share_id)
+                self._emit_event(
+                    "vdd_reconcile",
+                    {"share_id": share_id, "restored": True, "result_summary": "restored window from previous virtual-display move"},
+                )
+            else:
+                journal.upsert({**entry, "reconcile_failure": result.get("reason", "restore_failed")})
+                self._emit_event(
+                    "vdd_reconcile",
+                    {"share_id": share_id, "restored": False, "reason": result.get("reason", "restore_failed")},
+                )
 
     def _emit_event(self, kind: str, payload: dict[str, Any]) -> None:
         callback = self._on_event
@@ -504,7 +567,11 @@ class SharedDesktopManager:
                 cls = api.get_class_name(hwnd)
                 if cls in EXCLUDED_CANDIDATE_CLASSES:
                     continue
-                rect = api.get_window_rect(hwnd)
+                minimized = api.is_iconic(hwnd)
+                # Minimized windows live at the iconic (-32000) coordinates; use their
+                # saved normal rect so a minimized browser (including one on another
+                # virtual desktop) is still selectable as a share candidate.
+                rect = api.get_window_normal_rect(hwnd) if minimized else api.get_window_rect(hwnd)
                 if rect.width() < 40 or rect.height() < 40:
                     continue
                 title = api.get_window_text(hwnd)
@@ -521,7 +588,7 @@ class SharedDesktopManager:
                     "title": title,
                     "class_name": cls,
                     "rect": rect.to_dict(),
-                    "minimized": api.is_iconic(hwnd),
+                    "minimized": minimized,
                     "cloaked": cloaked,
                 }
                 items.append(entry)
@@ -553,10 +620,42 @@ class SharedDesktopManager:
     # ------------------------------------------------------------------
     # Requests / user approval
     # ------------------------------------------------------------------
-    def request_share(self, window_id: str, reason: str = "", scope: str = "observe") -> dict[str, Any]:
+    def request_share(
+        self,
+        window_id: str,
+        reason: str = "",
+        scope: str = "observe",
+        placement: str = "auto",
+    ) -> dict[str, Any]:
         scope = (scope or "observe").strip().lower()
         if scope not in {"observe", "interact"}:
             raise ValueError("scope must be 'observe' or 'interact'")
+        placement_raw = (placement or "auto").strip().lower()
+        if placement_raw not in {"auto", "keep", "virtual"}:
+            raise ValueError("placement must be 'auto', 'keep' or 'virtual'")
+        vdd_mode = str(self.settings.vdd_mode or "off").lower()
+        if placement_raw == "virtual" and vdd_mode == "off":
+            raise WMISError(
+                VDD_UNAVAILABLE,
+                "Virtual display mode is disabled.",
+                hint="Set WMIS_VDD_MODE=prefer (or require) and install/configure the virtual display driver first.",
+            )
+        resolved_placement = "keep"
+        if placement_raw == "virtual":
+            resolved_placement = "virtual"
+        elif placement_raw == "auto" and vdd_mode in {"prefer", "require"}:
+            resolved_placement = "virtual"
+        if resolved_placement == "virtual":
+            probe = probe_virtual_display(self.settings)
+            if not probe.get("available"):
+                if vdd_mode == "require" or placement_raw == "virtual":
+                    raise WMISError(
+                        VDD_UNAVAILABLE,
+                        f"No safe virtual display is available ({probe.get('reason') or 'unavailable'}).",
+                        details=probe,
+                        hint="Install the signed Virtual-Display-Driver (MttVDD), configure one non-primary extended virtual monitor, and keep it non-overlapping with physical displays.",
+                    )
+                resolved_placement = "keep"
         cand = self._candidate(window_id)
         countdown = max(0.0, float(self.settings.shared_consent_countdown_seconds))
         with self._lock:
@@ -575,6 +674,7 @@ class SharedDesktopManager:
                 "title": cand["title"],
                 "class_name": cand["class_name"],
                 "scope": scope,
+                "placement": resolved_placement,
                 "reason": str(reason or ""),
                 "created_at": now_wall,
                 "expires_mono": now_mono + countdown,
@@ -633,37 +733,191 @@ class SharedDesktopManager:
         if pending is not None:
             self._complete_auto_grant(pending)
 
+    # ------------------------------------------------------------------
+    # Virtual display placement / WGC session helpers
+    # ------------------------------------------------------------------
+    def _start_wgc(self, session: SharedSession) -> None:
+        if session.wgc_session is not None:
+            session.capture_backend = "wgc"
+            return
+        try:
+            from windows_mcp_isolated.runtime.wgc_capture import WgcSession
+
+            fps = max(1.0, float(self.settings.preview_fps))
+            interval_ms = max(33, int(round(1000.0 / fps)))
+            wgc = WgcSession(
+                int(session.hwnd),
+                minimum_update_interval_ms=interval_ms,
+                cursor_capture=False,
+                draw_border=False,
+            )
+            wgc.wait_for_frame(0.6)
+            session.wgc_session = wgc
+            session.capture_backend = "wgc" if wgc.latest_frame() is not None and not wgc.closed else "printwindow"
+        except Exception as exc:  # noqa: BLE001
+            session.wgc_session = None
+            session.capture_backend = "printwindow"
+            self._emit_event(
+                "vdd_wgc_failed",
+                {"share_id": session.share_id, "hwnd": session.hwnd, "error": str(exc), "result_summary": "WGC unavailable; falling back to PrintWindow"},
+            )
+
+    def _close_wgc(self, session: SharedSession) -> None:
+        wgc = session.wgc_session
+        session.wgc_session = None
+        if wgc is not None:
+            try:
+                wgc.close()
+            except Exception:
+                pass
+
+    def _apply_virtual_placement(self, session: SharedSession) -> None:
+        hwnd = int(session.hwnd)
+        probe = probe_virtual_display(self.settings)
+        display = probe.get("selected")
+        if not display or not display.get("safe"):
+            raise WMISError(
+                VDD_UNAVAILABLE,
+                f"No safe virtual display is available ({probe.get('reason') or 'unavailable'}).",
+                details=probe,
+                hint="Install the signed Virtual-Display-Driver (MttVDD), configure one non-primary extended virtual monitor, and keep it non-overlapping with physical displays.",
+            )
+        if api.is_iconic(hwnd):
+            raise WMISError(WINDOW_NOT_RENDERABLE, "The shared window is minimized and cannot be moved to a virtual display.")
+        if api.is_window_cloaked(hwnd):
+            raise WMISError(
+                VDD_UNAVAILABLE,
+                "The shared window is on another Windows virtual desktop (cloaked); move it to the current desktop before using the virtual-display mode.",
+                details={"reason": "window_cloaked_other_virtual_desktop", "display": display},
+            )
+        topology_before = snapshot_topology(self.settings)
+        try:
+            saved = save_window_state(hwnd)
+        except Exception as exc:  # noqa: BLE001
+            raise WMISError(VDD_UNAVAILABLE, f"Could not read the window placement: {exc}") from exc
+        journal = self._journal()
+        entry = {
+            "share_id": session.share_id,
+            "hwnd": hwnd,
+            "pid": int(session.pid),
+            "class_name": session.class_name,
+            "display": display,
+            "saved": saved,
+            "topology_before": topology_before,
+            "phase": "moving",
+            "moved_at": time.time(),
+        }
+        journal.upsert(entry)
+        try:
+            moved = move_window_to_display(hwnd, display)
+        except WindowMoveError as exc:
+            journal.remove(session.share_id)
+            raise WMISError(
+                VDD_UNAVAILABLE,
+                str(exc),
+                details={"reason": exc.reason, "result": exc.result},
+                hint="The shared window was not moved; its original placement is kept.",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            restore_window(hwnd, saved)
+            journal.remove(session.share_id)
+            raise WMISError(VDD_UNAVAILABLE, f"Failed to move the shared window to the virtual display: {exc}") from exc
+        saved_final = moved.get("saved") or saved
+        session.placement = "virtual"
+        session.original_placement = saved_final
+        session.vdd_display = display
+        session.rect = _rect_dict(hwnd)
+        session.top_windows = _same_pid_top_windows(session.pid)
+        entry.update({"saved": saved_final, "phase": "placed", "placed_rect": session.rect})
+        journal.upsert(entry)
+        self._start_wgc(session)
+
+    def _restore_session_window(self, session: SharedSession) -> dict[str, Any]:
+        self._close_wgc(session)
+        if session.placement != "virtual":
+            return {"restored": True, "reason": "not_moved", "expected": False}
+        saved = session.original_placement
+        if not saved:
+            session.vdd_restore_status = "failed:placement_missing"
+            return {"restored": False, "reason": "placement_missing", "expected": True}
+        result = restore_window(int(session.hwnd), saved)
+        restored = bool(result.get("restored"))
+        session.vdd_restore_status = "restored" if restored else f"failed:{result.get('reason') or 'restore_failed'}"
+        journal = self._journal()
+        if restored:
+            journal.remove(session.share_id)
+            session.placement = "physical"
+        else:
+            journal.upsert(
+                {
+                    "share_id": session.share_id,
+                    "hwnd": int(session.hwnd),
+                    "pid": int(session.pid),
+                    "class_name": session.class_name,
+                    "display": session.vdd_display or {},
+                    "saved": saved,
+                    "phase": "restore_failed",
+                    "restore_failure": session.vdd_restore_status,
+                }
+            )
+        return {
+            "restored": restored,
+            "reason": result.get("reason", ""),
+            "expected": True,
+            "result_rect": result.get("result_rect", {}),
+            "restore_status": session.vdd_restore_status,
+        }
+
     def _grant_request(self, pending: dict[str, Any]) -> dict[str, Any]:
         hwnd = int(pending["hwnd"])
         if not api.is_window(hwnd):
             raise WMISError(WINDOW_LOST, "The requested window no longer exists.")
+        created_new = False
         with self._lock:
             # Upgrade an existing session on the same window instead of duplicating it.
-            for session in self._sessions.values():
-                if session.hwnd == hwnd:
-                    if pending["scope"] == "interact":
-                        session.scope = "interact"
-                    session.state = "active"
-                    session.state_reason = ""
-                    session.rect = _rect_dict(hwnd)
-                    session.top_windows = _same_pid_top_windows(session.pid)
-                    return {"status": "approved", "session": session.public()}
-            self._share_counter += 1
-            share_id = f"s{self._share_counter}"
-            session = SharedSession(
-                share_id=share_id,
-                window_id=str(pending["window_id"]),
-                hwnd=hwnd,
-                pid=int(pending["pid"]),
-                exe=str(pending["exe"]),
-                class_name=str(pending["class_name"]),
-                title=str(pending["title"]),
-                scope=str(pending["scope"]),
-                rect=_rect_dict(hwnd),
-                top_windows=_same_pid_top_windows(int(pending["pid"])),
-            )
-            self._sessions[share_id] = session
-            return {"status": "approved", "session": session.public()}
+            session = next((s for s in self._sessions.values() if s.hwnd == hwnd), None)
+            if session is not None:
+                if pending["scope"] == "interact":
+                    session.scope = "interact"
+                session.state = "active"
+                session.state_reason = ""
+                session.rect = _rect_dict(hwnd)
+                session.top_windows = _same_pid_top_windows(session.pid)
+            else:
+                self._share_counter += 1
+                share_id = f"s{self._share_counter}"
+                session = SharedSession(
+                    share_id=share_id,
+                    window_id=str(pending["window_id"]),
+                    hwnd=hwnd,
+                    pid=int(pending["pid"]),
+                    exe=str(pending["exe"]),
+                    class_name=str(pending["class_name"]),
+                    title=str(pending["title"]),
+                    scope=str(pending["scope"]),
+                    rect=_rect_dict(hwnd),
+                    top_windows=_same_pid_top_windows(int(pending["pid"])),
+                )
+                self._sessions[share_id] = session
+                created_new = True
+        placement = str(pending.get("placement") or "keep")
+        if placement == "virtual" and session.placement != "virtual":
+            try:
+                self._apply_virtual_placement(session)
+            except Exception:
+                if created_new:
+                    with self._lock:
+                        self._sessions.pop(session.share_id, None)
+                raise
+        elif session.placement == "virtual" and session.wgc_session is None:
+            self._start_wgc(session)
+        with self._lock:
+            session.state = "active"
+            session.state_reason = ""
+            session.rect = _rect_dict(hwnd)
+            session.top_windows = _same_pid_top_windows(session.pid)
+            public = session.public()
+        return {"status": "approved", "session": public}
 
     def _complete_auto_grant(self, pending: dict[str, Any]) -> None:
         try:
@@ -722,7 +976,14 @@ class SharedDesktopManager:
             session = self._sessions.pop(str(share_id), None)
         if session is None:
             raise WMISError(WINDOW_NOT_SHARED, f"No active share session {share_id!r}.")
-        return {"status": "released", "share_id": session.share_id}
+        restored = self._restore_session_window(session)
+        return {
+            "status": "released",
+            "share_id": session.share_id,
+            "restored": restored.get("restored"),
+            "restore_status": session.vdd_restore_status,
+            "restore_reason": restored.get("reason", ""),
+        }
 
     def revoke_share(self, share_id: str | None = None) -> dict[str, Any]:
         """User-initiated recall (monitor / local control API): ends one or all shares."""
@@ -731,10 +992,24 @@ class SharedDesktopManager:
                 session = self._sessions.pop(str(share_id), None)
                 if session is None:
                     raise WMISError(WINDOW_NOT_SHARED, f"No active share session {share_id!r}.")
-                return {"status": "revoked", "share_id": session.share_id}
-            ids = list(self._sessions)
-            self._sessions.clear()
-            return {"status": "revoked", "share_ids": ids}
+                sessions = [session]
+            else:
+                sessions = list(self._sessions.values())
+                self._sessions.clear()
+        results = []
+        for session in sessions:
+            restored = self._restore_session_window(session)
+            results.append(
+                {
+                    "share_id": session.share_id,
+                    "restored": restored.get("restored"),
+                    "restore_status": session.vdd_restore_status,
+                    "restore_reason": restored.get("reason", ""),
+                }
+            )
+        if share_id:
+            return {"status": "revoked", "share_id": sessions[0].share_id, **results[0]}
+        return {"status": "revoked", "share_ids": [s.share_id for s in sessions], "restores": results}
 
     def resume_share(self, share_id: str | None = None) -> dict[str, Any]:
         """User asks AI to continue; live user-priority reasons still win."""
@@ -750,9 +1025,15 @@ class SharedDesktopManager:
 
     def release_all(self) -> None:
         with self._lock:
+            sessions = list(self._sessions.values())
             self._sessions.clear()
             self._pending = None
             self._cancel_pending_timer_locked()
+        for session in sessions:
+            try:
+                self._restore_session_window(session)
+            except Exception:
+                continue
 
     def active_sessions(self) -> list[SharedSession]:
         with self._lock:
@@ -835,7 +1116,10 @@ class SharedDesktopManager:
             except Exception:
                 pass
         age = api.get_last_input_age_ms()
-        if age is not None and age < self.settings.shared_yield_idle_ms:
+        # A window placed on its own virtual display is not on the user's physical
+        # screens, so the user's physical keyboard/mouse activity does not touch it;
+        # explicit Take Back / revoke still ends the share immediately.
+        if session.placement != "virtual" and age is not None and age < self.settings.shared_yield_idle_ms:
             reasons.append("user_input_recent")
         if session.rect is not None:
             try:
@@ -910,12 +1194,16 @@ class SharedDesktopManager:
         for session in sessions:
             self._evaluate(session)
             public_sessions.append(session.public())
-        return {
+        status: dict[str, Any] = {
             "mode": "shared-real-desktop",
             "yield_idle_ms": self.settings.shared_yield_idle_ms,
             "pending_request": pending,
             "sessions": public_sessions,
+            "vdd_mode": self.settings.vdd_mode,
         }
+        if self.settings.vdd_mode != "off":
+            status["vdd"] = probe_virtual_display(self.settings)
+        return status
 
     # ------------------------------------------------------------------
     # Capture (real desktop PrintWindow; read-only)
@@ -942,12 +1230,56 @@ class SharedDesktopManager:
 
         return np.frombuffer(data, dtype=np.uint8).reshape(h, w, 4)[:, :, :3]
 
+    def _capture_source_bgr(
+        self,
+        session: SharedSession,
+        hwnd: int,
+        rect: Any,
+        w: int,
+        h: int,
+    ) -> tuple[Any, Any, str, float | None]:
+        """Return (bgr, image_rect, capture_source, frame_age_s).
+
+        Prefer the share's WGC session when present and healthy; otherwise use the
+        existing top-level PrintWindow capture.  The image rect always describes what
+        image pixel (0, 0) maps to on screen (WGC excludes the invisible DWM borders).
+        """
+        wgc = session.wgc_session
+        if wgc is not None:
+            try:
+                if not wgc.closed and wgc.error is None:
+                    frame = wgc.latest_frame(max_age_s=None)
+                    if frame is not None and frame.width > 0 and frame.height > 0:
+                        try:
+                            ext = api.get_extended_frame_bounds(hwnd)
+                        except Exception:
+                            ext = None
+                        if ext is not None and ext.width() == frame.width and ext.height() == frame.height:
+                            image_rect = ext
+                        else:
+                            dx = max(0, (w - frame.width) // 2)
+                            dy = max(0, (h - frame.height) // 2)
+                            image_rect = api.RECT(rect.left + dx, rect.top + dy, rect.left + dx + frame.width, rect.top + dy + frame.height)
+                        with self._lock:
+                            session.capture_backend = "wgc"
+                        return frame.bgr, image_rect, "wgc", round(max(0.0, time.time() - frame.timestamp), 3)
+                else:
+                    with self._lock:
+                        session.capture_backend = "printwindow"
+            except Exception:
+                pass
+        bgr = self._capture_top_bgr(hwnd, rect, w, h)
+        with self._lock:
+            session.capture_backend = "printwindow"
+        return bgr, rect, "printwindow", None
+
     def _capture(self, session: SharedSession) -> dict[str, Any]:
         hwnd, rect, w, h = self._capture_geometry(session)
         t0 = time.perf_counter()
-        bgr = self._capture_top_bgr(hwnd, rect, w, h)
+        bgr, image_rect, capture_source, frame_age_s = self._capture_source_bgr(session, hwnd, rect, w, h)
         if bgr is None:
             raise WMISError(CAPTURE_UNAVAILABLE, "PrintWindow could not capture the shared window.")
+        meta_w, meta_h = int(bgr.shape[1]), int(bgr.shape[0])
         try:
             import cv2
 
@@ -963,6 +1295,8 @@ class SharedDesktopManager:
             if title:
                 session.title = title
             title = session.title
+            placement = session.placement
+            display_device = str((session.vdd_display or {}).get("device", "")) if session.vdd_display else ""
         meta = {
             "source": "shared",
             "share_id": session.share_id,
@@ -970,16 +1304,22 @@ class SharedDesktopManager:
             "title": title,
             "exe": session.exe,
             "pid": session.pid,
-            "rect": rect.to_dict(),
-            "origin_x": rect.left,
-            "origin_y": rect.top,
-            "width": w,
-            "height": h,
-            "capture_width": w,
-            "capture_height": h,
+            "rect": image_rect.to_dict(),
+            "origin_x": int(image_rect.left),
+            "origin_y": int(image_rect.top),
+            "width": meta_w,
+            "height": meta_h,
+            "capture_width": meta_w,
+            "capture_height": meta_h,
             "scale": 1.0,
             "uniform": bool(std < 1.0),
             "occluded": _window_occluded(hwnd),
+            "capture_source": capture_source,
+            "capture_backend": capture_source,
+            "placement": placement,
+            "virtual_display": placement == "virtual",
+            "display_device": display_device,
+            "frame_age_ms": None if frame_age_s is None else round(frame_age_s * 1000, 1),
             "capture_ms": round((time.perf_counter() - t0) * 1000, 1),
             "captured_at": time.time(),
             "windows": [],
@@ -1000,17 +1340,18 @@ class SharedDesktopManager:
         try:
             import cv2
 
-            bgr = self._capture_top_bgr(hwnd, rect, w, h)
+            bgr, image_rect, capture_source, frame_age_s = self._capture_source_bgr(session, hwnd, rect, w, h)
             if bgr is None:
                 raise RuntimeError("PrintWindow could not capture the shared window")
-            box_w = int(max_width) if max_width else w
-            box_h = int(max_height) if max_height else h
+            meta_w, meta_h = int(bgr.shape[1]), int(bgr.shape[0])
+            box_w = int(max_width) if max_width else meta_w
+            box_h = int(max_height) if max_height else meta_h
             box_w = max(1, box_w)
             box_h = max(1, box_h)
-            scale = min(box_w / float(w), box_h / float(h), 1.0)
-            pw = max(1, int(round(w * scale)))
-            ph = max(1, int(round(h * scale)))
-            if (pw, ph) != (w, h):
+            scale = min(box_w / float(meta_w), box_h / float(meta_h), 1.0)
+            pw = max(1, int(round(meta_w * scale)))
+            ph = max(1, int(round(meta_h * scale)))
+            if (pw, ph) != (meta_w, meta_h):
                 bgr = cv2.resize(bgr, (pw, ph), interpolation=cv2.INTER_AREA)
         except WMISError:
             raise
@@ -1025,6 +1366,8 @@ class SharedDesktopManager:
             state = session.state
             state_reason = session.state_reason
             pointer = dict(session.pointer)
+            placement = session.placement
+            display_device = str((session.vdd_display or {}).get("device", "")) if session.vdd_display else ""
         preview_meta = {
             "source": "shared",
             "share_id": session.share_id,
@@ -1035,19 +1378,25 @@ class SharedDesktopManager:
             "scope": scope,
             "state": state,
             "state_reason": state_reason,
-            "rect": rect.to_dict(),
-            "origin_x": rect.left,
-            "origin_y": rect.top,
-            "width": w,
-            "height": h,
-            "capture_width": w,
-            "capture_height": h,
+            "rect": image_rect.to_dict(),
+            "origin_x": int(image_rect.left),
+            "origin_y": int(image_rect.top),
+            "width": meta_w,
+            "height": meta_h,
+            "capture_width": meta_w,
+            "capture_height": meta_h,
             "preview_width": pw,
             "preview_height": ph,
-            "scale": round(pw / float(w), 5),
+            "scale": round(pw / float(meta_w), 5),
             "fullscreen": False,
             "pointer": pointer,
             "occluded": bool(_window_occluded(hwnd)),
+            "capture_source": capture_source,
+            "capture_backend": capture_source,
+            "placement": placement,
+            "virtual_display": placement == "virtual",
+            "display_device": display_device,
+            "frame_age_ms": None if frame_age_s is None else round(frame_age_s * 1000, 1),
             "captured_at": time.time(),
             "windows": [],
             "degraded_windows": [],
@@ -1098,6 +1447,11 @@ class SharedDesktopManager:
                 + (f" [{session.state_reason}]" if session.state_reason else ""),
                 f"Screenshot Size: {meta['width']}x{meta['height']}  Origin: ({meta['origin_x']},{meta['origin_y']}) — image pixel (0, 0) is screen coordinate ({meta['origin_x']},{meta['origin_y']}).",
                 f"Rect: {meta['rect']}",
+                *(
+                    [f"Virtual display: {meta.get('display_device', '')} (placement={meta.get('placement')}, capture={meta.get('capture_source')})"]
+                    if meta.get("virtual_display")
+                    else []
+                ),
                 SHARED_INPUT_NOTE,
             ]
             if meta.get("uniform"):
@@ -1144,7 +1498,9 @@ class SharedDesktopManager:
             )
             with self._lock:
                 session.labels = dict(labels)
-                session.rect = meta["rect"]
+                # Keep the live window rect as the yield baseline; WGC metadata rect may
+                # be the slightly smaller visible frame bounds (invisible borders excluded).
+                session.rect = _rect_dict(hwnd)
                 session.uia_interactive = len(labels)
                 # A fresh Snapshot acknowledges any new app windows, clearing app_window_opened.
                 session.top_windows = _same_pid_top_windows(session.pid)

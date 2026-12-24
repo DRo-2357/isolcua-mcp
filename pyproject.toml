@@ -28,6 +28,7 @@ dependencies = [
     "starlette>=1.0",
     "uvicorn>=0.40",
     "websockets>=15",
+    "windows-capture>=2.0.1",
 ]
 
 [project.scripts]

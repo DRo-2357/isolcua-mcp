@@ -265,6 +265,38 @@ class RECT(ctypes.Structure):
         }
 
 
+class WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [
+        ("length", wintypes.UINT),
+        ("flags", wintypes.UINT),
+        ("showCmd", wintypes.UINT),
+        ("ptMinPosition", POINT),
+        ("ptMaxPosition", POINT),
+        ("rcNormalPosition", RECT),
+    ]
+
+
+class MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", RECT),
+        ("rcWork", RECT),
+        ("dwFlags", wintypes.DWORD),
+        ("szDevice", wintypes.WCHAR * 32),
+    ]
+
+
+class DISPLAY_DEVICEW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("DeviceName", wintypes.WCHAR * 32),
+        ("DeviceString", wintypes.WCHAR * 128),
+        ("StateFlags", wintypes.DWORD),
+        ("DeviceID", wintypes.WCHAR * 128),
+        ("DeviceKey", wintypes.WCHAR * 128),
+    ]
+
+
 class BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [
         ("biSize", wintypes.DWORD),
@@ -469,6 +501,38 @@ user32.GetDesktopWindow.restype = wintypes.HWND
 user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
 user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
+user32.GetWindowPlacement.argtypes = [wintypes.HWND, ctypes.POINTER(WINDOWPLACEMENT)]
+user32.GetWindowPlacement.restype = wintypes.BOOL
+user32.SetWindowPlacement.argtypes = [wintypes.HWND, ctypes.POINTER(WINDOWPLACEMENT)]
+user32.SetWindowPlacement.restype = wintypes.BOOL
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.MonitorFromWindow.restype = wintypes.HANDLE
+user32.MonitorFromPoint.argtypes = [POINT, wintypes.DWORD]
+user32.MonitorFromPoint.restype = wintypes.HANDLE
+MONITORENUMPROC = ctypes.WINFUNCTYPE(
+    wintypes.BOOL,
+    wintypes.HANDLE,
+    wintypes.HDC,
+    ctypes.POINTER(RECT),
+    wintypes.LPARAM,
+)
+user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.POINTER(RECT), MONITORENUMPROC, wintypes.LPARAM]
+user32.EnumDisplayMonitors.restype = wintypes.BOOL
+user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFOEXW)]
+user32.GetMonitorInfoW.restype = wintypes.BOOL
+user32.EnumDisplayDevicesW.argtypes = [
+    wintypes.LPCWSTR,
+    wintypes.DWORD,
+    ctypes.POINTER(DISPLAY_DEVICEW),
+    wintypes.DWORD,
+]
+user32.EnumDisplayDevicesW.restype = wintypes.BOOL
+try:
+    _shcore = ctypes.WinDLL("shcore", use_last_error=True)
+    _shcore.GetDpiForMonitor.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT)]
+    _shcore.GetDpiForMonitor.restype = ctypes.c_long
+except Exception:  # pragma: no cover - shcore is present on supported Windows
+    _shcore = None
 
 
 class LASTINPUTINFO(ctypes.Structure):
@@ -817,6 +881,139 @@ def get_client_rect(hwnd: int) -> RECT:
     return rect
 
 
+def get_window_placement(hwnd: int) -> dict[str, Any] | None:
+    """Return the Win32 WINDOWPLACEMENT as a JSON-serializable dict."""
+    placement = WINDOWPLACEMENT()
+    placement.length = ctypes.sizeof(WINDOWPLACEMENT)
+    if not user32.GetWindowPlacement(wintypes.HWND(hwnd), ctypes.byref(placement)):
+        return None
+    return {
+        "flags": int(placement.flags),
+        "showCmd": int(placement.showCmd),
+        "ptMinPosition": {"x": int(placement.ptMinPosition.x), "y": int(placement.ptMinPosition.y)},
+        "ptMaxPosition": {"x": int(placement.ptMaxPosition.x), "y": int(placement.ptMaxPosition.y)},
+        "rcNormalPosition": RECT(
+            placement.rcNormalPosition.left,
+            placement.rcNormalPosition.top,
+            placement.rcNormalPosition.right,
+            placement.rcNormalPosition.bottom,
+        ).to_dict(),
+    }
+
+
+def set_window_placement(hwnd: int, placement: dict[str, Any]) -> bool:
+    """Restore a WINDOWPLACEMENT previously returned by :func:`get_window_placement`."""
+    wp = WINDOWPLACEMENT()
+    wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+    wp.flags = int(placement.get("flags", 0))
+    wp.showCmd = int(placement.get("showCmd", 1))
+    pt_min = placement.get("ptMinPosition") or {}
+    pt_max = placement.get("ptMaxPosition") or {}
+    wp.ptMinPosition.x = int(pt_min.get("x", 0))
+    wp.ptMinPosition.y = int(pt_min.get("y", 0))
+    wp.ptMaxPosition.x = int(pt_max.get("x", 0))
+    wp.ptMaxPosition.y = int(pt_max.get("y", 0))
+    rect = placement.get("rcNormalPosition") or {}
+    wp.rcNormalPosition.left = int(rect.get("left", 0))
+    wp.rcNormalPosition.top = int(rect.get("top", 0))
+    wp.rcNormalPosition.right = int(rect.get("right", 0))
+    wp.rcNormalPosition.bottom = int(rect.get("bottom", 0))
+    return bool(user32.SetWindowPlacement(wintypes.HWND(hwnd), ctypes.byref(wp)))
+
+
+def get_window_normal_rect(hwnd: int) -> RECT:
+    """Normal (restored) rect; for minimized windows this is the restored geometry."""
+    placement = get_window_placement(hwnd)
+    if placement:
+        rect = placement.get("rcNormalPosition") or {}
+        if rect.get("width", 0) > 0 and rect.get("height", 0) > 0:
+            return RECT(rect["left"], rect["top"], rect["right"], rect["bottom"])
+    return get_window_rect(hwnd)
+
+
+def _monitor_info(hmon: int) -> dict[str, Any] | None:
+    info = MONITORINFOEXW()
+    info.cbSize = ctypes.sizeof(MONITORINFOEXW)
+    if not user32.GetMonitorInfoW(wintypes.HANDLE(hmon), ctypes.byref(info)):
+        return None
+    dpi = 96
+    if _shcore is not None:
+        try:
+            dx = wintypes.UINT(96)
+            dy = wintypes.UINT(96)
+            if _shcore.GetDpiForMonitor(wintypes.HANDLE(hmon), 0, ctypes.byref(dx), ctypes.byref(dy)) == 0:
+                dpi = int(dx.value)
+        except Exception:
+            pass
+    return {
+        "device": str(info.szDevice),
+        "rect": RECT(
+            info.rcMonitor.left,
+            info.rcMonitor.top,
+            info.rcMonitor.right,
+            info.rcMonitor.bottom,
+        ).to_dict(),
+        "work_rect": RECT(
+            info.rcWork.left,
+            info.rcWork.top,
+            info.rcWork.right,
+            info.rcWork.bottom,
+        ).to_dict(),
+        "primary": bool(info.dwFlags & 0x1),
+        "dpi": dpi,
+    }
+
+
+def get_display_monitors() -> list[dict[str, Any]]:
+    """Enumerate active displays with device name, bounds, primary flag and DPI."""
+    monitors: list[dict[str, Any]] = []
+
+    def _callback(hmon: Any, _hdc: Any, _lprect: Any, _lparam: Any) -> bool:
+        info = _monitor_info(hwnd_int(hmon))
+        if info is not None:
+            monitors.append(info)
+        return True
+
+    callback = MONITORENUMPROC(_callback)
+    user32.EnumDisplayMonitors(None, None, callback, 0)
+    return monitors
+
+
+def get_display_devices() -> list[dict[str, Any]]:
+    """Enumerate display adapters/devices via EnumDisplayDevicesW (read-only)."""
+    devices: list[dict[str, Any]] = []
+    for index in range(64):
+        device = DISPLAY_DEVICEW()
+        device.cb = ctypes.sizeof(DISPLAY_DEVICEW)
+        if not user32.EnumDisplayDevicesW(None, index, ctypes.byref(device), 0):
+            break
+        flags = int(device.StateFlags)
+        if not (flags & 0x1):  # DISPLAY_DEVICE_ACTIVE
+            continue
+        devices.append(
+            {
+                "index": index,
+                "device_name": str(device.DeviceName),
+                "device_string": str(device.DeviceString),
+                "device_id": str(device.DeviceID),
+                "device_key": str(device.DeviceKey),
+                "state_flags": flags,
+                "primary": bool(flags & 0x4),  # DISPLAY_DEVICE_PRIMARY_DEVICE
+                "mirroring": bool(flags & 0x8),  # DISPLAY_DEVICE_MIRRORING_DRIVER
+                "attached": bool(flags & 0x1),
+            }
+        )
+    return devices
+
+
+def monitor_from_window(hwnd: int) -> dict[str, Any] | None:
+    """Return the monitor info for the display currently containing ``hwnd``."""
+    hmon = user32.MonitorFromWindow(wintypes.HWND(hwnd), 2)  # MONITOR_DEFAULTTONEAREST
+    if not hmon:
+        return None
+    return _monitor_info(hwnd_int(hmon))
+
+
 def get_window_pid(hwnd: int) -> int:
     pid = wintypes.DWORD(0)
     user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
@@ -835,6 +1032,23 @@ def is_window_cloaked(hwnd: int) -> bool:
         return hr == 0 and bool(cloaked.value)
     except Exception:
         return False
+
+
+def get_extended_frame_bounds(hwnd: int) -> RECT | None:
+    """Visible frame bounds (DWM extended frame bounds), excluding invisible borders."""
+    rect = RECT()
+    try:
+        hr = dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd),
+            9,  # DWMWA_EXTENDED_FRAME_BOUNDS
+            ctypes.byref(rect),
+            ctypes.sizeof(rect),
+        )
+        if hr == 0 and rect.width() > 0 and rect.height() > 0:
+            return rect
+    except Exception:
+        pass
+    return None
 
 
 def get_window_style(hwnd: int) -> int:

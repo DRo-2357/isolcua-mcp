@@ -49,6 +49,14 @@
 - 预览与门控只绑定 `127.0.0.1`；运行时产物放 `.runtime/`（已忽略），不要提交密钥、日志或临时帧。
 - 路线 3 虚拟桌面（VDD）共享模式：`WMIS_VDD_MODE` 默认 `prefer`（auto，安全 VDD + WGC 可用时默认走 3，否则静默走 2），`off` 强制路线 2，`require` 不可用时报 `VDD_UNAVAILABLE`；**必须先由用户手动安装签名版 Virtual-Display-Driver（MttVDD）驱动** 才能使用；项目不打包、不自动安装驱动、不自动提权、不修改 Test Signing/Secure Boot；申请时监控窗口自动唤起 + 10 秒倒计时默认同意并明确提示迁移/还原；窗口迁移/WGC 抓帧/释放还原实现见 `controller/virtual_display.py`、`window_mover.py`、`runtime/wgc_capture.py`，第三方借鉴说明见 `third_party/virtual-display/UPSTREAM.md`；共享结果暴露 `route`/`route_name`/`limitations`/`fallback_reason`（`shared-desktop` 路线 2、`shared-vdd` 路线 3）。
 
+## 方案交接（`.plan/`）
+
+- **所有方案落盘**：调研结论、设计选型与待实施步骤必须写入项目内 `.plan/` 目录的 Markdown 文件，供跨会话/跨代理交接，不得只留在对话上下文中。
+- **文件格式**：文件名沿用 `YYYY-MM-DD-简述.md`；文首写明日期、状态（待实施 / 进行中 / 已完成）、基线（当前 HEAD 与已实现内容），正文按任务列出背景/根因、实施方案、测试与文档更新、验证方式。
+- **及时更新**：任务推进后同步更新状态与已完成项；部分完成时保留未完成部分并写清续接点。
+- **全量完成后清理**：计划全部完成后立即删除 `.plan/` 中对应文件，不留存陈旧或已完成的计划。
+- `.plan/` 为本地交接目录，不提交到公开 Git 仓库。
+
 ## 文档索引
 
 - `README.md` — 公开项目概览、快速开始、配置与限制

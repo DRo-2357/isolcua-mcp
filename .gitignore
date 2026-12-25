@@ -25,6 +25,7 @@ logs/
 temp/
 tmp/
 .runtime/
+.plan/
 
 # Editors and OS
 .vscode/

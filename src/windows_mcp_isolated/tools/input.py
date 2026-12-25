@@ -19,13 +19,13 @@ def register(mcp: Any) -> None:
     @mcp.tool(
         name="Click",
         description=(
-            "Performs mouse clicks in the hidden AI desktop at coordinates [x, y] or a Snapshot label. "
+            "Performs mouse clicks in the Route 1 隔离桌面 (hidden isolated desktop) at coordinates [x, y] or a Snapshot label. "
             "Uses UI Automation patterns first (invoke/toggle/select), then posted window messages. "
             "button: 'left' | 'right' | 'middle'; clicks: 0=hover, 1=single, 2=double. "
             "The user's real cursor and keyboard are never touched. Unsupported controls return an explicit error. "
-            "target='vdd' clicks the approved Route 3 virtual desktop with posted window messages only "
+            "target='vdd' clicks the approved Route 3 虚拟桌面VDD with posted window messages only "
             "(z-order hit test to allowed app windows/popups on the virtual display; foreign-process windows are rejected; "
-            "no activation). target='shared:<share_id>' clicks a Route 2 user-shared window client area "
+            "no activation). target='shared:<share_id>' clicks a Route 2 共享桌面 user-shared window client area "
             "(other windows may cover the target without blocking the click; no activation; yields when the shared window "
             "or its app is in the foreground or the user is active)."
         ),
@@ -100,7 +100,7 @@ def register(mcp: Any) -> None:
             "press_enter=True to send Enter after typing. Uses UIA ValuePattern / WM_SETTEXT / "
             "WM_CHAR and verifies the value when the control exposes it; never touches the system clipboard. "
             "Provide either loc or label. target='vdd' types into the allowed window/popup under the point on the "
-            "approved Route 3 virtual desktop with posted window messages only; target='shared:<share_id>' types into "
+            "approved Route 3 虚拟桌面VDD with posted window messages only; target='shared:<share_id>' types into "
             "a Route 2 user-shared window (standard Edit controls via WM_SETTEXT/read-back, custom-drawn UI is unverified); "
             "no activation and no system clipboard."
         ),
@@ -220,7 +220,7 @@ def register(mcp: Any) -> None:
             "Scrolls at coordinates [x, y], a Snapshot label, or the last focused hidden-desktop control if loc=None. "
             "type: 'vertical' | 'horizontal'; direction: up/down/left/right (matching axis); wheel_times controls amount. "
             "Uses UIA ScrollPattern first, then WM_MOUSEWHEEL/WM_MOUSEHWHEEL posted messages. "
-            "target='vdd' scrolls the approved Route 3 virtual desktop with posted wheel messages only "
+            "target='vdd' scrolls the approved Route 3 虚拟桌面VDD with posted wheel messages only "
             "(requires loc or label; routes by z-order to allowed windows on the virtual display); "
             "target='shared:<share_id>' scrolls a Route 2 shared window; no activation, no physical cursor)."
         ),
@@ -328,7 +328,7 @@ def register(mcp: Any) -> None:
             "Moves the logical pointer to [x, y] or a Snapshot label in the hidden AI desktop (posted WM_MOUSEMOVE; "
             "the user's system cursor never moves). Set drag=True with from_loc=[x, y] to emulate drag-and-drop "
             "using posted mouse messages; results may be unverified for controls that require a real pointer. "
-            "target='vdd' moves the logical AI pointer over the approved Route 3 virtual desktop (posted WM_MOUSEMOVE "
+            "target='vdd' moves the logical AI pointer over the approved Route 3 虚拟桌面VDD (posted WM_MOUSEMOVE "
             "to the allowed window under the point; the physical cursor never moves)."
         ),
         annotations=ToolAnnotations(

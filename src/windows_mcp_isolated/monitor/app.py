@@ -26,6 +26,8 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QShowEvent,
+    QStandardItem,
+    QStandardItemModel,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
@@ -51,6 +53,16 @@ logger = logging.getLogger("wmis.monitor")
 # Frames are never reused any more: after this many seconds without a new frame the
 # toolbar says so, instead of leaving the window looking frozen.
 STALE_PICTURE_SECONDS = 2.0
+
+# Fixed route choices shown in the monitor's 画面路线 dropdown (order is the UI order).
+ROUTE_ISOLATED = "isolated"
+ROUTE_SHARED = "shared"
+ROUTE_VDD = "vdd"
+ROUTE_LABELS: list[tuple[str, str]] = [
+    (ROUTE_ISOLATED, "隔离桌面"),
+    (ROUTE_SHARED, "共享桌面"),
+    (ROUTE_VDD, "虚拟桌面VDD"),
+]
 
 SPECIAL_KEYS: dict[int, str] = {
     Qt.Key.Key_Return: "Enter",
@@ -159,7 +171,7 @@ class VideoWidget(QWidget):
         self._pixmap: QPixmap | None = None
         self._frame_size = QSize()
         self._meta: dict[str, Any] = {}
-        self._placeholder = "等待虚拟桌面画面…"
+        self._placeholder = "等待隔离桌面画面…"
         self._pointer: dict[str, Any] = {}
         self._degraded_rects: list[tuple[float, float, float, float]] = []
         self._user_control = False
@@ -255,7 +267,7 @@ class VideoWidget(QWidget):
         self._apply_pointer_state()
         self.update()
 
-    def clear_frame(self, placeholder: str = "等待虚拟桌面画面…") -> None:
+    def clear_frame(self, placeholder: str = "等待隔离桌面画面…") -> None:
         self._pixmap = None
         self._frame_size = QSize()
         self._meta = {}
@@ -696,11 +708,19 @@ class MonitorWindow(QMainWindow):
         self._last_share_prompt_id: Any = None
         self._last_vdd_prompt_id: Any = None
         self._shared_sessions: list[dict[str, Any]] = []
+        self._route2_sessions: list[dict[str, Any]] = []
         self._exit_in_progress = False
         self._monitor_visible_sent: bool | None = None
-        self._source = "desktop"
-        self._seen_share_ids: set[str] = set()
-        self._source_signature: tuple[Any, ...] = ()
+        # Explicit route state: fixed three-item route dropdown, isolated/shared window list.
+        self._route: str | None = None
+        self._available_routes: dict[str, bool] = {r: False for r, _ in ROUTE_LABELS}
+        self._shared_window_id: str | None = None
+        self._shared_active_id: str | None = None
+        self._shared_last_actions: dict[str, Any] = {}
+        self._vdd_session_id: str | None = None
+        self._isolated_windows: list[tuple[int, str, bool]] = []
+        self._isolated_active_hwnd: int = 0
+        self._viewer_target_key: str | None = "__unset__"
         self._latest_frames: dict[str, tuple[dict[str, Any], bytes]] = {}
         self._resolution = "1080p"
         self._fps_cap = float(PREVIEW_FPS_CAPS[1])
@@ -759,7 +779,7 @@ class MonitorWindow(QMainWindow):
         self.dot.setStyleSheet("font-size:15px; color:#6b7280;")
         bar.addWidget(self.dot)
 
-        self.status_label = ElidedStatusLabel("正在连接虚拟桌面…", toolbar)
+        self.status_label = ElidedStatusLabel("正在连接…", toolbar)
         self.status_label.setObjectName("statusLabel")
         bar.addWidget(self.status_label)
 
@@ -826,23 +846,34 @@ class MonitorWindow(QMainWindow):
         self.share_error_label.setVisible(False)
         bar.addWidget(self.share_error_label)
 
-        self.source_label = QLabel("画面", toolbar)
-        self.source_label.setToolTip("主窗口显示的画面源：虚拟桌面或共享真实窗口（共享源只读观察）")
-        self.source_label.setVisible(False)
+        self.source_label = QLabel("画面路线", toolbar)
+        self._source_tooltip = (
+            "画面路线：隔离桌面 / 共享桌面 / 虚拟桌面VDD。只切换监控预览，不改变 AI 会话或权限。"
+        )
+        self.source_label.setToolTip(self._source_tooltip)
         bar.addWidget(self.source_label)
         self.source_combo = QComboBox(toolbar)
         self.source_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.source_combo.setFixedWidth(160)
+        self._source_model = QStandardItemModel(self.source_combo)
+        for route, label in ROUTE_LABELS:
+            item = QStandardItem(label)
+            item.setData(route, Qt.ItemDataRole.UserRole)
+            item.setEnabled(False)
+            self._source_model.appendRow(item)
+        self.source_combo.setModel(self._source_model)
+        # Fixed width sized for the longest label ("虚拟桌面VDD") so the toolbar never shifts.
+        self.source_combo.setFixedWidth(
+            max(180, self.source_combo.fontMetrics().horizontalAdvance("虚拟桌面VDD") + 64)
+        )
         self.source_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.source_combo.setToolTip("主窗口显示的画面源：虚拟桌面或共享真实窗口（共享源只读观察）")
+        self.source_combo.setToolTip(self._source_tooltip)
         self.source_combo.activated.connect(self._on_source_activated)
-        self.source_combo.setVisible(False)
         bar.addWidget(self.source_combo)
 
         bar.addStretch(1)
 
         self.window_label = QLabel("窗口", toolbar)
-        self.window_label.setToolTip("虚拟桌面中的窗口：选择即可切换并把最小化的窗口还原到前台")
+        self.window_label.setToolTip("隔离桌面中的窗口：选择即可切换并把最小化的窗口还原到前台")
         bar.addWidget(self.window_label)
 
         self.window_combo = QComboBox(toolbar)
@@ -850,9 +881,9 @@ class MonitorWindow(QMainWindow):
         # Fixed width: a long window title must not resize the toolbar.
         self.window_combo.setFixedWidth(150)
         self.window_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.window_combo.setToolTip("虚拟桌面中的窗口：选择即可切换并把最小化的窗口还原到前台")
+        self.window_combo.setToolTip("隔离桌面中的窗口：选择即可切换并把最小化的窗口还原到前台")
         self.window_combo.activated.connect(self._on_window_activated)
-        self.window_combo.addItem("窗口", 0)
+        self.window_combo.addItem("暂无窗口", 0)
         bar.addWidget(self.window_combo)
 
         self.fps_label = QLabel("", toolbar)
@@ -1021,7 +1052,7 @@ class MonitorWindow(QMainWindow):
 
     def _refresh_status_text(self) -> None:
         if not self._connected and not self._status:
-            text = "正在连接虚拟桌面…"
+            text = "正在连接…"
             self.status_label.setText(text)
             self.status_label.setToolTip("")
             self._set_dot("#6b7280")
@@ -1035,30 +1066,7 @@ class MonitorWindow(QMainWindow):
             self._set_tray_state("#ef4444", "隔离桌面 · 连接中断")
             return
         tooltip = ""
-        if state in {"idle", "starting"}:
-            text = "正在启动虚拟桌面…"
-            color, tray_color = "#f59e0b", "#f59e0b"
-        elif state in {"stopped", "stopping"}:
-            text = "虚拟桌面已关闭"
-            color, tray_color = "#6b7280", "#6b7280"
-        elif state == "failed":
-            text = "虚拟桌面不可用"
-            color, tray_color = "#ef4444", "#ef4444"
-        elif self._owner == "ai":
-            text = "AI 控制中"
-            color, tray_color = "#f59e0b", "#f59e0b"
-        elif self._pending is not None:
-            reason = str(self._pending.get("reason") or "").strip()
-            countdown = self._remaining_text(self._pending_deadline)
-            if reason:
-                short = self.status_label.fontMetrics().elidedText(reason, Qt.TextElideMode.ElideRight, 280)
-                text = f"AI 申请控制：{short} · {countdown} 后自动允许"
-                tooltip = f"AI 申请控制：{reason}\n倒计时结束后将允许 AI 控制；点击“拒绝”或在画面中操作可保持你的控制。"
-            else:
-                text = f"AI 申请控制 · {countdown} 后自动允许"
-                tooltip = "倒计时结束后将允许 AI 控制；点击“拒绝”或在画面中操作可保持你的控制。"
-            color, tray_color = "#60a5fa", "#3b82f6"
-        elif (
+        if (
             self._share_action_pending is not None
             or self._vdd_action_pending is not None
             or (isinstance(self._shared_approval, dict) and self._shared_approval.get("state") == "approving")
@@ -1085,29 +1093,15 @@ class MonitorWindow(QMainWindow):
             scope_text = "仅观察" if str(req.get("scope")) != "interact" else "后台输入"
             reason = str(req.get("reason") or "").strip()
             countdown = self._remaining_text(self._shared_pending_deadline)
-            placement = str(req.get("placement") or "keep")
-            virtual = placement == "virtual"
-            text = f"AI 申请共享窗口：{short}（{scope_text}{'，共享虚拟桌面整屏' if virtual else ''}）"
+            text = f"AI 申请共享窗口：{short}（{scope_text}）"
             if countdown:
                 text += f" · {countdown} 后自动允许"
             tooltip = f"AI 申请在后台借用真实桌面窗口：{title}（{req.get('exe')}，PID {req.get('pid')}，{scope_text}）"
             if reason:
                 tooltip += f"\n理由：{reason}"
             tooltip += "\n倒计时结束后将自动允许；点击“拒绝共享”可取消。"
-            if virtual:
-                tooltip += (
-                    "\n路线 3 虚拟桌面（虚拟显示器 VDD，非 Windows 任务视图虚拟桌面）：允许后会把该窗口临时移到虚拟显示器"
-                    "（离开你的物理屏），并共享整个虚拟显示器画面（整屏采集，含同一应用的弹窗/菜单/对话框）；"
-                    "该应用新开的窗口也会被移到虚拟桌面，释放/收回时全部窗口自动还原。"
-                    "只共享虚拟显示器，绝不抓取主屏；其他应用的窗口不出现在共享画面里，也不会被点击。"
-                    "虚拟显示器不是输入隔离，输入仍由 AI 后台通道发送。"
-                )
-            else:
-                fallback = str(req.get("fallback_reason") or "").strip()
-                tooltip += "\n路线 2 共享桌面（PrintWindow 直抓）：窗口留在你的桌面上；允许后 AI 不激活窗口、不动键鼠，你一碰窗口它就让位。"
-                tooltip += "\n路线 2 已知限制：被遮挡的 Chromium/视频可能停止刷新、GPU/DRM 表面可能抓不到、Qt 自绘应用后台输入未验证。"
-                if fallback:
-                    tooltip += f"\n路线 3 虚拟桌面不可用（{fallback}），本次默认走路线 2。"
+            tooltip += "\n路线 2 共享桌面（PrintWindow 直抓）：窗口留在你的桌面上；允许后 AI 不激活窗口、不动键鼠，你一碰窗口它就让位。"
+            tooltip += "\n路线 2 已知限制：被遮挡的 Chromium/视频可能停止刷新、GPU/DRM 表面可能抓不到、Qt 自绘应用后台输入未验证。"
             color, tray_color = "#60a5fa", "#3b82f6"
         elif self._vdd_pending is not None:
             req = self._vdd_pending
@@ -1118,20 +1112,20 @@ class MonitorWindow(QMainWindow):
             if kind == "attach_window":
                 title = str(req.get("title") or req.get("exe") or "窗口")
                 short = self.status_label.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 180)
-                text = f"AI 申请把窗口迁入虚拟桌面：{short}（{scope_text}）"
+                text = f"AI 申请把窗口迁入虚拟桌面VDD：{short}（{scope_text}）"
                 tooltip = (
-                    f"AI 申请把已有窗口迁入已授权的虚拟桌面：{title}（{req.get('exe')}，PID {req.get('pid')}，{scope_text}）"
-                    "\n允许后该窗口会被临时移到虚拟显示器（VDD）并记录还原信息；收回虚拟桌面/退出时自动还原到原来的物理屏位置。"
+                    f"AI 申请把已有窗口迁入已授权的虚拟桌面VDD：{title}（{req.get('exe')}，PID {req.get('pid')}，{scope_text}）"
+                    "\n允许后该窗口会被临时移到虚拟显示器（VDD）并记录还原信息；收回虚拟桌面VDD/退出时自动还原到原来的物理屏位置。"
                     "\n倒计时结束后将自动允许；点击“拒绝虚拟桌面”可取消。"
                 )
             else:
                 title = str(req.get("title") or "").strip()
                 suffix = f"：{self.status_label.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 140)}" if title else ""
-                text = f"AI 申请使用虚拟桌面（整屏共享，{scope_text}）{suffix}"
+                text = f"AI 申请使用虚拟桌面VDD（整屏共享，{scope_text}）{suffix}"
                 tooltip = (
-                    "AI 申请使用虚拟桌面权限（路线 3，虚拟显示器 VDD，非 Windows 任务视图虚拟桌面）："
+                    "AI 申请使用虚拟桌面VDD权限（路线 3，虚拟显示器 VDD，非 Windows 任务视图虚拟桌面）："
                     "共享整个虚拟显示器画面（整屏采集，含同一应用的弹窗/菜单/对话框）。"
-                    "\n只共享虚拟显示器，绝不抓取主屏；批准后整个虚拟桌面是 AI 的授权工作区（虚拟桌面上的非 shell 窗口均可观察和接收 posted 输入），迁入的窗口会在释放/收回时还原。"
+                    "\n只共享虚拟显示器，绝不抓取主屏；批准后整个虚拟桌面VDD是 AI 的授权工作区（虚拟桌面上的非 shell 窗口均可观察和接收 posted 输入），迁入的窗口会在释放/收回时还原。"
                 )
                 if title:
                     tooltip += "\n允许后会把指定窗口临时迁入虚拟显示器，释放/收回时自动还原。"
@@ -1141,21 +1135,87 @@ class MonitorWindow(QMainWindow):
             if reason:
                 tooltip += f"\n理由：{reason}"
             color, tray_color = "#60a5fa", "#3b82f6"
-        elif state == "paused":
-            text = "虚拟桌面已暂停"
-            color, tray_color = "#94a3b8", "#94a3b8"
+        elif self._route == ROUTE_ISOLATED:
+            if self._owner == "ai":
+                text = "AI 控制中"
+                color, tray_color = "#f59e0b", "#f59e0b"
+            elif self._pending is not None:
+                reason = str(self._pending.get("reason") or "").strip()
+                countdown = self._remaining_text(self._pending_deadline)
+                if reason:
+                    short = self.status_label.fontMetrics().elidedText(reason, Qt.TextElideMode.ElideRight, 280)
+                    text = f"AI 申请控制：{short} · {countdown} 后自动允许"
+                    tooltip = f"AI 申请控制：{reason}\n倒计时结束后将允许 AI 控制；点击“拒绝”或在画面中操作可保持你的控制。"
+                else:
+                    text = f"AI 申请控制 · {countdown} 后自动允许"
+                    tooltip = "倒计时结束后将允许 AI 控制；点击“拒绝”或在画面中操作可保持你的控制。"
+                color, tray_color = "#60a5fa", "#3b82f6"
+            elif state == "paused":
+                text = "隔离桌面已暂停"
+                color, tray_color = "#94a3b8", "#94a3b8"
+            elif state in {"stopped", "stopping"}:
+                text = "隔离桌面已关闭"
+                color, tray_color = "#6b7280", "#6b7280"
+            elif state == "failed":
+                text = "隔离桌面不可用"
+                color, tray_color = "#ef4444", "#ef4444"
+            elif state == "starting":
+                text = "正在启动隔离桌面…"
+                color, tray_color = "#f59e0b", "#f59e0b"
+            elif state == "idle":
+                text = "隔离桌面未启动"
+                color, tray_color = "#6b7280", "#6b7280"
+            else:
+                text = (
+                    "你在控制 · AI 未控制桌面"
+                    if self._status.get("control", {}).get("last_end_reason") in {"takeover", "released"}
+                    else "你在控制"
+                )
+                color, tray_color = "#34d399", "#10b981"
+        elif self._route == ROUTE_SHARED:
+            sessions = self._route2_sessions
+            if not sessions:
+                text = "共享桌面：暂无共享窗口"
+                color, tray_color = "#6b7280", "#6b7280"
+            else:
+                yielded = any(str(s.get("state")) == "yielded" for s in sessions)
+                text = f"共享桌面：共享中 {len(sessions)}" + ("（AI 已让位）" if yielded else "")
+                color, tray_color = ("#f59e0b", "#f59e0b") if yielded else ("#34d399", "#10b981")
+                tooltip = "共享桌面（路线 2，窗口级只读观察）：窗口留在你的桌面上，AI 不激活、不动键鼠。"
+        elif self._route == ROUTE_VDD:
+            sessions = self._vdd_sessions
+            if not sessions:
+                text = "虚拟桌面VDD：暂无会话"
+                color, tray_color = "#6b7280", "#6b7280"
+            else:
+                yielded = any(str(s.get("state")) == "yielded" for s in sessions)
+                waiting = self._current_source_key() not in self._latest_frames
+                text = f"虚拟桌面VDD：共享中 {len(sessions)}"
+                if yielded:
+                    text += "（AI 已让位）"
+                if waiting:
+                    text += " · 等待画面…"
+                color = "#f59e0b" if (yielded or waiting) else "#34d399"
+                tray_color = "#f59e0b" if (yielded or waiting) else "#10b981"
+                tooltip = "虚拟桌面VDD（路线 3，虚拟显示器 VDD 整屏共享，只读观察）。"
         else:
-            text = "你在控制 · AI 未控制桌面" if self._status.get("control", {}).get("last_end_reason") in {"takeover", "released"} else "你在控制"
-            all_sessions = list(self._shared_sessions) + list(self._vdd_sessions)
-            if all_sessions:
-                yielded = any(str(s.get("state")) == "yielded" for s in all_sessions)
-                text += f" · 共享中 {len(all_sessions)}" + ("（AI 已让位）" if yielded else "")
-            color, tray_color = "#34d399", "#10b981"
+            tooltip = "当前没有可用的画面路线：请启动隔离桌面、申请共享窗口或虚拟桌面VDD。"
+            if state == "starting":
+                text = "正在启动隔离桌面…"
+                color, tray_color = "#f59e0b", "#f59e0b"
+            elif state == "failed":
+                text = "隔离桌面不可用"
+                color, tray_color = "#ef4444", "#ef4444"
+            elif state == "idle":
+                text = "隔离桌面未启动"
+                color, tray_color = "#6b7280", "#6b7280"
+            else:
+                text = "暂无可用画面"
+                color, tray_color = "#6b7280", "#6b7280"
         self.status_label.setText(text)
         self.status_label.setToolTip(tooltip)
         self._set_dot(color)
-        tray_text = "" if state not in {"running", "paused"} else text
-        self._set_tray_state(tray_color, f"IsolCUA 隔离桌面 · {tray_text}" if tray_text else "IsolCUA 隔离桌面监控")
+        self._set_tray_state(tray_color, f"IsolCUA 隔离桌面监控 · {text}")
 
     def _update_controls(self) -> None:
         state = str(self._status.get("state") or "idle")
@@ -1204,7 +1264,7 @@ class MonitorWindow(QMainWindow):
         self.vdd_revoke_btn.setVisible(bool(self._vdd_sessions))
         self.vdd_revoke_btn.setEnabled(bool(self._vdd_sessions))
         if self._vdd_sessions:
-            self.vdd_revoke_btn.setToolTip("当前虚拟桌面会话：" + "，".join(str(s.get("session_id") or s.get("share_id")) for s in self._vdd_sessions) + "。点击立即收回虚拟桌面（还原迁入窗口）。")
+            self.vdd_revoke_btn.setToolTip("当前虚拟桌面VDD会话：" + "，".join(str(s.get("session_id") or s.get("share_id")) for s in self._vdd_sessions) + "。点击立即收回虚拟桌面（还原迁入窗口）。")
         if self._share_error or self._vdd_error:
             err_text = self._share_error or self._vdd_error
             short = err_text if len(err_text) <= 36 else err_text[:35] + "…"
@@ -1215,10 +1275,11 @@ class MonitorWindow(QMainWindow):
             self.share_error_label.setVisible(False)
             self.share_error_label.setText("")
         has_sources = bool(self._shared_sessions) or bool(self._vdd_sessions)
-        self.source_label.setVisible(has_sources)
-        self.source_combo.setVisible(has_sources)
-        self.source_combo.setEnabled(has_sources)
-        # Shared-window previews also honour the FPS cap and resolution presets, so these
+        # Fixed three-route selector is always present; unavailable routes are disabled items.
+        self.source_label.setVisible(True)
+        self.source_combo.setVisible(True)
+        self._sync_route_combo_state()
+        # Shared/VDD previews also honour the FPS cap and resolution presets, so these
         # controls must work even when the hidden-desktop session is idle.
         preview_adjustable = running or has_sources
         self.fps_combo.setEnabled(preview_adjustable)
@@ -1239,56 +1300,79 @@ class MonitorWindow(QMainWindow):
         if idx >= 0:
             self.resolution_combo.setCurrentIndex(idx)
         self.resolution_combo.blockSignals(False)
-        has_window = self.window_combo.count() > 0 and bool(self.window_combo.itemData(0))
-        self.window_combo.setEnabled(running and self._owner == "user" and has_window and self._source == "desktop")
-        self.window_label.setVisible(has_window)
+        self._sync_window_combo()
+        show_window_controls = self._route in {ROUTE_ISOLATED, ROUTE_SHARED}
+        self.window_label.setVisible(show_window_controls)
+        self.window_combo.setVisible(show_window_controls)
+        if self._route == ROUTE_ISOLATED:
+            has_window = bool(self._isolated_windows)
+            self.window_combo.setEnabled(running and self._owner == "user" and has_window)
+            tip = "隔离桌面中的窗口：选择即可切换并把最小化的窗口还原到前台"
+        elif self._route == ROUTE_SHARED:
+            self.window_combo.setEnabled(bool(self._route2_sessions))
+            tip = "共享桌面窗口：选择要显示的已共享窗口（只读观察）"
+        else:
+            self.window_combo.setEnabled(False)
+            tip = ""
+        if show_window_controls and tip:
+            self.window_label.setToolTip(tip)
+            self.window_combo.setToolTip(tip)
         for name, action in self._resolution_actions.items():
             action.setChecked(name == self._resolution)
             action.setEnabled(preview_adjustable)
         for cap, action in self._fps_actions.items():
             action.setChecked(abs(float(cap) - float(self._fps_cap)) < 0.01)
             action.setEnabled(preview_adjustable)
-        is_desktop = self._source == "desktop"
+        is_isolated = self._route == ROUTE_ISOLATED
         self.video.set_control_state(
-            user_control=running and self._owner == "user" and is_desktop,
-            show_ai_pointer=((running and self._owner == "ai") if is_desktop else has_sources),
+            user_control=running and self._owner == "user" and is_isolated,
+            show_ai_pointer=((running and self._owner == "ai") if is_isolated else has_sources),
         )
         self._update_source_tooltip()
 
     def _update_source_tooltip(self) -> None:
-        if self._source == "desktop":
-            self.source_combo.setToolTip("当前显示：虚拟桌面（可接管交互）")
+        if self._route == ROUTE_ISOLATED:
+            self.source_combo.setToolTip("当前显示：隔离桌面（路线 1，可接管交互）")
             return
-        session = next((s for s in self._all_sessions() if str(s.get("share_id")) == self._source), None)
-        if session is None:
-            self.source_combo.setToolTip("共享源已结束，已切回虚拟桌面")
-            return
-        route = str(session.get("route") or "")
-        default_title = "虚拟桌面（整屏共享）" if route == "shared-vdd" else self._source
-        title = str(session.get("title") or session.get("exe") or default_title)
-        scope = "后台输入" if str(session.get("scope")) == "interact" else "仅观察"
-        state = str(session.get("state") or "")
-        reason = str(session.get("state_reason") or "")
-        state_text = "AI 处理中" if state == "active" else ("AI 已让位" if state == "yielded" else state)
-        if reason:
-            state_text += f"（{reason}）"
-        extra = ""
-        backend = str(session.get("capture_backend") or "")
-        share_mode = str(session.get("share_mode") or "")
-        if route == "shared-vdd":
-            mode_text = "整屏共享" if share_mode == "virtual-display" else "窗口"
-            extra += f" · 路线 3 虚拟桌面(VDD)·{mode_text}{('·' + backend) if backend else ''}"
-        elif route == "shared-desktop":
+        if self._route == ROUTE_SHARED:
+            sid = self._shared_window_id
+            session = next((s for s in self._route2_sessions if self._session_share_id(s) == sid), None)
+            if session is None:
+                self.source_combo.setToolTip("当前显示：共享桌面（暂无可显示的共享窗口）")
+                return
+            title = str(session.get("title") or session.get("exe") or sid or "共享窗口")
+            scope = "后台输入" if str(session.get("scope")) == "interact" else "仅观察"
+            state = str(session.get("state") or "")
+            reason = str(session.get("state_reason") or "")
+            state_text = "AI 处理中" if state == "active" else ("AI 已让位" if state == "yielded" else state)
+            if reason:
+                state_text += f"（{reason}）"
+            extra = ""
+            backend = str(session.get("capture_backend") or "")
             extra += f" · 路线 2 共享桌面{('·' + backend) if backend else ''}"
-        elif str(session.get("placement")) == "virtual":
-            extra += " · 虚拟显示器"
-        fallback = str(session.get("fallback_reason") or "").strip()
-        if fallback:
-            extra += f" · 已回退：{fallback}"
-        latest = self._latest_frames.get(self._source_to_key(self._source))
-        if latest is not None and bool(latest[0].get("occluded")):
-            extra += " · 被其他窗口遮挡"
-        self.source_combo.setToolTip(f"共享 {self._source}：{title} · {scope} · {state_text}{extra}（只读观察）")
+            fallback = str(session.get("fallback_reason") or "").strip()
+            if fallback:
+                extra += f" · 已回退：{fallback}"
+            latest = self._latest_frames.get(f"shared:{sid}")
+            if latest is not None and bool(latest[0].get("occluded")):
+                extra += " · 被其他窗口遮挡"
+            self.source_combo.setToolTip(f"当前显示：共享桌面 · {sid}：{title} · {scope} · {state_text}{extra}（只读观察）")
+            return
+        if self._route == ROUTE_VDD:
+            sid = self._vdd_session_id
+            session = next((s for s in self._vdd_sessions if self._session_share_id(s) == sid), None)
+            title = str((session or {}).get("title") or "虚拟桌面VDD（整屏共享）")
+            scope = "后台输入" if str((session or {}).get("scope")) == "interact" else "仅观察"
+            state = str((session or {}).get("state") or "")
+            reason = str((session or {}).get("state_reason") or "")
+            state_text = "AI 处理中" if state == "active" else ("AI 已让位" if state == "yielded" else (state or "等待会话"))
+            if reason:
+                state_text += f"（{reason}）"
+            backend = str((session or {}).get("capture_backend") or "")
+            extra = f" · 路线 3 虚拟桌面VDD·整屏共享{('·' + backend) if backend else ''}"
+            self.source_combo.setToolTip(f"当前显示：虚拟桌面VDD · {title} · {scope} · {state_text}{extra}（整屏只读观察）")
+            return
+        self.source_combo.setToolTip(self._source_tooltip + " 当前没有可用的画面路线。")
 
     def _update_tray_menu(self) -> None:
         pending = self._pending is not None and self._owner != "ai"
@@ -1337,6 +1421,271 @@ class MonitorWindow(QMainWindow):
         self._refresh_status_text()
         self._update_fps_label()
 
+    # ------------------------------------------------------------------ route / window helpers
+    @staticmethod
+    def _is_vdd_session_dict(session: dict[str, Any]) -> bool:
+        return (
+            str(session.get("route") or "") == "shared-vdd"
+            or str(session.get("share_mode") or "") == "virtual-display"
+            or bool(session.get("virtual_display"))
+        )
+
+    @staticmethod
+    def _session_share_id(session: dict[str, Any]) -> str:
+        return str(session.get("share_id") or session.get("session_id") or "")
+
+    def _current_source_key(self) -> str | None:
+        if self._route == ROUTE_ISOLATED:
+            return "desktop"
+        if self._route == ROUTE_SHARED and self._shared_window_id:
+            return f"shared:{self._shared_window_id}"
+        if self._route == ROUTE_VDD and self._vdd_session_id:
+            return f"shared:{self._vdd_session_id}"
+        return None
+
+    @staticmethod
+    def _source_to_key(source: str) -> str:
+        return "desktop" if source in {"desktop", ROUTE_ISOLATED} else f"shared:{source}"
+
+    @classmethod
+    def _source_key_for_meta(cls, meta: dict[str, Any]) -> str:
+        if str(meta.get("source") or "desktop") == "shared":
+            sid = str(meta.get("share_id") or meta.get("session_id") or "")
+            return f"shared:{sid}" if sid else ""
+        return "desktop"
+
+    def _placeholder_for_route(self) -> str:
+        if self._route == ROUTE_ISOLATED:
+            return "等待隔离桌面画面…"
+        if self._route == ROUTE_SHARED:
+            return "等待共享窗口画面…"
+        if self._route == ROUTE_VDD:
+            return "等待虚拟桌面VDD画面…"
+        return "暂无可用画面"
+
+    def _route_availability(self) -> dict[str, bool]:
+        state = str(self._status.get("state") or "idle")
+        return {
+            ROUTE_ISOLATED: state in {"running", "paused"},
+            ROUTE_SHARED: bool(self._route2_sessions),
+            ROUTE_VDD: bool(self._vdd_sessions),
+        }
+
+    def _route_tooltip(self, route: str, available: bool) -> str:
+        state = str(self._status.get("state") or "idle")
+        if not available:
+            if route == ROUTE_ISOLATED:
+                if state == "starting":
+                    return "隔离桌面：正在启动隔离桌面…（暂不可用）"
+                if state == "paused":
+                    return "隔离桌面：已暂停"
+                if state in {"stopped", "stopping"}:
+                    return "隔离桌面：已关闭（不可用）"
+                if state == "failed":
+                    return "隔离桌面：不可用"
+                return "隔离桌面：未启动（不可用）"
+            if route == ROUTE_SHARED:
+                return "共享桌面：暂无共享窗口（不可用）"
+            return "虚拟桌面VDD：无活跃会话（不可用）"
+        if route == ROUTE_ISOLATED:
+            return "隔离桌面：隐藏桌面 worker 运行中（可接管交互）" if state == "running" else "隔离桌面：已暂停（可查看上一张画面）"
+        if route == ROUTE_SHARED:
+            return f"共享桌面：{len(self._route2_sessions)} 个已共享窗口（只读观察）"
+        return f"虚拟桌面VDD：{len(self._vdd_sessions)} 个会话（整屏共享，只读观察）"
+
+    def _resolve_route_state(self) -> None:
+        available = self._route_availability()
+        self._available_routes = dict(available)
+        if self._route is None or not available.get(self._route):
+            self._route = next((route for route, _label in ROUTE_LABELS if available.get(route)), None)
+
+    def _sync_route_combo_state(self) -> None:
+        for index, (route, _label) in enumerate(ROUTE_LABELS):
+            item = self._source_model.item(index)
+            if item is None:
+                continue
+            available = bool(self._available_routes.get(route))
+            item.setEnabled(available)
+            item.setToolTip(self._route_tooltip(route, available))
+        any_available = any(self._available_routes.values())
+        self.source_combo.setEnabled(any_available)
+        index = 0
+        if self._route is not None:
+            index = next((i for i, (route, _label) in enumerate(ROUTE_LABELS) if route == self._route), 0)
+        self.source_combo.blockSignals(True)
+        self.source_combo.setCurrentIndex(index)
+        self.source_combo.blockSignals(False)
+
+    def _update_shared_selection(self) -> None:
+        sessions = self._route2_sessions
+        ids = [self._session_share_id(s) for s in sessions if self._session_share_id(s)]
+        current_actions = {
+            self._session_share_id(s): s.get("last_action_at")
+            for s in sessions
+            if self._session_share_id(s)
+        }
+        previous = self._shared_last_actions
+        changed: list[tuple[float, float, int, str]] = []
+        for index, session in enumerate(sessions):
+            sid = self._session_share_id(session)
+            if not sid:
+                continue
+            ts = session.get("last_action_at")
+            if sid not in previous or previous.get(sid) != ts:
+                changed.append(
+                    (
+                        float(ts) if ts is not None else -1.0,
+                        float(session.get("created_at") or 0.0),
+                        index,
+                        sid,
+                    )
+                )
+        if changed:
+            changed.sort(key=lambda item: (item[0], item[1], item[2]))
+            chosen = changed[-1][3]
+            self._shared_active_id = chosen
+            # New share or an AI action on a shared window: follow it. A plain state
+            # refresh with unchanged timestamps keeps the user's manual selection.
+            self._shared_window_id = chosen
+        elif self._shared_window_id not in ids:
+            if sessions:
+                candidates = []
+                for index, session in enumerate(sessions):
+                    sid = self._session_share_id(session)
+                    if not sid:
+                        continue
+                    ts = session.get("last_action_at")
+                    candidates.append(
+                        (
+                            float(ts) if ts is not None else -1.0,
+                            float(session.get("created_at") or 0.0),
+                            index,
+                            sid,
+                        )
+                    )
+                if candidates:
+                    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+                    chosen = candidates[-1][3]
+                    self._shared_active_id = chosen
+                    self._shared_window_id = chosen
+                else:
+                    self._shared_active_id = None
+                    self._shared_window_id = None
+            else:
+                self._shared_active_id = None
+                self._shared_window_id = None
+        self._shared_last_actions = current_actions
+
+    def _update_vdd_selection(self) -> None:
+        ids = [self._session_share_id(s) for s in self._vdd_sessions if self._session_share_id(s)]
+        if self._vdd_session_id not in ids:
+            self._vdd_session_id = ids[0] if ids else None
+
+    def _window_combo_signature_value(self) -> tuple[Any, ...]:
+        if self._route == ROUTE_ISOLATED:
+            return (ROUTE_ISOLATED, tuple(self._isolated_windows))
+        if self._route == ROUTE_SHARED:
+            return (
+                ROUTE_SHARED,
+                tuple(
+                    (
+                        self._session_share_id(s),
+                        str(s.get("title") or ""),
+                        str(s.get("exe") or ""),
+                        str(s.get("pid") or ""),
+                        str(s.get("state") or ""),
+                        str(s.get("state_reason") or ""),
+                    )
+                    for s in self._route2_sessions
+                ),
+            )
+        return (self._route or "none",)
+
+    def _rebuild_window_combo(self) -> None:
+        self.window_combo.blockSignals(True)
+        self.window_combo.clear()
+        if self._route == ROUTE_ISOLATED:
+            entries = self._isolated_windows
+            if not entries:
+                self.window_combo.addItem("暂无窗口", 0)
+            else:
+                for index, (hwnd, title, minimized) in enumerate(entries):
+                    short = title if len(title) <= 30 else title[:29] + "…"
+                    label = f"{short}（已最小化）" if minimized else short
+                    self.window_combo.addItem(label, hwnd)
+                    self.window_combo.setItemData(index, title, Qt.ItemDataRole.ToolTipRole)
+                selected = next(
+                    (i for i, (hwnd, _t, _m) in enumerate(entries) if hwnd == self._selected_window_hwnd),
+                    0,
+                )
+                self.window_combo.setCurrentIndex(selected)
+        elif self._route == ROUTE_SHARED:
+            sessions = self._route2_sessions
+            if not sessions:
+                self.window_combo.addItem("暂无共享窗口", "")
+            else:
+                row = 0
+                for session in sessions:
+                    sid = self._session_share_id(session)
+                    if not sid:
+                        continue
+                    title = str(session.get("title") or session.get("exe") or "共享窗口").strip() or "共享窗口"
+                    short = title if len(title) <= 22 else title[:21] + "…"
+                    self.window_combo.addItem(f"共享 {row + 1} · {short}", sid)
+                    tooltip = (
+                        f"共享 {sid} · {title} · {session.get('exe') or ''} "
+                        f"(PID {session.get('pid') or ''}) · {session.get('scope') or 'observe'}"
+                    )
+                    self.window_combo.setItemData(row, tooltip, Qt.ItemDataRole.ToolTipRole)
+                    row += 1
+                if row == 0:
+                    self.window_combo.addItem("暂无共享窗口", "")
+        else:
+            self.window_combo.addItem("", None)
+        self.window_combo.blockSignals(False)
+
+    def _sync_window_combo_selection_index(self) -> None:
+        index = -1
+        if self._route == ROUTE_ISOLATED:
+            index = self.window_combo.findData(int(self._selected_window_hwnd or 0))
+        elif self._route == ROUTE_SHARED:
+            index = self.window_combo.findData(self._shared_window_id or "")
+        if index >= 0:
+            self.window_combo.blockSignals(True)
+            self.window_combo.setCurrentIndex(index)
+            self.window_combo.blockSignals(False)
+
+    def _sync_window_combo(self) -> None:
+        signature = self._window_combo_signature_value()
+        if signature != self._window_signature:
+            self._window_signature = signature
+            self._rebuild_window_combo()
+        self._sync_window_combo_selection_index()
+
+    def _apply_route_transition(self) -> bool:
+        """Switch the displayed route/window source; returns True if the source changed."""
+        key = self._current_source_key()
+        transition_key = f"{self._route or 'none'}:{key or ''}"
+        if transition_key == self._viewer_target_key:
+            return False
+        self._viewer_target_key = transition_key
+        self._reset_stream_stats()
+        latest = self._latest_frames.get(key) if key else None
+        if latest is not None:
+            meta, data = latest
+            meta = dict(meta)
+            self._last_frame_meta = dict(meta)
+            if self._route == ROUTE_ISOLATED:
+                self._apply_window_list(meta.get("windows"), meta.get("active_hwnd"))
+            if self._decoder is not None:
+                self._decoder.submit(meta, bytes(data))
+            else:
+                self.video.set_frame(meta, bytes(data))
+        else:
+            self.video.clear_frame(self._placeholder_for_route())
+        self._send_viewer_target()
+        return True
+
     # ------------------------------------------------------------------ state / frames
     def _on_state(self, status: dict[str, Any]) -> None:
         if not isinstance(status, dict) or self._quitting:
@@ -1369,8 +1718,8 @@ class MonitorWindow(QMainWindow):
             self.show_monitor()
             title = str(self._shared_pending.get("title") or self._shared_pending.get("exe") or "窗口")
             self.video.show_message(f"AI 申请共享窗口：{title}", 3600)
-        shared_sessions = shared.get("sessions") if isinstance(shared, dict) else None
-        self._shared_sessions = [s for s in shared_sessions if isinstance(s, dict)] if isinstance(shared_sessions, list) else []
+        shared_sessions_raw = shared.get("sessions") if isinstance(shared, dict) else None
+        shared_sessions = [s for s in shared_sessions_raw if isinstance(s, dict)] if isinstance(shared_sessions_raw, list) else []
 
         vdd = status.get("virtual_desktop") or {}
         vdd = vdd if isinstance(vdd, dict) else {}
@@ -1393,11 +1742,31 @@ class MonitorWindow(QMainWindow):
             self.show_monitor()
             if str(self._vdd_pending.get("kind") or "virtual_desktop") == "attach_window":
                 title = str(self._vdd_pending.get("title") or self._vdd_pending.get("exe") or "窗口")
-                self.video.show_message(f"AI 申请把窗口迁入虚拟桌面：{title}", 3600)
+                self.video.show_message(f"AI 申请把窗口迁入虚拟桌面VDD：{title}", 3600)
             else:
-                self.video.show_message("AI 申请使用虚拟桌面（整屏共享）", 3600)
-        vdd_sessions = vdd.get("sessions")
-        self._vdd_sessions = [s for s in vdd_sessions if isinstance(s, dict)] if isinstance(vdd_sessions, list) else []
+                self.video.show_message("AI 申请使用虚拟桌面VDD（整屏共享）", 3600)
+        vdd_sessions_raw = vdd.get("sessions")
+        vdd_sessions = [s for s in vdd_sessions_raw if isinstance(s, dict)] if isinstance(vdd_sessions_raw, list) else []
+        # Route 2 sessions come from status.shared; any legacy full-display entries that
+        # still report route="shared-vdd" belong to Route 3 (VDD) in the monitor UI.
+        self._route2_sessions = [s for s in shared_sessions if not self._is_vdd_session_dict(s)]
+        self._shared_sessions = list(self._route2_sessions)
+        for legacy_vdd in shared_sessions:
+            if self._is_vdd_session_dict(legacy_vdd):
+                vdd_sessions.append(legacy_vdd)
+        deduped_vdd: list[dict[str, Any]] = []
+        seen_vdd: set[str] = set()
+        for session in vdd_sessions:
+            sid = self._session_share_id(session)
+            if sid and sid in seen_vdd:
+                continue
+            if sid:
+                seen_vdd.add(sid)
+            deduped_vdd.append(session)
+        self._vdd_sessions = deduped_vdd
+        self._update_shared_selection()
+        self._update_vdd_selection()
+        self._resolve_route_state()
         self._resolve_approval_states()
         settings = status.get("settings") or {}
         preview = status.get("preview") or {}
@@ -1412,7 +1781,14 @@ class MonitorWindow(QMainWindow):
                 self._fps_cap = float(fps_target)
             except (TypeError, ValueError):
                 pass
-        self._sync_source_state(list(self._shared_sessions) + list(self._vdd_sessions))
+        # Prune cached frames of sessions that ended, then switch preview only if the
+        # current route/target actually changed (manual route choices are preserved;
+        # fallback happens only when the selected route stopped being available).
+        active_keys = {self._source_to_key(self._session_share_id(s)) for s in (self._route2_sessions + self._vdd_sessions) if self._session_share_id(s)}
+        for key in list(self._latest_frames):
+            if key.startswith("shared:") and key not in active_keys:
+                self._latest_frames.pop(key, None)
+        self._apply_route_transition()
         self._update_controls()
         self._refresh_status_text()
         self._update_fps_label()
@@ -1463,74 +1839,7 @@ class MonitorWindow(QMainWindow):
                 if not self.isVisible():
                     self.show_monitor()
 
-    def _all_sessions(self) -> list[dict[str, Any]]:
-        return list(self._shared_sessions) + list(self._vdd_sessions)
-
     # ------------------------------------------------------------------ frame sources
-    @staticmethod
-    def _source_to_key(source: str) -> str:
-        return "desktop" if source == "desktop" else f"shared:{source}"
-
-    @classmethod
-    def _source_key_for_meta(cls, meta: dict[str, Any]) -> str:
-        if str(meta.get("source") or "desktop") == "shared":
-            return f"shared:{meta.get('share_id') or ''}"
-        return "desktop"
-
-    def _sync_source_combo_selection(self) -> None:
-        index = self.source_combo.findData(self._source)
-        if index >= 0:
-            self.source_combo.blockSignals(True)
-            self.source_combo.setCurrentIndex(index)
-            self.source_combo.blockSignals(False)
-
-    def _sync_source_state(self, sessions: list[dict[str, Any]]) -> None:
-        ids = [str(s.get("share_id")) for s in sessions if s.get("share_id")]
-        signature = tuple(
-            (
-                str(s.get("share_id") or ""),
-                str(s.get("title") or ""),
-                str(s.get("scope") or ""),
-                str(s.get("state") or ""),
-                str(s.get("state_reason") or ""),
-            )
-            for s in sessions
-        )
-        if signature != self._source_signature:
-            self._source_signature = signature
-            self.source_combo.blockSignals(True)
-            self.source_combo.clear()
-            self.source_combo.addItem("虚拟桌面", "desktop")
-            for session in sessions:
-                share_id = str(session.get("share_id") or "")
-                if not share_id:
-                    continue
-                if str(session.get("route") or "") == "shared-vdd" or str(session.get("share_mode") or "") == "virtual-display":
-                    self.source_combo.addItem(f"虚拟桌面 {share_id} · 整屏共享", share_id)
-                else:
-                    title = str(session.get("title") or session.get("exe") or "共享窗口")
-                    short = title if len(title) <= 22 else title[:21] + "…"
-                    self.source_combo.addItem(f"共享 {share_id} · {short}", share_id)
-            index = self.source_combo.findData(self._source)
-            self.source_combo.setCurrentIndex(index if index >= 0 else 0)
-            self.source_combo.blockSignals(False)
-        new_ids = set(ids) - self._seen_share_ids
-        self._seen_share_ids = set(ids)
-        target = self._source
-        if new_ids:
-            # Newly approved share: show it immediately in the single monitor window.
-            target = next((share_id for share_id in ids if share_id in new_ids), "desktop")
-        elif self._source != "desktop" and self._source not in ids:
-            target = "desktop"
-        active_keys = {self._source_to_key(share_id) for share_id in ids}
-        for key in list(self._latest_frames):
-            if key.startswith("shared:") and key not in active_keys:
-                self._latest_frames.pop(key, None)
-        if target != self._source:
-            self._activate_source(target)
-        else:
-            self._sync_source_combo_selection()
-
     def _reset_stream_stats(self) -> None:
         self._frame_times.clear()
         self._picture_times.clear()
@@ -1541,47 +1850,40 @@ class MonitorWindow(QMainWindow):
         self._degraded_hwnds = set()
         self.video.set_degraded({}, set())
 
-    def _activate_source(self, source: str, *, user: bool = False) -> None:
-        if source != "desktop" and not any(str(s.get("share_id")) == source for s in self._all_sessions()):
-            source = "desktop"
-        self._source = source
-        self._sync_source_combo_selection()
-        self._reset_stream_stats()
-        latest = self._latest_frames.get(self._source_to_key(source))
-        if latest is not None:
-            meta, data = latest
-            meta = dict(meta)
-            self._last_frame_meta = dict(meta)
-            if source == "desktop":
-                self._apply_window_list(meta.get("windows"))
-            if self._decoder is not None:
-                self._decoder.submit(meta, bytes(data))
-            else:
-                self.video.set_frame(meta, bytes(data))
-        else:
-            placeholder = "等待虚拟桌面画面…" if source == "desktop" else "等待共享窗口画面…"
-            self.video.clear_frame(placeholder)
-        self._send_viewer_target()
+    def _on_source_activated(self, index: int) -> None:
+        if index < 0:
+            return
+        route = self.source_combo.itemData(index)
+        if not isinstance(route, str) or route not in self._available_routes:
+            return
+        if not self._available_routes.get(route):
+            # Disabled item (non-active route): restore current selection, never switch.
+            self._sync_route_combo_state()
+            return
+        if route == self._route:
+            self._sync_route_combo_state()
+            return
+        self._route = route
+        self._apply_route_transition()
+        self._sync_window_combo()
         self._update_controls()
         self._refresh_status_text()
         self._update_fps_label()
 
-    def _on_source_activated(self, index: int) -> None:
-        if index < 0:
-            return
-        source = self.source_combo.itemData(index)
-        if isinstance(source, str) and source != self._source:
-            self._activate_source(source, user=True)
-
     def _send_viewer_target(self) -> None:
-        if self._source == "desktop":
-            self.client.set_viewer_target(self._viewer_active, "desktop", None)
+        active = bool(self._viewer_active)
+        if self._route == ROUTE_ISOLATED:
+            self.client.set_viewer_target(active, ROUTE_ISOLATED, None)
+        elif self._route == ROUTE_SHARED:
+            self.client.set_viewer_target(active, ROUTE_SHARED, self._shared_window_id)
+        elif self._route == ROUTE_VDD:
+            self.client.set_viewer_target(active, ROUTE_VDD, self._vdd_session_id)
         else:
-            self.client.set_viewer_target(self._viewer_active, "shared", self._source)
+            self.client.set_viewer_target(False, ROUTE_ISOLATED, None)
 
-    def _apply_window_list(self, windows: Any) -> None:
+    def _apply_window_list(self, windows: Any, active_hwnd: Any = None) -> bool:
         if not isinstance(windows, list):
-            return
+            return False
         entries: list[tuple[int, str, bool]] = []
         for item in windows:
             if not isinstance(item, dict):
@@ -1596,34 +1898,48 @@ class MonitorWindow(QMainWindow):
             if not title:
                 title = str(item.get("process_name") or "").split("\\")[-1] or f"窗口 {hwnd}"
             entries.append((hwnd, title, bool(item.get("minimized"))))
-        signature = tuple(entries)
-        if signature == self._window_signature:
-            return
-        self._window_signature = signature
-        selected_hwnd = self._selected_window_hwnd
-        self.window_combo.blockSignals(True)
-        self.window_combo.clear()
-        selected_index = -1
-        for index, (hwnd, title, minimized) in enumerate(entries):
-            short = title if len(title) <= 30 else title[:29] + "…"
-            label = f"{short}（已最小化）" if minimized else short
-            self.window_combo.addItem(label, hwnd)
-            self.window_combo.setItemData(index, title, Qt.ItemDataRole.ToolTipRole)
-            if hwnd == selected_hwnd:
-                selected_index = index
-        if selected_index < 0 and entries:
-            selected_index = 0
-            self._selected_window_hwnd = entries[0][0]
-        if selected_index >= 0:
-            self.window_combo.setCurrentIndex(selected_index)
-        self.window_combo.blockSignals(False)
-        state = str(self._status.get("state") or "idle")
-        running = state in {"running", "paused"}
-        self.window_combo.setEnabled(running and self._owner == "user" and bool(entries) and self._source == "desktop")
-        self.window_label.setVisible(bool(entries))
+        try:
+            new_active = int(active_hwnd or 0)
+        except Exception:
+            new_active = 0
+        active_changed = bool(new_active) and new_active != self._isolated_active_hwnd
+        if new_active:
+            self._isolated_active_hwnd = new_active
+        changed = False
+        if entries != self._isolated_windows:
+            self._isolated_windows = entries
+            changed = True
+        hwnds = [hwnd for hwnd, _title, _minimized in entries]
+        if active_changed and new_active in hwnds:
+            # AI switched its active window: follow it even over a prior manual choice.
+            if self._selected_window_hwnd != new_active:
+                self._selected_window_hwnd = new_active
+                changed = True
+        if self._selected_window_hwnd not in hwnds:
+            fallback = self._isolated_active_hwnd if self._isolated_active_hwnd in hwnds else (hwnds[0] if hwnds else 0)
+            if fallback != self._selected_window_hwnd:
+                self._selected_window_hwnd = fallback
+                changed = True
+        if self._route == ROUTE_ISOLATED and (changed or self._window_combo_signature_value() != self._window_signature):
+            self._sync_window_combo()
+        return changed
 
     def _on_window_activated(self, index: int) -> None:
         if index < 0:
+            return
+        if self._route == ROUTE_SHARED:
+            sid = str(self.window_combo.itemData(index) or "")
+            if not sid or not any(self._session_share_id(s) == sid for s in self._route2_sessions):
+                self._sync_window_combo_selection_index()
+                return
+            if sid != self._shared_window_id:
+                self._shared_window_id = sid
+                self._apply_route_transition()
+                self._update_controls()
+                self._refresh_status_text()
+                self._update_fps_label()
+            return
+        if self._route != ROUTE_ISOLATED:
             return
         hwnd = self.window_combo.itemData(index)
         try:
@@ -1634,8 +1950,10 @@ class MonitorWindow(QMainWindow):
             return
         if self._owner != "user":
             self.video.show_message("请先接管控制，再切换窗口")
+            self._sync_window_combo_selection_index()
             return
         self._selected_window_hwnd = hwnd_int
+        self._sync_window_combo_selection_index()
         self._on_input_message({"type": "input", "action": "window", "op": "activate", "hwnd": hwnd_int})
         self.video.setFocus(Qt.FocusReason.OtherFocusReason)
 
@@ -1645,20 +1963,24 @@ class MonitorWindow(QMainWindow):
         meta = dict(meta or {})
         if isinstance(meta.get("meta"), dict):
             meta = dict(meta["meta"])
-        source_key = self._source_key_for_meta(meta)
         if str(meta.get("source") or "desktop") == "shared":
-            if not meta.get("share_id"):
+            sid = str(meta.get("share_id") or meta.get("session_id") or "")
+            if not sid:
                 return
             meta["source"] = "shared"
+            meta["share_id"] = sid
+            source_key = f"shared:{sid}"
         else:
             meta["source"] = "desktop"
+            source_key = "desktop"
         self._latest_frames[source_key] = (meta, bytes(data))
-        if source_key != self._source_to_key(self._source):
+        if source_key != self._current_source_key():
             return
         self._last_frame_meta = meta
-        is_desktop = source_key == "desktop"
-        if is_desktop:
-            self._apply_window_list(meta.get("windows"))
+        is_isolated = source_key == "desktop" and self._route == ROUTE_ISOLATED
+        if is_isolated:
+            if self._apply_window_list(meta.get("windows"), meta.get("active_hwnd")):
+                self._update_controls()
             self._degraded_hwnds = {
                 int(item.get("hwnd") or 0) for item in (meta.get("degraded_windows") or []) if item.get("hwnd")
             }
@@ -1699,7 +2021,7 @@ class MonitorWindow(QMainWindow):
     def _on_decoded(self, meta: dict[str, Any], image: Any) -> None:
         if self._quitting:
             return
-        if self._source_key_for_meta(meta) != self._source_to_key(self._source):
+        if self._source_key_for_meta(meta) != self._current_source_key():
             return
         self.video.set_image(meta, image)
 
@@ -1947,6 +2269,8 @@ class MonitorWindow(QMainWindow):
             state in {"running", "paused"}
             or bool(self._shared_sessions)
             or self._shared_pending is not None
+            or bool(self._vdd_sessions)
+            or self._vdd_pending is not None
         )
 
     def _on_tray_exit(self, *_: Any) -> None:
@@ -1966,7 +2290,7 @@ class MonitorWindow(QMainWindow):
         box.setWindowTitle("退出监控")
         box.setIcon(QMessageBox.Icon.Question)
         box.setText(
-            "退出将结束虚拟桌面、收回全部共享窗口（窗口还原到原位置），并退出监控窗口和托盘。"
+            "退出将结束隔离桌面、收回全部共享窗口与虚拟桌面VDD（窗口还原到原位置），并退出监控窗口和托盘。"
         )
         cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
         confirm = box.addButton("退出", QMessageBox.ButtonRole.DestructiveRole)

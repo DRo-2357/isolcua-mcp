@@ -119,6 +119,11 @@ class VirtualDesktopSession:
         }
     )
 
+    @property
+    def share_id(self) -> str:
+        """Frame/preview key alias: the single VDD session is keyed by its session id."""
+        return self.session_id
+
     def display_rect_dict(self) -> dict[str, int]:
         return dict((self.display or {}).get("rect") or {})
 

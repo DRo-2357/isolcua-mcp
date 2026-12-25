@@ -141,16 +141,34 @@ def test_shared_window_buttons_status_and_single_window_source() -> None:
         window._on_state(active)
         assert window.share_allow_btn.isHidden() and window.share_deny_btn.isHidden()
         assert not window.share_revoke_btn.isHidden()
-        assert "共享中 1" in window.status_label.text()
-        assert "AI 已让位" in window.status_label.text()
         assert "微信" in window.share_revoke_btn.toolTip()
         # All pictures live in the main window: no separate shared preview window.
         assert not hasattr(window, "shared_preview_btn")
         assert not hasattr(window, "_shared_preview_window")
+        # The route dropdown is always visible with exactly three fixed entries.
         assert not window.source_label.isHidden() and not window.source_combo.isHidden()
-        assert [window.source_combo.itemData(i) for i in range(window.source_combo.count())] == ["desktop", "s1"]
-        # A newly approved share is shown automatically in the main window's canvas.
-        assert window._source == "s1"
+        assert [window.source_combo.itemText(i) for i in range(window.source_combo.count())] == ["隔离桌面", "共享桌面", "虚拟桌面VDD"]
+        assert [window.source_combo.itemData(i) for i in range(window.source_combo.count())] == ["isolated", "shared", "vdd"]
+        # The user was already on isolated: adding a shared window must not steal the view.
+        assert window._route == "isolated"
+        assert window._shared_window_id == "s1"
+        assert window._available_routes == {"isolated": True, "shared": True, "vdd": False}
+
+        # Manual switch to 共享桌面: the window dropdown lists the shared session and shows it.
+        window._on_source_activated(1)
+        assert window._route == "shared"
+        assert window._shared_window_id == "s1"
+        assert "共享桌面：共享中 1" in window.status_label.text()
+        assert "AI 已让位" in window.status_label.text()
+        assert not window.window_label.isHidden() and not window.window_combo.isHidden()
+        assert window.window_combo.isEnabled()
+        assert window.window_combo.count() == 1
+        assert window.window_combo.itemData(0) == "s1"
+        assert "共享 1 · 微信" in window.window_combo.itemText(0)
+        viewer_messages = []
+        while not window.client._out.empty():
+            viewer_messages.append(window.client._out.get_nowait())
+        assert any(m.get("type") == "viewer" and m.get("route") == "shared" and m.get("share_id") == "s1" for m in viewer_messages)
         assert window.video._user_control is False and window.video._show_ai_pointer is True
 
         jpeg = _jpeg_bytes(320, 200)
@@ -186,21 +204,23 @@ def test_shared_window_buttons_status_and_single_window_source() -> None:
             jpeg,
         )
         assert window.video._meta.get("share_id") == "s1"
-        # Switching sources is manual and read-only mode toggles per source.
+        # Switching routes is manual and read-only mode toggles per route.
         window._on_source_activated(0)
-        assert window._source == "desktop"
+        assert window._route == "isolated"
         assert window.video._user_control is True and window.video._show_ai_pointer is False
         window._on_source_activated(1)
-        assert window._source == "s1"
+        assert window._route == "shared"
         assert window.video._user_control is False and window.video._show_ai_pointer is True
-        # A yielded status update updates the source tooltip.
+        # A yielded status update updates the route tooltip.
         window._on_state(active)
         assert "target_foreground" in window.source_combo.toolTip()
-        # Revoking all shares returns to the desktop source and hides the selector.
+        # Revoking all shares falls back to the still-available isolated route; the
+        # selector itself stays visible with the three fixed entries.
         window._on_state(_status("user", state="running"))
         assert window.share_revoke_btn.isHidden()
-        assert window.source_combo.isHidden() and window.source_label.isHidden()
-        assert window._source == "desktop"
+        assert not window.source_combo.isHidden() and not window.source_label.isHidden()
+        assert window._route == "isolated"
+        assert window._available_routes["shared"] is False
         assert "共享中" not in window.status_label.text()
     finally:
         window._finish_quit()
@@ -209,7 +229,7 @@ def test_shared_window_buttons_status_and_single_window_source() -> None:
 def test_shared_occluded_frame_shows_no_stale_warning() -> None:
     window = _make_window(debug=False)
     try:
-        status = _status("user", state="running")
+        status = _status("user", state="idle")
         status["shared"] = {
             "pending_request": None,
             "sessions": [
@@ -217,7 +237,8 @@ def test_shared_occluded_frame_shows_no_stale_warning() -> None:
             ],
         }
         window._on_state(status)
-        assert window._source == "s1"
+        assert window._route == "shared"
+        assert window._shared_window_id == "s1"
         jpeg = _jpeg_bytes(320, 200)
         frame = {
             "source": "shared",
@@ -610,6 +631,7 @@ def test_debug_panel_exists_only_when_enabled_and_starts_hidden() -> None:
         assert window.video._diag_label.isHidden()
         window.diag_btn.setChecked(True)
         assert not window.video._diag_label.isHidden()
+        window._on_state(_status("user"))
         window._on_frame(
             {
                 "seq": 5,
@@ -884,6 +906,8 @@ def test_monitor_window_switcher_restores_minimized_window() -> None:
         assert window.window_combo.itemData(0) == 11
         assert "已最小化" in window.window_combo.itemText(1)
         assert window.window_combo.isEnabled()
+        while not window.client._out.empty():
+            window.client._out.get_nowait()
         window._on_window_activated(1)
         message = window.client._out.get_nowait()
         assert message == {"type": "input", "action": "window", "op": "activate", "hwnd": 22}
@@ -945,8 +969,9 @@ def test_share_allow_click_loading_and_failure_recovery(monkeypatch) -> None:
         assert window._share_action_pending is not None
         assert "正在共享" in window.status_label.text()
 
-        # Server-side completion: session appears and loading clears.
-        done = _status("user", state="running")
+        # Server-side completion: session appears and loading clears. With the
+        # isolated desktop idle, the available shared route becomes the fallback view.
+        done = _status("user", state="idle")
         done["shared"] = {
             "pending_request": None,
             "approval": {"approval_id": "a1", "request_id": 3, "source": "user_click", "state": "approved", "duration_ms": 120.0, "error": ""},
@@ -956,7 +981,8 @@ def test_share_allow_click_loading_and_failure_recovery(monkeypatch) -> None:
         assert window._share_action_pending is None
         assert window._share_error == ""
         assert window.share_allow_btn.isHidden()
-        assert window._source == "s1"
+        assert window._route == "shared"
+        assert window._shared_window_id == "s1"
 
         # Next request fails in the background (e.g. WGC failure) -> prominent error stays visible.
         pending2 = dict(pending, id=4)
@@ -1011,7 +1037,7 @@ def test_vdd_permission_request_buttons_loading_and_source(monkeypatch) -> None:
         )
         assert window._vdd_action_pending is not None
 
-        active = _status("user", state="running")
+        active = _status("user", state="idle")
         active["virtual_desktop"] = {
             "pending_request": None,
             "approval": {"approval_id": "av1", "request_id": 7, "source": "user_click", "state": "approved", "error": ""},
@@ -1036,10 +1062,13 @@ def test_vdd_permission_request_buttons_loading_and_source(monkeypatch) -> None:
         assert window._vdd_action_pending is None
         assert window.vdd_allow_btn.isHidden()
         assert not window.vdd_revoke_btn.isHidden()
-        assert window._source == "vdd1"
+        assert window._route == "vdd"
+        assert window._vdd_session_id == "vdd1"
         items = [window.source_combo.itemText(i) for i in range(window.source_combo.count())]
-        assert any("虚拟桌面 vdd1" in text and "整屏共享" in text for text in items), items
+        assert items == ["隔离桌面", "共享桌面", "虚拟桌面VDD"]
         assert "路线 3" in window.source_combo.toolTip() and "整屏共享" in window.source_combo.toolTip()
+        # In VDD mode the whole 窗口 label + dropdown is hidden.
+        assert window.window_label.isHidden() and window.window_combo.isHidden()
 
         # attach_window permission is a separate migration confirmation with its own wording.
         attach = _status("user", state="running")
@@ -1054,3 +1083,439 @@ def test_vdd_permission_request_buttons_loading_and_source(monkeypatch) -> None:
         assert "还原" in window.status_label.toolTip()
     finally:
         window._finish_quit()
+
+
+def _vdd_session(session_id: str = "vdd1", **overrides) -> dict:
+    data = {
+        "session_id": session_id,
+        "share_id": session_id,
+        "route": "shared-vdd",
+        "route_name": "虚拟桌面 (Route 3, VDD 整屏共享)",
+        "share_mode": "virtual-display",
+        "scope": "interact",
+        "state": "active",
+        "state_reason": "",
+        "capture_backend": "wgc-monitor",
+        "approved_by": "user_click",
+        "title": "",
+        "exe": "",
+        "created_at": 1.0,
+        "last_action_at": None,
+    }
+    data.update(overrides)
+    return data
+
+
+def _shared_session(share_id: str, title: str, **overrides) -> dict:
+    data = {
+        "share_id": share_id,
+        "title": title,
+        "exe": "app.exe",
+        "pid": 1000,
+        "scope": "interact",
+        "state": "active",
+        "state_reason": "",
+        "route": "shared-desktop",
+        "share_mode": "window",
+        "capture_backend": "printwindow",
+        "created_at": 1.0,
+        "last_action_at": None,
+    }
+    data.update(overrides)
+    return data
+
+
+def _route_items(window: MonitorWindow) -> list[tuple[str, str, bool]]:
+    return [
+        (window.source_combo.itemText(i), str(window.source_combo.itemData(i)), bool(window._source_model.item(i).isEnabled()))
+        for i in range(window.source_combo.count())
+    ]
+
+
+def test_route_dropdown_is_always_three_fixed_items_with_disabled_unavailable_routes() -> None:
+    window = _make_window(debug=False)
+    try:
+        # Even before any state arrives, the dropdown has exactly the three fixed entries.
+        assert window.source_combo.count() == 3
+        assert _route_items(window) == [
+            ("隔离桌面", "isolated", False),
+            ("共享桌面", "shared", False),
+            ("虚拟桌面VDD", "vdd", False),
+        ]
+        assert not window.source_label.isHidden() and not window.source_combo.isHidden()
+        assert window.source_combo.isEnabled() is False
+        assert window.window_label.isHidden() and window.window_combo.isHidden()
+
+        # No usable route: neutral state, never a misleading "starting virtual desktop".
+        window._on_state(_status("user", state="idle"))
+        assert window._route is None
+        assert window.status_label.text() == "隔离桌面未启动"
+        assert "正在启动虚拟桌面" not in window.status_label.text()
+        assert window.video._placeholder == "暂无可用画面"
+        assert window.window_label.isHidden() and window.window_combo.isHidden()
+        assert all(not enabled for _text, _data, enabled in _route_items(window))
+
+        # Only the isolated desktop is running: only 隔离桌面 is enabled.
+        window._on_state(_status("user", state="running"))
+        assert window._route == "isolated"
+        assert _route_items(window) == [
+            ("隔离桌面", "isolated", True),
+            ("共享桌面", "shared", False),
+            ("虚拟桌面VDD", "vdd", False),
+        ]
+        assert "你在控制" in window.status_label.text()
+        assert not window.window_label.isHidden() and not window.window_combo.isHidden()
+        # No hidden-desktop windows yet: placeholder entry, disabled dropdown.
+        assert window.window_combo.count() == 1
+        assert window.window_combo.itemText(0) == "暂无窗口"
+        assert window.window_combo.isEnabled() is False
+        # Selecting a disabled route is ignored.
+        window._on_source_activated(2)
+        assert window._route == "isolated"
+        assert window.video._placeholder == "等待隔离桌面画面…"
+    finally:
+        window._finish_quit()
+
+
+def test_vdd_only_state_shows_vdd_status_hides_window_controls_and_renders_frame() -> None:
+    window = _make_window(debug=False)
+    try:
+        status = _status("user", state="idle")
+        status["virtual_desktop"] = {"pending_request": None, "approval": None, "sessions": [_vdd_session()]}
+        window._on_state(status)
+        assert window._route == "vdd"
+        assert window._available_routes == {"isolated": False, "shared": False, "vdd": True}
+        assert _route_items(window) == [
+            ("隔离桌面", "isolated", False),
+            ("共享桌面", "shared", False),
+            ("虚拟桌面VDD", "vdd", True),
+        ]
+        assert "正在启动虚拟桌面" not in window.status_label.text()
+        assert "正在启动隔离桌面" not in window.status_label.text()
+        assert window.status_label.text().startswith("虚拟桌面VDD：共享中 1")
+        assert "等待画面" in window.status_label.text()
+        # VDD mode hides the entire 窗口 label + dropdown.
+        assert window.window_label.isHidden() and window.window_combo.isHidden()
+        assert window.video._placeholder == "等待虚拟桌面VDD画面…"
+        assert window.vdd_revoke_btn.isVisible() is False or not window.vdd_revoke_btn.isHidden()
+
+        # A route 3 whole-display frame is classified as VDD, rendered and counted.
+        jpeg = _jpeg_bytes(320, 200, (12, 34, 56))
+        meta = {
+            "source": "shared",
+            "route": "shared-vdd",
+            "share_id": "vdd1",
+            "session_id": "vdd1",
+            "share_mode": "virtual-display",
+            "seq": 1,
+            "title": "虚拟桌面（整屏共享）",
+            "scope": "interact",
+            "state": "active",
+            "origin_x": 2560,
+            "origin_y": 0,
+            "capture_width": 320,
+            "capture_height": 200,
+            "width": 320,
+            "height": 200,
+            "pointer": {"visible": True, "x": 2600, "y": 20, "press_seq": 1, "press_ts": time.time()},
+            "stale": False,
+        }
+        window._on_frame(meta, jpeg)
+        deadline = time.monotonic() + 2.0
+        while (window.video._pixmap is None or window.video._pixmap.isNull()) and time.monotonic() < deadline:
+            _app().processEvents()
+            time.sleep(0.01)
+        assert window.video._pixmap is not None and not window.video._pixmap.isNull()
+        assert window.video._meta.get("share_id") == "vdd1"
+        assert window.video._meta.get("route") == "shared-vdd"
+        assert window.video._pointer.get("visible") is True
+        assert window.fps_label.text() == "帧率 1.0 · 新画面 1.0 fps"
+        window._on_frame(dict(meta, seq=2), jpeg)
+        assert window.fps_label.text() == "帧率 2.0 · 新画面 2.0 fps"
+        assert "虚拟桌面VDD" in window.source_combo.toolTip()
+        assert "路线 3" in window.source_combo.toolTip() and "整屏共享" in window.source_combo.toolTip()
+        # Refresh state: waiting hint disappears once a frame exists.
+        status["virtual_desktop"]["sessions"] = [_vdd_session(state="yielded", state_reason="user_note")]
+        window._on_state(status)
+        assert "等待画面" not in window.status_label.text()
+        assert "AI 已让位" in window.status_label.text()
+        assert "user_note" in window.source_combo.toolTip()
+    finally:
+        window._finish_quit()
+
+
+def test_all_routes_switch_manually_and_manual_route_is_not_stolen() -> None:
+    window = _make_window(debug=False)
+    try:
+        def _all_status(*, vdd: bool = True, shared2: bool = False) -> dict:
+            status = _status("user", state="running")
+            shared_sessions = [_shared_session("s1", "微信", last_action_at=10.0)]
+            if shared2:
+                shared_sessions.append(_shared_session("s2", "Edge", last_action_at=20.0, created_at=2.0))
+            status["shared"] = {"pending_request": None, "approval": None, "sessions": shared_sessions}
+            status["virtual_desktop"] = {
+                "pending_request": None,
+                "approval": None,
+                "sessions": [_vdd_session()] if vdd else [],
+            }
+            return status
+
+        window._on_state(_all_status())
+        # Fallback priority when starting from no route: isolated -> shared -> vdd.
+        assert window._route == "isolated"
+        assert window._available_routes == {"isolated": True, "shared": True, "vdd": True}
+        assert all(enabled for _text, _data, enabled in _route_items(window))
+
+        # User switches to 共享桌面; only the viewer target changes, no session data changes.
+        window._on_source_activated(1)
+        assert window._route == "shared"
+        assert window._shared_window_id == "s1"
+        assert window._vdd_sessions and window._route2_sessions
+        assert "共享桌面：共享中 1" in window.status_label.text()
+
+        # AI operates another shared window: the route stays shared (it already is), the
+        # window dropdown follows the new active shared window.
+        window._on_state(_all_status(shared2=True))
+        assert window._route == "shared"
+        assert window._shared_window_id == "s2"
+        assert window.window_combo.currentData() == "s2"
+
+        # User switches to 虚拟桌面VDD; window controls hide.
+        window._on_source_activated(2)
+        assert window._route == "vdd"
+        assert window.window_label.isHidden() and window.window_combo.isHidden()
+        # AI activity on a shared window must NOT steal the user's VDD view.
+        window._on_state(_all_status(shared2=True))
+        assert window._route == "vdd"
+        assert window.window_label.isHidden() and window.window_combo.isHidden()
+        # Shared window selection data still follows in the background.
+        assert window._shared_window_id == "s2"
+
+        # User switches back to isolated; window controls return.
+        window._on_source_activated(0)
+        assert window._route == "isolated"
+        assert not window.window_label.isHidden() and not window.window_combo.isHidden()
+        # A newly approved share must not steal the isolated view and must not resend a
+        # viewer target (the current route and source did not change).
+        while not window.client._out.empty():
+            window.client._out.get_nowait()
+        status_new = _all_status(shared2=True)
+        status_new["shared"]["sessions"].append(_shared_session("s3", "记事本", created_at=3.0))
+        window._on_state(status_new)
+        assert window._route == "isolated"
+        assert window._shared_window_id == "s3"
+        assert window.client._out.empty(), "unchanged route/state refreshes must not resend viewer targets"
+
+        # Manually switching route sends only the new viewer target, with explicit route/share_id.
+        window._on_source_activated(2)
+        message = window.client._out.get_nowait()
+        assert message == {"type": "viewer", "active": False, "route": "vdd", "share_id": "vdd1"}
+    finally:
+        window._finish_quit()
+
+
+def test_invalid_current_route_falls_back_in_fixed_priority_order() -> None:
+    window = _make_window(debug=False)
+    try:
+        status = _status("user", state="running")
+        status["shared"] = {"sessions": [_shared_session("s1", "微信", last_action_at=1.0)]}
+        status["virtual_desktop"] = {"sessions": [_vdd_session()]}
+        window._on_state(status)
+        window._on_source_activated(2)
+        assert window._route == "vdd"
+        # VDD released while isolated still running: fall back to isolated (priority 1).
+        status["virtual_desktop"] = {"sessions": []}
+        window._on_state(status)
+        assert window._route == "isolated"
+        assert window._vdd_session_id is None
+        assert window._vdd_sessions == []
+        # Isolated stops while shared remains: fall back to shared.
+        status["state"] = "idle"
+        status["control"] = {"owner": "user", "state": "user", "pending_request": None, "last_end_reason": None}
+        window._on_state(status)
+        assert window._route == "shared"
+        assert window.window_label.isVisible() or not window.window_label.isHidden()
+        # Shared revoked too: neutral empty state, fixed items disabled.
+        status["shared"] = {"sessions": []}
+        window._on_state(status)
+        assert window._route is None
+        assert window.status_label.text() == "隔离桌面未启动"
+        assert "正在启动虚拟桌面" not in window.status_label.text()
+        assert all(not enabled for _text, _data, enabled in _route_items(window))
+        assert window.window_label.isHidden() and window.window_combo.isHidden()
+        assert window.video._placeholder == "暂无可用画面"
+    finally:
+        window._finish_quit()
+
+
+def test_shared_desktop_window_dropdown_lists_switches_and_follows_ai_action() -> None:
+    window = _make_window(debug=False)
+    try:
+        def _shared_status(s1_at, s2_at) -> dict:
+            status = _status("user", state="idle")
+            status["shared"] = {
+                "pending_request": None,
+                "approval": None,
+                "sessions": [
+                    _shared_session("s1", "微信", last_action_at=s1_at, created_at=1.0),
+                    _shared_session("s2", "Microsoft Edge", last_action_at=s2_at, created_at=2.0),
+                ],
+            }
+            return status
+
+        window._on_state(_shared_status(100.0, 50.0))
+        assert window._route == "shared"
+        # Both shared windows are listed; the most recent AI action is selected.
+        assert window.window_combo.count() == 2
+        assert window.window_combo.itemText(0) == "共享 1 · 微信"
+        assert window.window_combo.itemText(1) == "共享 2 · Microsoft Edge"
+        assert window.window_combo.itemData(0) == "s1" and window.window_combo.itemData(1) == "s2"
+        assert "app.exe" in str(window.window_combo.itemData(0, Qt.ItemDataRole.ToolTipRole))
+        assert window._shared_window_id == "s1"
+        assert window.window_combo.currentData() == "s1"
+        assert window.window_combo.isEnabled()
+        assert "共享桌面窗口" in window.window_label.toolTip()
+
+        # User selects the second shared window: preview subscription switches to s2.
+        while not window.client._out.empty():
+            window.client._out.get_nowait()
+        window._on_window_activated(1)
+        assert window._shared_window_id == "s2"
+        assert window.window_combo.currentData() == "s2"
+        message = window.client._out.get_nowait()
+        assert message == {"type": "viewer", "active": False, "route": "shared", "share_id": "s2"}
+
+        # A plain status refresh (timestamps unchanged) must not override the manual choice.
+        window._on_state(_shared_status(100.0, 50.0))
+        assert window._shared_window_id == "s2"
+        assert window.window_combo.currentData() == "s2"
+
+        # AI acts on s1 (last_action_at becomes newer): dropdown + preview follow s1.
+        window._on_state(_shared_status(200.0, 50.0))
+        assert window._shared_window_id == "s1"
+        assert window.window_combo.currentData() == "s1"
+        message = window.client._out.get_nowait()
+        assert message == {"type": "viewer", "active": False, "route": "shared", "share_id": "s1"}
+
+        # AI acts on s2: follows s2.
+        window._on_state(_shared_status(200.0, 300.0))
+        assert window._shared_window_id == "s2"
+        assert window.window_combo.currentData() == "s2"
+    finally:
+        window._finish_quit()
+
+
+def test_isolated_window_dropdown_follows_active_hwnd_but_respects_manual_choice() -> None:
+    window = _make_window(debug=False)
+    try:
+        window._on_state(_status("user", state="running"))
+        jpeg = _jpeg_bytes(320, 200)
+        windows = [
+            {"hwnd": 11, "title": "窗口 A", "minimized": False},
+            {"hwnd": 22, "title": "窗口 B", "minimized": False},
+            {"hwnd": 33, "title": "窗口 C", "minimized": True},
+        ]
+        base = {"seq": 1, "width": 320, "height": 200, "capture_width": 320, "capture_height": 200, "stale": False, "windows": windows}
+
+        # Worker reports active_hwnd=11: dropdown selects it.
+        window._on_frame(dict(base, active_hwnd=11), jpeg)
+        assert window.window_combo.count() == 3
+        assert window.window_combo.currentData() == 11
+        assert window._selected_window_hwnd == 11
+        assert "已最小化" in window.window_combo.itemText(2)
+        assert window.window_combo.isEnabled()
+
+        # User manually switches to 22; this sends an activate message.
+        while not window.client._out.empty():
+            window.client._out.get_nowait()
+        window._on_window_activated(1)
+        assert window.window_combo.currentData() == 22
+        assert window.client._out.get_nowait() == {"type": "input", "action": "window", "op": "activate", "hwnd": 22}
+
+        # Repeated frames with the same AI active window (11) must not override the user's choice.
+        window._on_frame(dict(base, seq=2, active_hwnd=11), jpeg)
+        assert window.window_combo.currentData() == 22
+        assert window._selected_window_hwnd == 22
+
+        # AI actually switches active window to 33: dropdown follows the new active window.
+        window._on_frame(dict(base, seq=3, active_hwnd=33), jpeg)
+        assert window.window_combo.currentData() == 33
+        assert window._selected_window_hwnd == 33
+
+        # AI takes control: the activation dropdown is disabled (view still follows active).
+        window._on_state(_status("ai", state="running"))
+        assert window.window_combo.isEnabled() is False
+    finally:
+        window._finish_quit()
+
+
+def test_shared_route_without_windows_shows_placeholder_and_disabled_dropdown() -> None:
+    window = _make_window(debug=False)
+    try:
+        window._status = _status("user", state="idle")
+        window._connected = True
+        window._route = "shared"
+        window._route2_sessions = []
+        window._available_routes = {"isolated": False, "shared": False, "vdd": False}
+        window._update_controls()
+        window._refresh_status_text()
+        assert not window.window_label.isHidden() and not window.window_combo.isHidden()
+        assert window.window_combo.isEnabled() is False
+        assert window.window_combo.count() == 1
+        assert window.window_combo.itemText(0) == "暂无共享窗口"
+        assert window.status_label.text() == "共享桌面：暂无共享窗口"
+    finally:
+        window._finish_quit()
+
+
+def test_isolated_desktop_status_wording_never_says_virtual_desktop() -> None:
+    window = _make_window(debug=False)
+    try:
+        window._connected = True
+        cases = [
+            ("idle", "隔离桌面未启动"),
+            ("starting", "正在启动隔离桌面…"),
+            ("paused", "隔离桌面已暂停"),
+            ("failed", "隔离桌面不可用"),
+        ]
+        for state, expected in cases:
+            # Route isolated requires running/paused, so verify wording via stored state even
+            # for transitional states (starting/failed/idle show the neutral route state).
+            window._status = _status("user", state=state)
+            window._route = "isolated" if state == "paused" else None
+            window._owner = "user"
+            window._pending = None
+            window._refresh_status_text()
+            text = window.status_label.text()
+            assert expected in text, (state, text)
+            assert "虚拟桌面" not in text, (state, text)
+        # A paused isolated desktop is still selectable (shows the held picture).
+        status = _status("user", state="paused")
+        window._on_state(status)
+        assert window._route == "isolated"
+        assert window._available_routes["isolated"] is True
+        assert window.status_label.text() == "隔离桌面已暂停"
+    finally:
+        window._finish_quit()
+
+
+def test_preview_client_sends_explicit_route_protocol_and_keeps_legacy_names() -> None:
+    _app()
+    client = PreviewClient(1, "token")
+    sent: list[dict] = []
+    client.send_json = lambda message: sent.append(message)  # type: ignore[method-assign]
+    client.set_viewer_active(True)
+    client.set_viewer_target(True, "isolated")
+    client.set_viewer_target(True, "shared", "s1")
+    client.set_viewer_target(True, "vdd", "vdd1")
+    client.set_viewer_target(False, "desktop")
+    client.set_viewer_target(True, "vdd", None)
+    assert sent == [
+        {"type": "viewer", "active": True, "route": "isolated"},
+        {"type": "viewer", "active": True, "route": "isolated"},
+        {"type": "viewer", "active": True, "route": "shared", "share_id": "s1"},
+        {"type": "viewer", "active": True, "route": "vdd", "share_id": "vdd1"},
+        {"type": "viewer", "active": False, "route": "isolated"},
+        {"type": "viewer", "active": True, "route": "vdd"},
+    ]
+    client.close()

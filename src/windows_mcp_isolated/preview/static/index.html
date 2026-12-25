@@ -276,7 +276,7 @@
   }
 
   function sendPointer(event, e, clicks) {
-    if (!isUserControl()) { toast('请先点击「接管控制」再操作虚拟桌面'); return false; }
+    if (!isUserControl()) { toast('请先点击「接管控制」再操作隔离桌面'); return false; }
     const [nx, ny] = normCoords(e);
     const buttons = e.buttons || 0;
     send({
@@ -377,7 +377,7 @@
   const wrap = $('screenWrap');
   wrap.addEventListener('contextmenu', (e) => e.preventDefault());
   frame.addEventListener('pointerdown', (e) => {
-    if (!isUserControl()) { toast('请先点击「接管控制」再操作虚拟桌面'); return; }
+    if (!isUserControl()) { toast('请先点击「接管控制」再操作隔离桌面'); return; }
     e.preventDefault();
     $('ime').focus({ preventScroll: true });
     try { frame.setPointerCapture(e.pointerId); } catch {}
@@ -411,7 +411,7 @@
   frame.addEventListener('pointerup', endPointer);
   frame.addEventListener('pointercancel', endPointer);
   frame.addEventListener('wheel', (e) => {
-    if (!isUserControl()) { toast('请先点击「接管控制」再操作虚拟桌面'); return; }
+    if (!isUserControl()) { toast('请先点击「接管控制」再操作隔离桌面'); return; }
     e.preventDefault();
     const [nx, ny] = normCoords(e);
     let dx = e.deltaX, dy = e.deltaY;

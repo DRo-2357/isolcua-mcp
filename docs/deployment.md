@@ -179,9 +179,9 @@ uv run isolcua-mcp doctor --probe
 
 - `command` 使用项目 `.venv` 中的 `uv run isolcua-mcp serve`，`cwd: "."` 指当前项目根目录；**不要**写入全局 OpenCode 配置或全局 `PATH`。
 - 关键变量：
-  - `WMIS_MONITOR=on`：监控窗口/托盘随会话或共享/虚拟桌面请求自动拉起；设为 `off` 时不启动监控（路线 3 虚拟桌面按需挂载也不会发生，`VirtualDesktop` 会明确报 `VDD_UNAVAILABLE`）。
+  - `WMIS_MONITOR=on`：监控窗口/托盘随隔离桌面会话、共享桌面或虚拟桌面VDD 请求自动拉起；设为 `off` 时不启动监控（路线 3 虚拟桌面VDD按需挂载也不会发生，`VirtualDesktop` 会明确报 `VDD_UNAVAILABLE`）。
   - `WMIS_PREVIEW_FPS=10`、`WMIS_PREVIEW_RESOLUTION=1080p`：预览上限与分辨率框（工具栏可切 30/10/5、1080p/720p/480p）。
-  - `WMIS_CONTROL_CONSENT_SECONDS=10`、`WMIS_SHARED_CONSENT_SECONDS=10`：隐藏桌面控制申请 / 共享或虚拟桌面权限申请的同意倒计时（到期且未被拒绝自动同意；AI 不能自行批准）。
+  - `WMIS_CONTROL_CONSENT_SECONDS=10`、`WMIS_SHARED_CONSENT_SECONDS=10`：隔离桌面控制申请 / 共享桌面或虚拟桌面VDD权限申请的同意倒计时（到期且未被拒绝自动同意；AI 不能自行批准）。
   - `WMIS_VDD_MODE`：`prefer`（默认；`VirtualDesktop` 在 VDD+WGC 可用时走路线 3，不可用时明确报错并提示路线 2）/ `off`（禁用路线 3，`ShareWindow` 路线 2 始终可用）/ `require`（同 prefer 的显式严格语义，不可用报 `VDD_UNAVAILABLE`）。
   - `WMIS_VDD_LIFECYCLE`：`monitor`（默认；监控进程存活期间挂载 VDD，退出/停止/崩溃移除）、`always`（旧行为，不改拓扑，驱动常驻显示）、`visible`（仅监控窗口可见且未最小化时挂载）。
 - 修改 `opencode.json` 或升级代码后，需要**重启 MCP**：在 OpenCode 中重启当前会话/重新打开 OpenCode（或重新加载 MCP servers），使新配置和新代码生效。
@@ -193,8 +193,9 @@ uv run isolcua-mcp doctor --probe
     - `virtual_desktop.pending_request/approval/sessions` 与 `shared.pending_request/approval/sessions`。
 - 首次路径选择：
   - 路线 1 隔离桌面：`IsolationControl(action='start')` + 桌面工具（`Screenshot/Snapshot/Click/...`）。
-  - 路线 2 窗口共享：`ShareWindow(action='list')` → `ShareWindow(action='start', window_id=..., scope='observe'|'interact', placement='keep')` → `target="shared:<share_id>"`。`placement='auto'|'virtual'` 会明确报错并提示改用 `VirtualDesktop`。
-  - 路线 3 虚拟桌面：`VirtualDesktop(action='request', scope='observe'|'interact', window_id=可选)` → 监控窗口“允许使用虚拟桌面 / 拒绝虚拟桌面”（初始权限需用户批准/10 秒倒计时，点击后立即显示“正在共享…”，失败显示错误条）→ `target="vdd"`。批准后整个虚拟桌面是授权 AI 工作区：VDD 上所有非 shell 窗口（含其他进程）均可观察和接收 posted 输入；`VirtualDesktop(action='attach_window', window_id=...)` 免二次确认即时迁入任意用户窗口（最小化/隐藏窗口直接还原到 VDD，原位置/状态记录 journal 并在释放/收回时还原）；`minimize_window`/`maximize_window`/`restore_window`/`close_window` 操作 VDD 窗口；`VirtualDesktop(action='release')` 释放并还原所有迁移窗口。
+  - 路线 2 共享桌面：`ShareWindow(action='list')` → `ShareWindow(action='start', window_id=..., scope='observe'|'interact', placement='keep')` → `target="shared:<share_id>"`。`placement='auto'|'virtual'` 会明确报错并提示改用 `VirtualDesktop`。
+  - 路线 3 虚拟桌面VDD：`VirtualDesktop(action='request', scope='observe'|'interact', window_id=可选)` → 监控窗口“允许使用虚拟桌面 / 拒绝虚拟桌面”（初始权限需用户批准/10 秒倒计时，点击后立即显示“正在共享…”，失败显示错误条）→ `target="vdd"`。批准后整个虚拟桌面是授权 AI 工作区：VDD 上所有非 shell 窗口（含其他进程）均可观察和接收 posted 输入；`VirtualDesktop(action='attach_window', window_id=...)` 免二次确认即时迁入任意用户窗口（最小化/隐藏窗口直接还原到 VDD，原位置/状态记录 journal 并在释放/收回时还原）；`minimize_window`/`maximize_window`/`restore_window`/`close_window` 操作 VDD 窗口；`VirtualDesktop(action='release')` 释放并还原所有迁移窗口。
+  - 监控窗口“画面路线”固定三项按顺序 `隔离桌面 / 共享桌面 / 虚拟桌面VDD`（不可用置灰；用户手动选择不被 AI 活动抢走，当前路线失效按固定优先级回退）；`窗口` 下拉仅在隔离桌面/共享桌面显示并跟随 AI 当前操作窗口，`虚拟桌面VDD` 模式隐藏整个窗口 label+dropdown。
   - 若 `WMIS_VDD_MODE=prefer` 且 VDD 不可用：`VirtualDesktop` 返回 `VDD_UNAVAILABLE`（不抓主屏）；`WMIS_VDD_MODE=off` 时只使用路线 2。
 
 ---
@@ -214,7 +215,8 @@ uv run isolcua-mcp doctor --probe
 
 - [ ] 启动监控（`IsolationControl(action='start')` 或 `VirtualDesktop(action='request')` 自动拉起）后：`IsolationStatus.vdd.attached=true`，虚拟显示器自动出现为 1920×1080 非主屏（1920×1080 且非主屏/不与物理屏重叠）。
 - [ ] 路线 3 真实流程（Edge）：`VirtualDesktop(action='request', scope='interact', window_id=<Edge 窗口>)` → 监控点击“允许使用虚拟桌面”（或倒计时）→ 日志 `.runtime/logs/controller.log` 记录 `VirtualDesktop:approve ... source=user_click|auto_countdown ... stages=...` → `Screenshot(target='vdd')` 为 1920×1080 整屏 → `Snapshot(target='vdd')` 标注并点击应用内弹窗/菜单（如收藏夹 College → 上海海事大学）→ 弹窗出现在整屏画面且可点 → `VirtualDesktop(action='release')` 还原窗口到原显示器/原 rect 且 `.runtime/vdd-journal.json` 清除。
-- [ ] 托盘「退出」/`IsolationControl(action='stop')`：先还原全部共享/虚拟桌面窗口，再从显示拓扑移除 VDD（鼠标不能滑入），物理屏布局不变；重新启动监控后 VDD 再次出现。
+- [ ] 监控三路线 UI：VDD 会话活跃时监控实时显示整屏 WGC 帧（不空白、帧率 > 0），状态为 `虚拟桌面VDD：…` 而非“正在启动虚拟桌面…”；`画面路线` 固定三项按顺序 `隔离桌面 / 共享桌面 / 虚拟桌面VDD`，VDD 时“窗口”label+下拉隐藏；隔离桌面/共享桌面时显示窗口下拉并跟随 AI 当前活动窗口；用户手动选择的路线不被 AI 其他路线操作抢走，当前路线失效按固定优先级回退。
+- [ ] 托盘「退出」/`IsolationControl(action='stop')`：先还原全部共享桌面/虚拟桌面VDD窗口，再从显示拓扑移除 VDD（鼠标不能滑入），物理屏布局不变；重新启动监控后 VDD 再次出现。
 - [ ] 路线 2（`WMIS_VDD_MODE=off` 或 `ShareWindow(... placement='keep')`）回归：窗口级 `PrintWindow` + posted 输入正常，集成测试 `tests/integration/test_shared_window.py` 通过。
 - [ ] OpenCode 项目级配置生效：工具列表含 `VirtualDesktop`/`ShareWindow`；监控窗口中文文案与审批按钮/错误条正常显示。
 
@@ -245,4 +247,4 @@ uv run isolcua-mcp doctor --probe
 - **不修改系统策略**：不修改 Test Signing / Secure Boot / 驱动签名强制；不安装/卸载驱动。
 - **运行时产物**：`.runtime/`（日志、拓扑快照、journal、预览 URL/token、临时截图/探针）已被 `.gitignore` 忽略，不要提交。
 - **许可证与第三方声明**：项目根目录 `LICENSE`（MIT）、`THIRD_PARTY_NOTICES.md`、`third_party/windows-mcp/`（上游 Windows-MCP 语义/改编记录与 MIT 声明）、`third_party/virtual-display/`（MttVDD 参考与 MIT 声明）。驱动本体由上游按其许可证分发。
-- **安全边界**：隔离桌面与共享/虚拟桌面模式都不是安全沙盒（同账号、同文件系统、同网络）；路线 3 仅抓取虚拟显示器，绝不抓取主屏；AI 对真实窗口仅使用 posted 消息输入，不激活用户窗口、不移动物理鼠标键盘、不碰系统剪贴板。
+- **安全边界**：隔离桌面、共享桌面与虚拟桌面VDD都不是安全沙盒（同账号、同文件系统、同网络）；路线 3 仅抓取虚拟显示器，绝不抓取主屏；AI 对真实窗口仅使用 posted 消息输入，不激活用户窗口、不移动物理鼠标键盘、不碰系统剪贴板。

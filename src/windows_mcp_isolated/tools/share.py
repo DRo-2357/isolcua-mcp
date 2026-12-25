@@ -25,11 +25,11 @@ def register(mcp: Any) -> None:
     @mcp.tool(
         name="ShareWindow",
         description=(
-            "Route 2: share ONE existing user-owned window on the real desktop with AI in the background "
+            "Route 2 共享桌面: share ONE existing user-owned window on the real desktop with AI in the background "
             "(PrintWindow capture + posted window messages; window-level only). "
-            "Route 1 is the hidden isolated desktop (AI opens its own windows); Route 3 (whole virtual display, "
-            "VDD full-screen WGC capture) is requested separately with the VirtualDesktop tool and operated with "
-            "target='vdd'. ShareWindow no longer accepts placement='auto'|'virtual' (those return an explicit error "
+            "Route 1 隔离桌面 is the hidden isolated desktop (AI opens its own windows); Route 3 虚拟桌面VDD "
+            "(whole virtual display, VDD full-screen WGC capture) is requested separately with the VirtualDesktop tool "
+            "and operated with target='vdd'. ShareWindow no longer accepts placement='auto'|'virtual' (those return an explicit error "
             "pointing to VirtualDesktop). "
             "Route 2 limitations: window-level sharing does not capture or click top-level popups/menus/dialogs "
             "created as separate HWNDs by the app (content inside the same HWND still works); occluded Chromium/video "

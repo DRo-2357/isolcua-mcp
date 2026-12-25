@@ -14,7 +14,7 @@ def register(mcp: Any) -> None:
     @mcp.tool(
         name="DisplayInventory",
         description=(
-            "Read display layout and DPI metadata for the hidden desktop (virtual screen bounds, "
+            "Read display layout and DPI metadata for the Route 1 隔离桌面 (hidden isolated desktop; virtual screen bounds, "
             "resolution, orientation, effective DPI, scale). Read-only."
         ),
         annotations=ToolAnnotations(

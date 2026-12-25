@@ -53,6 +53,19 @@ def _unchanged_interval() -> float:
         return 0.0
 
 
+def _select_active_hwnd(foreground: int, last_focus: int, window_hwnds: list[int]) -> int:
+    """Pick the isolated desktop's active window from frame metadata sources.
+
+    Prefer the foreground window of the hidden desktop, then the last window that
+    received AI input (App switch / click / type), then the topmost visible window.
+    """
+    hwnds = [int(h) for h in window_hwnds if h]
+    for candidate in (int(foreground or 0), int(last_focus or 0)):
+        if candidate and candidate in hwnds:
+            return candidate
+    return hwnds[0] if hwnds else 0
+
+
 class WorkerRuntime:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -118,6 +131,25 @@ class WorkerRuntime:
             diag=self.diag,
             adaptive=bool(self.config["preview_adaptive"]),
         )
+
+    def _active_hwnd(self) -> int:
+        """Current AI-active window on the hidden desktop (for the monitor window dropdown)."""
+        try:
+            foreground = int(api.get_foreground_window() or 0)
+        except Exception:
+            foreground = 0
+        try:
+            hwnds = [int(record.hwnd) for record in self.registry.list_windows()]
+        except Exception:
+            hwnds = []
+        last_focus = int(self._last_focus_hwnd or 0)
+        if last_focus and hwnds and last_focus not in hwnds:
+            try:
+                if api.is_window(last_focus):
+                    hwnds.append(last_focus)
+            except Exception:
+                pass
+        return _select_active_hwnd(foreground, last_focus, hwnds)
 
     def diagnostics(self) -> dict[str, Any]:
         """Counters + latency samples for the render pipeline (read-only, cheap)."""
@@ -233,6 +265,7 @@ class WorkerRuntime:
                 pointer=self.input_router.ai_pointer_state(),
                 include_displays=True,
             )
+            result.active_hwnd = self._active_hwnd()
             elapsed_ms = (time.monotonic() - started) * 1000
             self.diag.inc("tool_captures")
             self.diag.observe("compose", elapsed_ms)
@@ -284,7 +317,19 @@ class WorkerRuntime:
         if method == "preview.input":
             # Keep the input hot path free of UIA/tab-follow work: blocking here would
             # queue every mouse move behind a several-hundred-ms UIA query.
-            return self.input_router.preview_input(params)
+            result = self.input_router.preview_input(params)
+            if (
+                isinstance(result, dict)
+                and str(params.get("action") or "") == "window"
+                and result.get("op") == "activate"
+                and result.get("hwnd")
+            ):
+                # The monitor window switcher activated a window: keep active_hwnd in sync.
+                try:
+                    self._last_focus_hwnd = int(result["hwnd"])
+                except Exception:
+                    pass
+            return result
         if method == "preview.start":
             return self.set_preview_active(True, params)
         if method == "preview.stop":
@@ -440,6 +485,7 @@ class WorkerRuntime:
         # Full-screen flag is guaranteed by region=None/display=None.
         result.fullscreen = True
         result.pointer = self.input_router.ai_pointer_state()
+        result.active_hwnd = self._active_hwnd()
         return result
 
     def handle_preview(self, method: str, params: dict[str, Any]) -> Any:

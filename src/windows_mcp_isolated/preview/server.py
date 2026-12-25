@@ -34,6 +34,46 @@ from windows_mcp_isolated.controller.session import IsolationSession
 
 logger = logging.getLogger("wmis.preview")
 
+ROUTE_ISOLATED = "isolated"
+ROUTE_SHARED = "shared"
+ROUTE_VDD = "vdd"
+PREVIEW_ROUTES = {ROUTE_ISOLATED, ROUTE_SHARED, ROUTE_VDD}
+PREVIEW_ERROR_THROTTLE_S = 10.0
+
+
+def _session_share_id(session: Any) -> str:
+    """Return the preview/frame key for any shared or VDD session."""
+    value = getattr(session, "share_id", None)
+    if value:
+        return str(value)
+    value = getattr(session, "session_id", None)
+    return str(value) if value else ""
+
+
+def _shared_session_is_vdd(session: Any) -> bool:
+    """Classify a SharedDesktopManager session (Route 2 window vs legacy full-display)."""
+    route_attr = getattr(session, "route", None)
+    if callable(route_attr):
+        try:
+            route_attr = route_attr()
+        except Exception:
+            route_attr = None
+    if str(route_attr or "") == "shared-vdd":
+        return True
+    if str(getattr(session, "share_mode", "") or "") == "virtual-display":
+        return True
+    return bool(getattr(session, "virtual_display", False))
+
+
+def _frame_route(meta: dict[str, Any]) -> str:
+    if (
+        str(meta.get("route") or "") == "shared-vdd"
+        or str(meta.get("share_mode") or "") == "virtual-display"
+        or bool(meta.get("virtual_display"))
+    ):
+        return ROUTE_VDD
+    return ROUTE_SHARED
+
 
 def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -73,6 +113,7 @@ class PreviewServer:
         self._vdd_monitor_running = False
         self._monitor_watch_thread: threading.Thread | None = None
         self._atexit_registered = False
+        self._preview_error_state: dict[str, tuple[float, int]] = {}
         self.broker.add_frame_listener(self._on_broker_frame)
         self.broker.add_status_listener(self._on_broker_status)
 
@@ -379,7 +420,12 @@ class PreviewServer:
         viewer_id = websocket.query_params.get("vid") or secrets.token_hex(8)
         with self._clients_lock:
             self._clients[viewer_id] = websocket
-            self._viewer_sources[viewer_id] = {"source": "desktop", "share_id": None, "active": False}
+            self._viewer_sources[viewer_id] = {
+                "source": "desktop",
+                "route": ROUTE_ISOLATED,
+                "share_id": None,
+                "active": False,
+            }
         self.broker.viewer_connected(viewer_id, False)
         try:
             await self._send_json(websocket, {"type": "state", "data": self._status_payload()})
@@ -396,15 +442,28 @@ class PreviewServer:
                 msg_type = message.get("type")
                 if msg_type == "viewer":
                     active = bool(message.get("active"))
-                    source = str(message.get("source") or "desktop").strip().lower()
                     share_id_raw = message.get("share_id")
                     share_id = str(share_id_raw) if share_id_raw else None
-                    self._apply_viewer_subscription(viewer_id, active, source, share_id)
-                    if active and source != "shared":
+                    route_raw = str(message.get("route") or "").strip().lower()
+                    if route_raw in PREVIEW_ROUTES:
+                        route = route_raw
+                    else:
+                        # Backward compatibility: old clients send source="desktop"|"shared".
+                        source = str(message.get("source") or "desktop").strip().lower()
+                        if source == "shared":
+                            route = ROUTE_VDD if self._is_vdd_share_id(share_id) else ROUTE_SHARED
+                        else:
+                            route = ROUTE_ISOLATED
+                    if route == ROUTE_ISOLATED:
+                        share_id = None
+                    self._apply_viewer_subscription(viewer_id, active, route, share_id)
+                    if active and route == ROUTE_ISOLATED:
                         # Frames are never reused, so a viewer that becomes visible must
                         # be handed the current picture instead of waiting for the next
                         # render (which may never come if the desktop is idle or stalled).
                         await self._send_latest_frame(websocket)
+                    elif active and route in {ROUTE_SHARED, ROUTE_VDD}:
+                        await self._send_latest_shared_frame(websocket, route, share_id)
                 elif msg_type == "input":
                     payload = {k: v for k, v in message.items() if k != "type"}
                     self._input_queue.put((viewer_id, websocket, payload))
@@ -483,19 +542,136 @@ class PreviewServer:
         except Exception:
             pass
 
-    def _apply_viewer_subscription(self, viewer_id: str, active: bool, source: str, share_id: str | None) -> None:
-        source = "shared" if source == "shared" else "desktop"
-        share_id = share_id if source == "shared" and share_id else None
+    async def _send_latest_shared_frame(self, websocket: WebSocket, route: str, share_id: str | None) -> None:
+        """Hand the newest cached shared/VDD frame matching a viewer's subscription."""
+        match: tuple[dict[str, Any], bytes] | None = None
+        match_seq = -1
+        for sid, item in list(self._shared_latest.items()):
+            meta, data = item
+            if _frame_route(meta) != route:
+                continue
+            if share_id is not None and str(meta.get("share_id") or sid) != share_id:
+                continue
+            try:
+                seq = int(meta.get("seq") or 0)
+            except Exception:
+                seq = 0
+            if seq >= match_seq:
+                match_seq = seq
+                match = (meta, data)
+        if match is None:
+            return
+        meta, data = match
+        frame_message = {
+            "type": "frame_meta",
+            "meta": dict(meta),
+            "seq": meta.get("seq"),
+            "stale": bool(meta.get("stale")),
+            "fullscreen": bool(meta.get("fullscreen", False)),
+            "source": str(meta.get("source") or "shared"),
+            "fps_actual": meta.get("fps_actual"),
+            "fps_target": meta.get("fps_target"),
+            "sent_at": meta.get("sent_at"),
+        }
+        frame_message["share_id"] = meta.get("share_id")
+        try:
+            await websocket.send_json(frame_message)
+            await websocket.send_bytes(data)
+        except Exception:
+            pass
+
+    def _log_preview_exception(self, key: str, exc: BaseException) -> None:
+        """Rate-limited warning so preview failures are visible instead of silently spinning."""
+        now = time.monotonic()
+        last, suppressed = self._preview_error_state.get(key, (0.0, 0))
+        if last == 0.0 or now - last >= PREVIEW_ERROR_THROTTLE_S:
+            self._preview_error_state[key] = (now, 0)
+            suffix = f" (suppressed {suppressed} repeats)" if suppressed else ""
+            logger.warning(
+                "shared preview failed sid=%s: %s: %s%s",
+                key,
+                type(exc).__name__,
+                exc,
+                suffix,
+            )
+        else:
+            self._preview_error_state[key] = (last, suppressed + 1)
+
+    def _isolated_available(self) -> bool:
+        """True only while the hidden desktop can actually render frames."""
+        gate = getattr(self.session, "gate", None)
+        state = getattr(gate, "state", None)
+        if state is not None:
+            value = getattr(state, "value", state)
+            return str(value) in {"running", "paused"}
+        direct = getattr(self.session, "state", None)
+        if direct is not None:
+            value = getattr(direct, "value", direct)
+            return str(value) in {"running", "paused"}
+        try:
+            return str(self.session.status().get("state") or "") in {"running", "paused"}
+        except Exception:
+            return False
+
+    def _active_route_session_records(self) -> list[tuple[str, Any, Any]]:
+        """Return active (route, manager, session) triples for shared and VDD sessions."""
+        records: list[tuple[str, Any, Any]] = []
+        shared_mgr = getattr(self.session, "shared", None)
+        if shared_mgr is not None:
+            for session in shared_mgr.active_sessions():
+                route = ROUTE_VDD if _shared_session_is_vdd(session) else ROUTE_SHARED
+                records.append((route, shared_mgr, session))
+        vdd_mgr = getattr(self.session, "virtual_desktop", None)
+        if vdd_mgr is not None:
+            for session in vdd_mgr.active_sessions():
+                records.append((ROUTE_VDD, vdd_mgr, session))
+        return records
+
+    def _is_vdd_share_id(self, share_id: str | None) -> bool:
+        if not share_id:
+            return False
+        try:
+            records = self._active_route_session_records()
+        except Exception as exc:
+            self._log_preview_exception("classify", exc)
+            return False
+        return any(route == ROUTE_VDD and _session_share_id(session) == share_id for route, _m, session in records)
+
+    def _sync_broker_viewers(self) -> None:
+        """Broker desktop rendering runs only for active isolated viewers while the desktop runs."""
+        available = self._isolated_available()
         with self._clients_lock:
-            self._viewer_sources[viewer_id] = {"source": source, "share_id": share_id, "active": bool(active)}
-        # Desktop capture runs only while a visible viewer is subscribed to it.
-        self.broker.viewer_update(viewer_id, bool(active) and source == "desktop")
-        if source != "desktop":
+            entries = [
+                (viewer_id, dict(sub))
+                for viewer_id, sub in self._viewer_sources.items()
+                if viewer_id in self._clients
+            ]
+        for viewer_id, sub in entries:
+            want = bool(sub.get("active")) and sub.get("route") == ROUTE_ISOLATED and available
+            self.broker.viewer_update(viewer_id, want)
+
+    def _apply_viewer_subscription(self, viewer_id: str, active: bool, route: str, share_id: str | None) -> None:
+        if route not in PREVIEW_ROUTES:
+            route = ROUTE_ISOLATED
+        source = "desktop" if route == ROUTE_ISOLATED else "shared"
+        share_id = share_id if route in {ROUTE_SHARED, ROUTE_VDD} and share_id else None
+        with self._clients_lock:
+            self._viewer_sources[viewer_id] = {
+                "source": source,
+                "route": route,
+                "share_id": share_id,
+                "active": bool(active),
+            }
+        # Desktop capture runs only while a visible viewer is subscribed to the isolated
+        # desktop AND that hidden desktop is actually running/paused; a VDD-only session
+        # (hidden desktop idle) must never start the broker and fail with ISOLATION_NOT_STARTED.
+        self.broker.viewer_update(viewer_id, bool(active) and route == ROUTE_ISOLATED and self._isolated_available())
+        if route != ROUTE_ISOLATED:
             state = self._frame_states.get(viewer_id)
             if state is not None:
                 state["latest"] = None
-        # A new shared subscription must receive the current picture even if the window
-        # itself has not changed since the previous capture.
+        # A new shared/VDD subscription must receive the current picture even if the
+        # window/display has not changed since the previous capture.
         self._shared_resend = True
         self._shared_wake.set()
 
@@ -504,31 +680,32 @@ class PreviewServer:
             (viewer_id, ws)
             for viewer_id, ws in self._clients.items()
             if (self._viewer_sources.get(viewer_id) or {}).get("active")
-            and (self._viewer_sources.get(viewer_id) or {}).get("source") == "desktop"
+            and (self._viewer_sources.get(viewer_id) or {}).get("route") == ROUTE_ISOLATED
         ]
 
-    def _active_shared_targets(self) -> tuple[set[str], bool]:
+    def _active_shared_targets(self) -> tuple[dict[str, set[str]], dict[str, bool]]:
+        targets: dict[str, set[str]] = {ROUTE_SHARED: set(), ROUTE_VDD: set()}
+        wildcard: dict[str, bool] = {ROUTE_SHARED: False, ROUTE_VDD: False}
         with self._clients_lock:
-            targets: set[str] = set()
-            wildcard = False
             for viewer_id, sub in self._viewer_sources.items():
-                if not sub.get("active") or sub.get("source") != "shared":
+                if viewer_id not in self._clients or not sub.get("active"):
                     continue
-                if viewer_id not in self._clients:
+                route = str(sub.get("route") or "")
+                if route not in targets:
                     continue
                 share_id = sub.get("share_id")
                 if share_id:
-                    targets.add(str(share_id))
+                    targets[route].add(str(share_id))
                 else:
-                    wildcard = True
-            return targets, wildcard
+                    wildcard[route] = True
+        return targets, wildcard
 
-    def _shared_viewer_ids_locked(self, share_id: str) -> list[str]:
+    def _shared_viewer_ids_locked(self, share_id: str, route: str = ROUTE_SHARED) -> list[str]:
         ids: list[str] = []
         for viewer_id, sub in self._viewer_sources.items():
             if viewer_id not in self._clients:
                 continue
-            if not sub.get("active") or sub.get("source") != "shared":
+            if not sub.get("active") or sub.get("route") != route:
                 continue
             target = sub.get("share_id")
             if target in (None, share_id):
@@ -702,6 +879,10 @@ class PreviewServer:
                 self._ensure_monitor(data)
             except Exception:
                 pass
+            try:
+                self._sync_broker_viewers()
+            except Exception as exc:
+                logger.warning("sync broker viewers failed: %s", exc)
             self._shared_wake.set()
         if event not in {"state", "action"}:
             return
@@ -758,10 +939,11 @@ class PreviewServer:
         share_id = str(meta.get("share_id") or "")
         if not share_id:
             return
+        route = _frame_route(meta)
         with self._clients_lock:
             clients = [
                 (viewer_id, self._clients[viewer_id])
-                for viewer_id in self._shared_viewer_ids_locked(share_id)
+                for viewer_id in self._shared_viewer_ids_locked(share_id, route)
                 if viewer_id in self._clients
             ]
         self._queue_viewer_frames(clients, meta, jpeg)
@@ -853,28 +1035,41 @@ class PreviewServer:
             if self._shared_resend:
                 self._shared_resend = False
                 next_due.clear()
-            managers: dict[str, Any] = {}
             try:
                 targets, wildcard = self._active_shared_targets()
-                if targets or wildcard:
-                    pairs = [(self.session.shared, s) for s in self.session.shared.active_sessions()]
-                    pairs += [(self.session.virtual_desktop, s) for s in self.session.virtual_desktop.active_sessions()]
-                    sessions = [s for _, s in pairs]
-                    managers = {s.share_id: mgr for mgr, s in pairs}
-                else:
-                    sessions = []
-            except Exception:
-                targets, wildcard, sessions = set(), False, []
-            if not sessions:
-                last_img_hash.clear()
-                last_jpeg.clear()
-                next_due.clear()
-                fps_times.clear()
-                self._shared_latest.clear()
+            except Exception as exc:
+                self._log_preview_exception("targets", exc)
+                targets = {ROUTE_SHARED: set(), ROUTE_VDD: set()}
+                wildcard = {ROUTE_SHARED: False, ROUTE_VDD: False}
+            any_subscription = any(targets[r] for r in targets) or any(wildcard.values())
+            if not any_subscription:
+                if last_img_hash or last_jpeg or fps_times or self._shared_latest:
+                    last_img_hash.clear()
+                    last_jpeg.clear()
+                    next_due.clear()
+                    fps_times.clear()
+                    self._shared_latest.clear()
                 self._shared_wake.wait(0.2)
                 continue
-            active_ids = {s.share_id for s in sessions}
-            desired = active_ids if wildcard else (active_ids & targets)
+            try:
+                records = self._active_route_session_records()
+            except Exception as exc:
+                self._log_preview_exception("collect", exc)
+                records = []
+            # Map every active session by its preview key and classify by route so shared
+            # and VDD frames/managers never get mixed up (VirtualDesktopSession has no
+            # public share_id field on older data classes; _session_share_id handles both).
+            active_ids: dict[str, set[str]] = {ROUTE_SHARED: set(), ROUTE_VDD: set()}
+            pairs: dict[str, tuple[str, Any, Any]] = {}
+            for route, manager, session in records:
+                sid = _session_share_id(session)
+                if not sid:
+                    continue
+                active_ids[route].add(sid)
+                pairs[sid] = (route, manager, session)
+            desired: set[str] = set()
+            for route in (ROUTE_SHARED, ROUTE_VDD):
+                desired |= active_ids[route] if wildcard[route] else (active_ids[route] & targets[route])
             for key in list(last_img_hash):
                 if key not in desired:
                     last_img_hash.pop(key, None)
@@ -882,70 +1077,86 @@ class PreviewServer:
                     next_due.pop(key, None)
                     fps_times.pop(key, None)
                     self._shared_latest.pop(key, None)
+            for key in list(last_jpeg):
+                if key not in desired:
+                    last_jpeg.pop(key, None)
             if not desired:
                 self._shared_wake.wait(0.2)
                 continue
-            fps_target = float(self.session.preview_fps)
-            interval = 1.0 / max(1.0, fps_target)
-            resolution = self.session.preview_resolution
-            box = PREVIEW_RESOLUTIONS.get(resolution, PREVIEW_RESOLUTIONS["1080p"])
-            quality = int(max(30, min(95, self.settings.preview_jpeg_quality)))
+            try:
+                fps_target = float(self.session.preview_fps)
+                interval = 1.0 / max(1.0, fps_target)
+                resolution = self.session.preview_resolution
+                box = PREVIEW_RESOLUTIONS.get(resolution, PREVIEW_RESOLUTIONS["1080p"])
+                quality = int(max(30, min(95, self.settings.preview_jpeg_quality)))
+            except Exception as exc:
+                self._log_preview_exception("config", exc)
+                self._shared_wake.wait(0.2)
+                continue
             now = time.monotonic()
-            for session in sessions:
-                sid = session.share_id
-                if sid not in desired or self._stop_event.is_set():
+            for sid in list(desired):
+                if self._stop_event.is_set():
+                    break
+                pair = pairs.get(sid)
+                if pair is None:
                     continue
                 if now < next_due.get(sid, 0.0):
                     continue
+                route, manager, _session = pair
                 started = time.monotonic()
                 next_due[sid] = started + interval
                 try:
-                    manager = managers.get(sid)
-                    if manager is None:
-                        continue
                     frame = manager.preview_raw(
                         sid,
                         max_width=box[0],
                         max_height=box[1],
                     )
-                except Exception:
+                except Exception as exc:
+                    self._log_preview_exception(sid, exc)
                     continue
-                meta = dict(frame["meta"])
-                bgr = frame["bgr"]
-                img_hash = hashlib.md5(bgr.tobytes(), usedforsecurity=False).hexdigest()
-                unchanged = last_img_hash.get(sid) == img_hash
-                if unchanged:
-                    data = last_jpeg.get(sid)
-                else:
-                    ok, encoded = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
-                    if not ok:
+                try:
+                    meta = dict(frame["meta"])
+                    meta.setdefault("source", "shared")
+                    meta.setdefault("route", "shared-vdd" if route == ROUTE_VDD else "shared-desktop")
+                    meta["share_id"] = str(meta.get("share_id") or sid)
+                    bgr = frame["bgr"]
+                    img_hash = hashlib.md5(bgr.tobytes(), usedforsecurity=False).hexdigest()
+                    unchanged = last_img_hash.get(sid) == img_hash
+                    if unchanged:
+                        data = last_jpeg.get(sid)
+                    else:
+                        ok, encoded = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+                        if not ok:
+                            logger.warning("shared preview encode failed sid=%s", sid)
+                            continue
+                        data = encoded.tobytes()
+                        last_img_hash[sid] = img_hash
+                        last_jpeg[sid] = data
+                    if not data:
                         continue
-                    data = encoded.tobytes()
-                    last_img_hash[sid] = img_hash
-                    last_jpeg[sid] = data
-                if not data:
-                    continue
-                times = fps_times.setdefault(sid, deque(maxlen=240))
-                ts = time.monotonic()
-                times.append(ts)
-                window = max(0.25, min(2.0, ts - times[0])) if times else 1.0
-                recent = sum(1 for t in times if ts - t <= 2.0)
-                meta["unchanged"] = unchanged
-                meta["fps_target"] = fps_target
-                meta["fps_actual"] = round(recent / window, 2) if window > 0 else 0.0
-                meta["resolution"] = resolution
-                meta["sent_at"] = time.time()
-                meta["frame_ts"] = meta["sent_at"]
-                meta["stale"] = False
-                self._shared_seq[sid] = int(self._shared_seq.get(sid, 0)) + 1
-                meta["seq"] = self._shared_seq[sid]
-                self._shared_latest[sid] = (dict(meta), data)
-                loop = self._loop
-                if loop is not None and loop.is_running():
-                    try:
-                        asyncio.run_coroutine_threadsafe(self._dispatch_shared_frame(meta, data), loop)
-                    except Exception:
-                        pass
+                    times = fps_times.setdefault(sid, deque(maxlen=240))
+                    ts = time.monotonic()
+                    times.append(ts)
+                    window = max(0.25, min(2.0, ts - times[0])) if times else 1.0
+                    recent = sum(1 for t in times if ts - t <= 2.0)
+                    meta["unchanged"] = unchanged
+                    meta["fps_target"] = fps_target
+                    meta["fps_actual"] = round(recent / window, 2) if window > 0 else 0.0
+                    meta["resolution"] = resolution
+                    meta["sent_at"] = time.time()
+                    meta["frame_ts"] = meta["sent_at"]
+                    meta["stale"] = False
+                    self._shared_seq[sid] = int(self._shared_seq.get(sid, 0)) + 1
+                    meta["seq"] = self._shared_seq[sid]
+                    self._shared_latest[sid] = (dict(meta), data)
+                    loop = self._loop
+                    if loop is not None and loop.is_running():
+                        try:
+                            asyncio.run_coroutine_threadsafe(self._dispatch_shared_frame(meta, data), loop)
+                        except Exception as exc:
+                            self._log_preview_exception(f"{sid}:dispatch", exc)
+                except Exception as exc:
+                    self._log_preview_exception(f"{sid}:frame", exc)
             pending_due = [next_due[sid] for sid in desired if sid in next_due]
             timeout = 0.2
             if pending_due:

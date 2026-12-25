@@ -52,12 +52,19 @@ class PreviewClient(QObject):
             self._out.put(message)
 
     def set_viewer_active(self, active: bool) -> None:
-        self.set_viewer_target(active, "desktop", None)
+        self.set_viewer_target(active, "isolated", None)
 
-    def set_viewer_target(self, active: bool, source: str, share_id: str | None = None) -> None:
-        message: dict = {"type": "viewer", "active": bool(active), "source": source}
-        if source == "shared" and share_id:
-            message["share_id"] = share_id
+    def set_viewer_target(self, active: bool, route: str, share_id: str | None = None) -> None:
+        # Accept both the new explicit route names and the legacy source names.
+        mapped = {
+            "isolated": "isolated",
+            "shared": "shared",
+            "vdd": "vdd",
+            "desktop": "isolated",
+        }.get(str(route or "isolated").lower(), "isolated")
+        message: dict = {"type": "viewer", "active": bool(active), "route": mapped}
+        if mapped in {"shared", "vdd"} and share_id:
+            message["share_id"] = str(share_id)
         self.send_json(message)
 
     def set_resolution(self, resolution: str) -> None:

@@ -15,7 +15,7 @@ def register(mcp: Any) -> None:
     @mcp.tool(
         name="IsolationStatus",
         description=(
-            "Report the IsolCUA isolated-desktop server state: session state, worker PID, hidden desktop name, "
+            "Report the IsolCUA Route 1 隔离桌面 (isolated desktop) server state: session state, worker PID, hidden desktop name, "
             "preview port, last error, snapshot epoch, capabilities, upstream baseline, and settings. "
             "When a worker is running, preview.diagnostics adds render-pipeline counters and frame/capture "
             "latency percentiles. Read-only; does not start the hidden desktop."

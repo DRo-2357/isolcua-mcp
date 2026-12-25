@@ -710,7 +710,7 @@ INVALID_ARGUMENT
 1. 监控只在**前端可见且在线**时渲染；无查看者/标签页隐藏时不截帧、不推流；
 2. 前端在线期间保持目标帧率（默认 2 fps，可配 1–10），任何情况下不低于下限 1 fps；
 3. 监控端永远显示**完整虚拟屏幕**（所有窗口按 Z 序合成），不是单窗口裁剪；
-4. 监控端可**接管并操控**虚拟桌面：鼠标移动/点击/拖拽/滚轮/键盘/中文 IME 文本，接管期间 AI 操作暂停；
+4. 监控端可**接管并操控**隔离桌面（页面历史旧称“虚拟桌面”，现统一为隔离桌面）：鼠标移动/点击/拖拽/滚轮/键盘/中文 IME 文本，接管期间 AI 操作暂停；
 5. 不修改原版 windows-mcp；现有工具与测试回归通过。
 
 ### 12.2 实际架构
@@ -803,13 +803,13 @@ Worker
 1. 预览默认 **1080p**（保持 16:10，2560×1600 → 1728×1080），可手动切换 720p（1152×720）/ 480p（768×480），不裁剪、不变形。
 2. 目标帧率 10 fps（`WMIS_PREVIEW_FPS`，1–10）；在 Edge + CDP 页面下实测 1080p 约 10.0 fps、平均单帧合成 34 ms（静态）/ 56 ms（动态），约 95%+ 帧为新鲜帧；不足时仍以 `stale` 帧保底 ≥1 fps。
 3. 监控界面改为**独立的 PySide6 原生窗口 + 系统托盘**，不再是浏览器标签页：
-   - 虚拟桌面启动时自动弹出（`WMIS_MONITOR=on`，默认开启）；
+   - 隔离桌面启动时自动弹出（`WMIS_MONITOR=on`，默认开启）；
    - 关闭窗口仅隐藏到托盘，托盘可重新唤起；单实例（`QLocalServer` named pipe，第二次启动只通知已有窗口）；
-   - 窗口内不再提供退出按钮；托盘菜单唯一的「退出」项是唯一退出入口：虚拟桌面运行/暂停，或仍有共享会话/待处理共享申请时先弹置顶顶层确认框（始终 parentless + topmost，窗口隐藏到托盘也可见），确认后停止会话/收回共享（还原被迁移窗口）并整体退出窗口与托盘（带防重入）；没有任何活动时直接退出监控；关闭监控窗口 X 只隐藏到托盘、保持虚拟桌面与服务运行且可由托盘恢复；外部停止会话或连接断开时自动退出；
+   - 窗口内不再提供退出按钮；托盘菜单唯一的「退出」项是唯一退出入口：隔离桌面运行/暂停，或仍有共享桌面/虚拟桌面VDD会话/待处理申请时先弹置顶顶层确认框（始终 parentless + topmost，窗口隐藏到托盘也可见），确认后停止会话/收回共享（还原被迁移窗口）并整体退出窗口与托盘（带防重入）；没有任何活动时直接退出监控；关闭监控窗口 X 只隐藏到托盘、保持虚拟桌面与服务运行且可由托盘恢复；外部停止会话或连接断开时自动退出；
    - 主窗口默认只保留画面与工具（控制状态、允许/拒绝、接管、分辨率、帧率上限、共享审批/收回）；FPS/seq/timings/pointer 调试信息仅在 `WMIS_MONITOR_DEBUG=1` 时出现诊断开关且默认隐藏；日志仅写 `.runtime/logs/monitor-<port>.log`，不弹控制台。
 4. AI 持有控制权时在监控窗口叠加**逻辑指针**（箭头 + 点击波纹 + “AI”标签），坐标为隐藏桌面虚拟屏坐标，只在客户端绘制，不写入截图；用户持有控制权时隐藏。
 5. 控制权改成与 Windows-MCP 真实桌面一致的**控制同意（consent）模型**：
-   - 虚拟桌面启动后默认 `control_owner=user`；
+   - 隔离桌面启动后默认 `control_owner=user`；
    - AI 调用 `IsolationControl(action='request_control', reason='...')` 申请；监控窗口显示原因、倒计时（`WMIS_CONTROL_CONSENT_SECONDS`，默认 10 秒）、允许/拒绝；
    - 用户允许立即生效；倒计时结束且用户没有拒绝、也没有在预览画面中操作桌面时，**默认自动允许 AI 接管**（`last_end_reason=request_timeout_grant`）；若用户在倒计时期间操作了桌面，则自动放行取消，控制权继续归用户；
    - **AI 控制没有租约、不会超时**，长期保持直到用户 `takeover` 或会话结束；
@@ -1041,7 +1041,7 @@ controller
 
 - **路线 1 隔离桌面**：隐藏 `CreateDesktop` 桌面内 AI 新开自己的窗口；保留，不与 2/3 混用——“虚拟桌面”专指路线 3 的 VDD 虚拟显示器，非 Windows 任务视图虚拟桌面。
 - **路线 2 共享桌面**：`ShareWindow` 借用用户真实桌面已有窗口，`PrintWindow` 直抓 + posted 输入，零安装；明写缺点（被遮挡 Chromium/视频可能停止重绘、GPU/DRM 表面可能抓不到、Qt 自绘输入未验证、非隔离）。
-- **路线 3 虚拟桌面（VDD）**：共享窗口经批准临时移到虚拟显示器，WGC 抓帧走真实 DWM/GPU 渲染；依赖用户手动安装的签名版 MttVDD 驱动，推荐在具备条件时使用。
+- **路线 3 虚拟桌面VDD（虚拟桌面（VDD））**：共享窗口经批准临时移到虚拟显示器，WGC 抓帧走真实 DWM/GPU 渲染；依赖用户手动安装的签名版 MttVDD 驱动，推荐在具备条件时使用。
 - `WMIS_VDD_MODE` 默认由 `off` 改为 `prefer`（auto）：安全 VDD + WGC 可用时 `ShareWindow(placement='auto')` 默认走路线 3，否则静默回退路线 2 并返回 `fallback_reason`；`off` 强制 2，`require` / `placement='virtual'` 不可用时报 `VDD_UNAVAILABLE`。WGC 建链失败时还原窗口并回退路线 2（`fallback_reason=wgc_unavailable`）。申请沿用监控窗口自动唤起 + 10 秒倒计时默认同意，文案明确迁移/还原。
 - 共享会话与状态暴露 `route`（`shared-desktop` / `shared-vdd`）、`route_name`、`limitations`、`fallback_reason`；`opencode.json` 移除硬编码 `DISPLAY9` 与尺寸，依赖自动选择。
 
@@ -1140,3 +1140,13 @@ controller
   5. 新增 `VirtualDesktop` 窗口操作动作：`minimize_window` / `maximize_window` / `restore_window` / `close_window`（`window_mover` 之外由 `VirtualDesktopManager.window_action` 通过 posted `WM_SYSCOMMAND` `SC_MINIMIZE/SC_MAXIMIZE/SC_RESTORE` 或 `WM_CLOSE` 实现；仅 `scope='interact'` 且窗口位于 VDD/会话允许集合内；`close_window` 后若窗口已销毁则从 moved_windows/journal 清理，不再阻塞释放还原；`_restore_session_windows` 将 `window_lost` 视为无需还原）。
 - **代码改动**：`controller/virtual_desktop_manager.py`、`controller/window_mover.py`、`tools/virtual_desktop.py`、`preview/server.py`（`attach_vdd_window` 走即时 attach）、`controller/session.py`（`VirtualDesktop:attach` action）、`controller/shared_desktop.py`（`FULL_DISPLAY_INPUT_NOTE`/`SHARED_VDD_LIMITATIONS` 新语义）、`monitor/app.py`/`server.py` 文案；`AGENTS.md`、`README.md`、`docs/deployment.md` 同步。
 - **测试**：`tests/unit/test_virtual_desktop_manager.py` 更新为即时 attach、观察 scope 不可经 attach 升级、其他进程窗口 allowed 并接收 posted 输入、其他进程窗口不让位、迁移最小化窗口 `restore_minimized=True`、自动重新显示/`ai_minimized`/窗口操作/close 清理；`tests/unit/test_virtual_desktop_tools.py` 覆盖 attach_window 即时返回与 4 个窗口操作动作路由；`tests/integration/test_vdd_full_display.py` 更新为另一进程 fixture 窗口在虚拟桌面上被允许且点击按钮生效（“Button clicked”）；真实 Edge 集成测试通过。
+
+### 24. 监控三路线 UI 统一 + 窗口下拉跟随 + VDD 预览空白修复（2026-12-25）
+
+- **Phase 0（VDD 预览空白修复）**：`VirtualDesktopSession` 增加只读 `share_id` property（等于 `session_id`）；`preview/server.py` 新增 `_session_share_id`/`_session_route_is_vdd` 辅助，`_shared_preview_loop` 同时收集 Route 2 与 Route 3 会话并按 route/share_id 过滤目标，修复 manager 映射键与 `s.share_id` 的 `AttributeError`，异常按 sid 限流写 `logger.warning("shared preview failed sid=...")` 而不再静默空转；viewer 订阅协议显式携带 `route="isolated"|"shared"|"vdd"` + `share_id`（兼容旧 `source="desktop"|"shared"`），隐藏桌面 broker 仅在 active 的 isolated viewer 且隐藏桌面运行/暂停时启动（VDD-only 不再触发 `ISOLATION_NOT_STARTED`）；切换订阅置 `_shared_resend` 立即补帧。
+- **Phase 1（固定三路线画面下拉 + 统一命名 + 条件窗口下拉）**：`monitor/app.py` 引入 `ROUTE_ISOLATED/ROUTE_SHARED/ROUTE_VDD` 与固定 `ROUTE_LABELS = [(isolated,"隔离桌面"),(shared,"共享桌面"),(vdd,"虚拟桌面VDD")]`；`source_combo` 使用固定 `QStandardItemModel` 三项，宽度按字体度量（≥180px），非活跃项 disable + tooltip，始终显示；当前路线失效时按固定优先级 `隔离桌面 → 共享桌面 → 虚拟桌面VDD` 回退，无可用路线显示中性占位（视频占位“暂无可用画面”）；用户手动选择路线不被 AI 其他路线活动改写；状态栏按当前路线展示（隔离桌面状态、`共享桌面：共享中 N`、`虚拟桌面VDD：共享中 N`），VDD-only 不再误报“正在启动虚拟桌面…”；`窗口` label+combo 仅在隔离桌面/共享桌面显示，VDD 模式全部隐藏；旧 Route 1 “虚拟桌面”文案统一为隔离桌面（monitor/client/server 指令/工具描述/README/AGENTS/docs/deployment）。
+- **Phase 2（窗口下拉内容与 AI 活动窗口跟随）**：共享桌面窗口下拉列出全部 Route 2 会话（`共享 N · 标题`，data=`share_id`），手动选择切换预览订阅；状态刷新时按 `last_action_at` 变化识别 AI 活动共享窗口并自动跟随（新共享同样更新；重复状态广播不覆盖手动选择）；隔离桌面 worker 在 `CaptureResult.meta()`/帧元数据增加 `active_hwnd`（`foreground → _last_focus_hwnd → 顶层窗口`，`preview.input` 窗口激活与 `App switch` 同步更新焦点），monitor 仅在 active_hwnd 真正变化时覆盖手动选择；`tests/unit/test_worker_active_hwnd.py` 覆盖选择顺序与元数据传递。
+- **测试**：新增 `tests/unit/test_shared_preview_loop.py`（VDD 会话推帧/`VirtualDesktopManager.preview_raw` 派发、shared+vdd 路由隔离、切换共享窗口立即补帧、preview_raw 异常限流日志且不阻塞其他会话、VDD-only 不启动 isolated broker）与 `tests/unit/test_worker_active_hwnd.py`；`tests/unit/test_monitor.py` 新增固定三项顺序/禁用态、VDD-only 状态/渲染/窗口隐藏、三路线手动切换与不抢画面、失效回退、共享多窗口列表/选择/跟随 `last_action_at`、隔离窗口跟随 `active_hwnd` 且保留手动选择、共享无窗口占位、统一文案与 viewer 新协议用例。`uv run pytest -q` 全绿（179 项采集，177 passed / 2 skipped）；`uv build` 成功；`git grep` 脱敏检查无本机路径/用户名命中。
+- **真实冒烟（本地证据在 `.runtime/ui-smoke/` 与 `.runtime/ui-smoke-multi/`，均不入库）**：
+  - VDD-only 真实监控进程（`smoke_vdd_only.py`，独立 runtime、真实 Edge 窗口迁入 VDD）：隐藏桌面 idle 时 VDD pending 自动拉起真实监控窗口，broker `rendering=false` 且无 `ISOLATION_NOT_STARTED`；批准后监控 viewer 订阅 `route=vdd, share_id=vdd1`，`_shared_seq["vdd1"]` 持续增长、最新帧 `route=shared-vdd/capture_backend=wgc-monitor/1920×1080`，真实桌面截图为整屏 Edge 画面（非空白）、状态 `虚拟桌面VDD：共享中 1`、工具栏固定路线下拉显示 `虚拟桌面VDD` 且无“窗口”下拉；释放后 Edge 窗口恢复原 rect（误差 0）、journal 清除、VDD detach。
+  - 真实多开（`smoke_multi_route.py`，offscreen 监控窗口 + 真实 PreviewServer/隐藏桌面/两个隐藏窗口/两个真实共享 fixture/临时 Edge VDD）：隔离桌面帧 `active_hwnd` 随 `App switch` 切到 A 且窗口下拉跟随，用户接管后手动选 B 生效；共享桌面下拉列出 `共享 1 · SMOKE SHARE 1` / `共享 2 · SMOKE SHARE 2`，手动选 s2 切帧，真实 shared Click 更新 `last_action_at` 后监控自动切回 s1；三条路线同时活跃时手动切换各自画面正确（VDD 画面 `1920×1080`、`route=shared-vdd`，窗口 label+combo 隐藏），AI 新共享/VDD 不抢当前路线；VDD 释放时监控从 VDD 回退到隔离桌面，Edge 原 rect 还原、journal 清除，全部会话停止后 VDD 未残留挂载。

@@ -93,6 +93,7 @@ class CaptureResult:
     capture_stats: dict[str, Any] = field(default_factory=dict)
     unchanged: bool = False
     skipped: str = ""
+    active_hwnd: int = 0
 
     def meta(self) -> dict[str, Any]:
         return {
@@ -114,6 +115,7 @@ class CaptureResult:
             "capture_stats": self.capture_stats,
             "unchanged": self.unchanged,
             "skipped": self.skipped,
+            "active_hwnd": int(self.active_hwnd or 0),
         }
 
     def to_dict(self, *, include_png: bool = False) -> dict[str, Any]:

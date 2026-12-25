@@ -14,7 +14,7 @@ def register(mcp: Any) -> None:
     @mcp.tool(
         name="Clipboard",
         description=(
-            "Copy/paste text in the hidden desktop's PRIVATE virtual clipboard. This does NOT read or write "
+            "Copy/paste text in the Route 1 隔离桌面 (hidden isolated desktop)'s PRIVATE virtual clipboard. This does NOT read or write "
             "the Windows system clipboard. mode='get' returns the private clipboard text; mode='set' replaces "
             "it with text. Plain Unicode text only."
         ),

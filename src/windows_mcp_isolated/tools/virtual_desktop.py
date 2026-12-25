@@ -22,7 +22,8 @@ def register(mcp: Any) -> None:
     @mcp.tool(
         name="VirtualDesktop",
         description=(
-            "Route 3 (VDD) virtual-desktop permission. Unlike ShareWindow (Route 2, window-level PrintWindow sharing), "
+            "Route 3 虚拟桌面VDD (VDD) virtual-desktop permission. Unlike ShareWindow (Route 2 共享桌面, window-level "
+            "PrintWindow sharing; Route 1 隔离桌面 is the hidden isolated desktop), "
             "this requests permission to use the WHOLE virtual display as the AI workspace: the signed MttVDD virtual "
             "monitor is captured full-screen with WGC; the physical primary screen is never captured. After the user "
             "approves virtual-desktop permission (scope='observe' or 'interact'), all non-shell windows on that virtual "

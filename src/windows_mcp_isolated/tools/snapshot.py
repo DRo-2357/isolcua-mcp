@@ -22,12 +22,12 @@ def register(mcp: Any) -> None:
     @mcp.tool(
         name="Screenshot",
         description=(
-            "Captures a fast screenshot of the hidden AI desktop using PrintWindow composition. "
+            "Captures a fast screenshot of the Route 1 隔离桌面 (hidden isolated desktop) using PrintWindow composition. "
             "Skips UI tree extraction for speed. Set display=[0] to select a display index; "
             "region=[left, top, right, bottom] crops the capture in hidden-desktop screen coordinates; "
             "save_path saves the PNG (existing files are never overwritten). "
-            "target='vdd' captures the approved Route 3 virtual desktop (whole virtual display full-screen via WGC, including same-app popups/menus) requested via VirtualDesktop; "
-            "target='shared:<share_id>' captures a Route 2 user-shared real-desktop window requested via ShareWindow "
+            "target='vdd' captures the approved Route 3 虚拟桌面VDD (whole virtual display full-screen via WGC, including same-app popups/menus) requested via VirtualDesktop; "
+            "target='shared:<share_id>' captures a Route 2 共享桌面 user-shared real-desktop window requested via ShareWindow "
             "(background observation only; works even when other windows cover it and never activates it; "
             "region/display/annotation do not apply). "
             "Use Snapshot when you need labelled interactive elements."
@@ -126,8 +126,8 @@ def register(mcp: Any) -> None:
             "(existing files are never overwritten). Use label ids from the output with Click/Type/Scroll. "
             "Set use_dom=True for a worker-launched browser with CDP attached to list page DOM elements instead of "
             "UIA. Hidden-desktop limitations: GPU/Canvas, some WPF and Store/UWP apps may not render or expose UIA. "
-            "target='vdd' snapshots the approved Route 3 virtual desktop (full virtual-display frame + merged read-only UIA of all allowed windows on that display); "
-            "target='shared:<share_id>' snapshots a Route 2 shared real-desktop window (PrintWindow + read-only UIA, "
+            "target='vdd' snapshots the approved Route 3 虚拟桌面VDD (full virtual-display frame + merged read-only UIA of all allowed windows on that display); "
+            "target='shared:<share_id>' snapshots a Route 2 共享桌面 shared real-desktop window (PrintWindow + read-only UIA, "
             "client-area elements; works even when other windows cover it). Labels are used with Click/Type/Scroll "
             "using the same target."
         ),

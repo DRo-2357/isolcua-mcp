@@ -30,7 +30,7 @@ def register(mcp: Any) -> None:
     @mcp.tool(
         name="App",
         description=(
-            "Open/start/launch applications and manage windows inside the hidden AI desktop. "
+            "Open/start/launch applications and manage windows inside the Route 1 隔离桌面 (hidden isolated desktop). "
             "Modes: 'launch' (resolve a classic executable by name/path; packaged Store/UWP apps are rejected), "
             "'launch_executable' (strict absolute .exe path + args + optional cwd), "
             "'resize' (resize a matching hidden-desktop window), 'switch' (restore if minimized, then raise and "

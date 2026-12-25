@@ -13,7 +13,11 @@ SERVER_NAME = "isolcua"
 
 INSTRUCTIONS = dedent(
     """
-    Use IsolCUA (isolcua-mcp) to see and operate a hidden, AI-only Windows desktop.
+    Use IsolCUA (isolcua-mcp) to see and operate an AI-only Windows desktop.
+    Three routes are named consistently in tools, docs and the monitor UI:
+    Route 1 = 隔离桌面 (isolated desktop: hidden CreateDesktop, AI opens its own windows);
+    Route 2 = 共享桌面 (shared desktop: user-approved window-level ShareWindow, read-only monitor);
+    Route 3 = 虚拟桌面VDD (virtual desktop VDD: whole virtual display, WGC full-screen, target='vdd').
     This is an independent open-source MCP project: it borrows Windows-MCP-compatible tool
     names and workflow (Snapshot labels, Click/Type/Scroll/Move/Shortcut, WaitFor, App,
     DisplayInventory, MultiEdit/MultiSelect, private Clipboard, ShareWindow) but never drives the user's
@@ -21,7 +25,7 @@ INSTRUCTIONS = dedent(
     ShareWindow mode borrows a specific real-desktop window in the background without activation.
 
     Workflow:
-    - Call IsolationStatus first if you need state; desktop tools start the hidden desktop
+    - Call IsolationStatus first if you need state; desktop tools start the hidden isolated desktop
       automatically on first use (or call IsolationControl(action='start')).
     - The user owns desktop control by default. Before any desktop operation, call
       IsolationControl(action='request_control', reason='...'). The monitor window shows the
@@ -38,7 +42,7 @@ INSTRUCTIONS = dedent(
       It does NOT use the user's real mouse/keyboard or system clipboard.
     - Unsupported applications/controls (GPU/Canvas, some WPF, Store/UWP, real-pointer or
       raw-input widgets) return an explicit error instead of falling back to the user's desktop.
-    - Route 2 (window-level shared desktop): to borrow an already-running REAL-desktop window
+    - Route 2 共享桌面 (window-level shared desktop): to borrow an already-running REAL-desktop window
       (e.g. WeChat) in the background, use ShareWindow(action='list') then
       ShareWindow(action='start', window_id=..., scope='observe'|'interact', placement='keep').
       ShareWindow never routes to the virtual display (placement='auto'|'virtual' returns an error).
@@ -51,7 +55,7 @@ INSTRUCTIONS = dedent(
       when the user touches it, uses physical input, moves the window, when it (or the same app) is
       in the foreground, or when an action makes the app open a new window (call Snapshot again).
       Only posted window messages are used for input.
-    - Route 3 (virtual desktop, VDD): request permission for the WHOLE virtual display with
+    - Route 3 虚拟桌面VDD (virtual desktop, VDD): request permission for the WHOLE virtual display with
       VirtualDesktop(action='request', scope='observe'|'interact', window_id optional). The
       virtual display exists only while the IsolCUA monitor runs; the request surfaces the monitor
       and attaches the display. After the initial approval, the entire virtual desktop is the
@@ -62,9 +66,11 @@ INSTRUCTIONS = dedent(
       VDD windows. VirtualDesktop(action='release') gives the desktop up and restores every
       migrated window. After approval use target='vdd' with Screenshot/Snapshot/Click/Type/Scroll/Move;
       input is posted only to windows on the virtual display (never to the physical desktop).
-      The physical primary screen is never captured. Shared sources are shown read-only in the
-      single main monitor window (source selector) with the same AI pointer overlay and 30/10/5 FPS,
-      1080p/720p/480p presets.
+      The physical primary screen is never captured. The single main monitor window has a fixed
+      画面路线 selector with three routes in order 隔离桌面 / 共享桌面 / 虚拟桌面VDD (unavailable routes
+      are disabled). Shared/VDD sources are shown read-only; the 窗口 dropdown appears only for
+      隔离桌面 and 共享桌面, follows the AI's active window, and is hidden in 虚拟桌面VDD mode.
+      Preview supports the AI pointer overlay and 30/10/5 FPS, 1080p/720p/480p presets.
     - Pause/Resume/Stop are available via IsolationControl and the localhost preview page.
       Never claim success for an unverified operation.
 

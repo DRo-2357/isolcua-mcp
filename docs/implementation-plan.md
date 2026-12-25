@@ -1080,3 +1080,13 @@ controller
 - 集成测试：新增 `tests/integration/test_vdd_full_display.py`（无安全 VDD / Edge 时自动跳过）：真实 Edge 临时配置分享后为整屏 1920×1080，Snapshot 定位并点击 College → 同 PID 独立 popup 出现在整屏 Screenshot 像素与 allowed 列表且不让位 → 点击「上海海事大学」主窗口跳转、popup 销毁；另一进程 fixture 窗口移到共享虚拟屏后 `foreign_window_on_display` 让位、输入路由拒绝且 fixture 按钮未被点击；release 后恢复原显示器与原 rect、journal 清除。
 - 真实冒烟：在 `\\.\DISPLAY5` 上跑完整 Edge 临时配置流程并查看整屏截图确认 popup 与跳转页面；媒体/截图证据本地 `.runtime/` 不入库。现有路线 2（`vdd_mode="off"`）集成测试全部保持通过。
 - 全套 `uv run pytest -q` 通过（137 项）；`uv build` 通过；提交前完成脱敏检查。任务 A 与任务 B 分开 commit。
+
+## 18. 下一阶段规划交接（2026-12-25，待实施）
+
+完整交接方案见本地 `.plan/2026-12-25-共享路径分层-审批修复-VDD按需挂载-部署文档.md`（`.plan/` 为本地交接目录，不入公开仓库）。要点：
+
+1. **共享审批点击无响应核实与修复**：`monitor-6407.log` 两次记录 `control action approve_share failed: timed out`，证明点击已触发 loopback HTTP `approve_share`，但 `post_control(timeout=8.0)` 在 8 秒后超时；按钮无禁用/加载态，超时提示仅短暂画面消息。现有日志没有审批来源埋点，无法证明最终成功来自点击还是倒计时。计划：服务端 `approve_share` 改为「立即返回 `approving` + 后台执行迁移/WGC/回滚」；点击后立即取消倒计时并原子占住请求；记录 `approved_by`（`user_click`/`auto_countdown`/`user_api`）与分阶段耗时日志；监控按钮禁用+ loading+ 醒目错误恢复；审批超时提高。
+2. **路径分层**：路线 2 `ShareWindow` 保持窗口级共享不变；路线 3 改为基于虚拟桌面的权限模型（推荐新增 `VirtualDesktop` 工具 + `target="vdd"`，`request`/`attach_window`/`status`/`release`），整屏采集、z-order 输入、合并 UIA、allowed 窗口集合、多窗口 journal 还原全部以虚拟桌面会话为中心，不再以锚点窗口为单位；已有用户窗口迁入 VDD 原则保留逐窗批准（`attach_window`）。备选为复用 `ShareWindow(placement='virtual')` 的兼容方案。
+3. **VDD 按需挂载**：`WMIS_VDD_LIFECYCLE=monitor`（默认）让虚拟显示器仅在监控进程存活期间通过 Windows 显示拓扑 API（`SetDisplayConfig`/`ChangeDisplaySettingsEx`，先做非管理员 PoC）挂载为 1920×1080 非主屏扩展；监控退出/服务停止/崩溃恢复时从活动拓扑移除并清理 journal，避免鼠标平时滑入；`always` 保留旧行为，`visible` 作为可选增强。
+4. **完整部署文档**：新增 `docs/deployment.md`，覆盖 Windows 11 + Python 3.14 + uv 环境、`uv sync`、MttVDD 签名驱动手动安装/1920×1080 非主屏配置/`doctor` 验证/卸载回滚、OpenCode 项目级 `opencode.json` MCP 示例与重启生效、端到端验收清单与故障排查；不同步全局安装或修改系统策略/Test Signing/Secure Boot。
+5. 建议实施顺序：Phase 0 审批超时复现埋点 + VDD 拓扑 detach/attach PoC → Phase 1 审批修复 commit → Phase 2 `VirtualDesktop` 路径分层重构 commit → Phase 3 VDD 生命周期 commit → Phase 4 部署文档 commit → 全量 `uv run pytest -q`、`uv build`、脱敏检查并 push；完成后清理 `.plan/` 中该交接文件。

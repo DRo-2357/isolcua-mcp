@@ -222,6 +222,16 @@ def test_attach_detach_idempotent_and_physical_preserved(tmp_path: Path) -> None
     saved = json.loads(state_file.read_text(encoding="utf-8"))
     assert saved["attached"] is True and saved["device"] == "\\\\.\\DISPLAY5"
     assert saved["vdd_config"]["paths"] and saved["vdd_config"]["modes"]
+    # Dynamic attach builds a valid DISPLAYCONFIG path/mode (32BPP, in-use flags, identity scaling, 60 Hz).
+    first_cfg = backend.set_calls[0]
+    vdd_paths = [p for p in first_cfg["paths"] if p["target"]["adapter"] == [0, 200]]
+    assert vdd_paths
+    vp = vdd_paths[0]
+    assert vp["flags"] & 1 and vp["source"]["status_flags"] & 1 and vp["target"]["status_flags"] & 1
+    assert vp["target"]["scaling"] == 1 and vp["target"]["rotation"] == 1
+    assert vp["target"]["refresh_num"] == 60 and vp["target"]["refresh_den"] == 1
+    assert vp["target"]["scan_line_ordering"] == 1
+    assert first_cfg["modes"][vp["source"]["mode_info_idx"]]["pixel_format"] == 4
     calls_after_attach = len(backend.set_calls)
     # Second attach is a no-op (already attached and safe).
     again = controller.attach()

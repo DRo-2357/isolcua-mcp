@@ -665,7 +665,7 @@ class VddTopologyController:
             "adapter": (chosen.get("source") or {}).get("adapter"),
             "width": width,
             "height": height,
-            "pixel_format": 3,  # DISPLAYCONFIG_PIXELFORMAT_32BPP
+            "pixel_format": 4,  # DISPLAYCONFIG_PIXELFORMAT_32BPP
             "x": pos_x,
             "y": pos_y,
         }
@@ -673,10 +673,25 @@ class VddTopologyController:
         target_mode["info_type"] = 2
         target_mode["id"] = int((chosen.get("target") or {}).get("id", 0))
         target_mode["adapter"] = (chosen.get("target") or {}).get("adapter")
+        if not int(target_mode.get("scan_line_ordering") or 0):
+            target_mode["scan_line_ordering"] = 1  # PROGRESSIVE
         path = json.loads(json.dumps(chosen))
         path["source"]["mode_info_idx"] = 0
+        path["source"]["status_flags"] = int(path["source"].get("status_flags") or 0) | 1  # DISPLAYCONFIG_SOURCE_IN_USE
         path["target"]["mode_info_idx"] = 1
         path["target"]["target_available"] = True
+        path["target"]["status_flags"] = int(path["target"].get("status_flags") or 0) | 1  # DISPLAYCONFIG_TARGET_IN_USE
+        if not int(path["target"].get("rotation") or 0):
+            path["target"]["rotation"] = 1  # DISPLAYCONFIG_ROTATION_IDENTITY
+        if int(path["target"].get("scaling") or 0) not in {1, 2, 3, 4, 5}:
+            path["target"]["scaling"] = 1  # DISPLAYCONFIG_SCALING_IDENTITY
+        v_num = int(preferred.get("v_sync_num") or 60)
+        v_den = int(preferred.get("v_sync_den") or 1)
+        if not int(path["target"].get("refresh_num") or 0) or not int(path["target"].get("refresh_den") or 0):
+            path["target"]["refresh_num"] = v_num
+            path["target"]["refresh_den"] = v_den
+        if not int(path["target"].get("scan_line_ordering") or 0):
+            path["target"]["scan_line_ordering"] = 1
         path["flags"] = int(path.get("flags", 0)) | DISPLAYCONFIG_PATH_ACTIVE
         return {"paths": [path], "modes": [source_mode, target_mode]}
 

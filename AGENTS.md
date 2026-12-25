@@ -46,6 +46,8 @@
 - 预览约定：仅当预览查看者（原生监控窗口或调试预览页）可见且在线时渲染；**实际帧率 = 隐藏桌面渲染速度或共享窗口抓取速度**，无最低帧率保底、不复用旧帧（`WMIS_PREVIEW_MIN_FPS` 已废弃，仅保留解析），目标帧率上限由界面/运行时 `30 / 10 / 5` 三档选择（默认 10；`WMIS_PREVIEW_FPS` 可配置 1–30，项目 `opencode.json` 设为 10），同一上限作用于隐藏桌面与共享预览，且只是上限不保证 30；预览永远完整显示单一画面源（虚拟桌面完整屏，或只读共享窗口完整窗口，按 1080p/720p/480p 最大框等比适配，不裁剪不拉伸不放大）；**每个像素只来自窗口自己的 `PrintWindow` 位图**（无 CDP 叠加层、无内容接受启发式）；控制权默认属于用户，AI 必须经 `IsolationControl(action='request_control')` 申请，用户可允许/拒绝，倒计时（默认 10 秒）结束且用户未拒绝/未操作桌面时自动允许 AI 接管，AI 控制无租约超时，人工接管后需重新申请；原生窗口默认只显示画面、固定宽度信息区（帧率 · 新画面 / 画面未更新 / 降级窗口）与工具，调试信息/日志默认隐藏。
 - MCP 框架为 FastMCP 4.x；工具名与 schema 尽量对齐 Windows-MCP（如 `Screenshot`、`Snapshot`、`Click`、`Type`、`WaitFor`），便于复用既有提示词与工作流。
 - 工具注解要诚实：只读工具标 `readOnlyHint=True`；未实现能力必须返回明确状态或错误，不得伪造成功。
+- **按需自行提交**：完成一个可验证的阶段后按需自行 `git commit`，无需逐次请示；提交信息保持简洁英文、与既有风格一致，提交前完成脱敏检查与相关测试。
+- **完成后自行冒烟**：所有任务完成后务必自行冒烟验证（真实启动/运行并检查关键行为与端到端路径），不得只跑单测就宣布完成；冒烟结果如实记录，无法验证或失败时明确说明。
 - 预览与门控只绑定 `127.0.0.1`；运行时产物放 `.runtime/`（已忽略），不要提交密钥、日志或临时帧。
 - 路线 3 虚拟桌面（VDD）共享模式：`WMIS_VDD_MODE` 默认 `prefer`（auto，安全 VDD + WGC 可用时默认走 3，否则静默走 2），`off` 强制路线 2，`require` 不可用时报 `VDD_UNAVAILABLE`；**必须先由用户手动安装签名版 Virtual-Display-Driver（MttVDD）驱动** 才能使用；项目不打包、不自动安装驱动、不自动提权、不修改 Test Signing/Secure Boot；申请时监控窗口自动唤起 + 10 秒倒计时默认同意并明确提示迁移/还原；窗口迁移/WGC 抓帧/释放还原实现见 `controller/virtual_display.py`、`window_mover.py`、`runtime/wgc_capture.py`，第三方借鉴说明见 `third_party/virtual-display/UPSTREAM.md`；共享结果暴露 `route`/`route_name`/`limitations`/`fallback_reason`（`shared-desktop` 路线 2、`shared-vdd` 路线 3）。
 

@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from windows_mcp_isolated import UPSTREAM_BASELINE, __version__
 from windows_mcp_isolated.config import DEFAULT_PREVIEW_RESOLUTION, PREVIEW_FPS_CAPS, PREVIEW_RESOLUTIONS, Settings
+from windows_mcp_isolated.controller.display_lifecycle import VddTopologyController
 from windows_mcp_isolated.controller.gate import Gate
 from windows_mcp_isolated.controller.shared_desktop import SharedDesktopManager
 from windows_mcp_isolated.controller.snapshot_cache import SnapshotCache
@@ -26,6 +27,7 @@ from windows_mcp_isolated.errors import (
     CONTROL_REQUEST_NOT_FOUND,
     CONTROL_REQUIRED,
     INVALID_ARGUMENT,
+    VDD_UNAVAILABLE,
     WORKER_CRASHED,
     WMISError,
 )
@@ -45,6 +47,10 @@ class IsolationSession:
         # Route 3 virtual-desktop (VDD) permissions are managed separately from Route 2
         # window-level shares; both report through the same monitor/status stream.
         self.virtual_desktop = VirtualDesktopManager(self.settings, on_event=self._shared_event)
+        # On-demand VDD topology lifecycle (attach while the monitor runs, detach on exit).
+        self.display_lifecycle = VddTopologyController(self.settings)
+        self._monitor_running = False
+        self._monitor_visible = True
         self._manager = WorkerManager(self.settings)
         self._worker: WorkerHandle | None = None
         self._lifecycle_lock = threading.RLock()
@@ -467,6 +473,23 @@ class IsolationSession:
             latest = self._latest_frame
             control = self._control_status_locked()
             owner = control["owner"]
+        shared_status = self.shared.status_snapshot()
+        vd_status = self.virtual_desktop.status_snapshot()
+        try:
+            lifecycle = self.display_lifecycle.status()
+        except Exception as exc:  # noqa: BLE001
+            lifecycle = {"attached": False, "lifecycle_mode": self.settings.vdd_lifecycle, "last_error": str(exc)}
+        vd_status["lifecycle"] = lifecycle
+        if isinstance(vd_status.get("vdd"), dict):
+            vd_status["vdd"] = {
+                **vd_status["vdd"],
+                "attached": lifecycle.get("attached"),
+                "attach_supported": lifecycle.get("supported"),
+                "detach_supported": lifecycle.get("detached_supported"),
+                "lifecycle_mode": lifecycle.get("lifecycle_mode"),
+                "last_error": lifecycle.get("last_error"),
+                "topology_snapshot": lifecycle.get("topology_snapshot"),
+            }
         return {
             "server": "isolcua",
             "version": __version__,
@@ -480,8 +503,9 @@ class IsolationSession:
             "session_id": worker.session_id if worker else None,
             "desktop_ok": bool(worker.hello.get("desktop_ok")) if worker else False,
             "preview": preview,
-            "shared": self.shared.status_snapshot(),
-            "virtual_desktop": self.virtual_desktop.status_snapshot(),
+            "shared": shared_status,
+            "virtual_desktop": vd_status,
+            "vdd": lifecycle,
             "last_error": self._last_error,
             "snapshot_epoch": self.snapshot_cache.epoch,
             "actions_count": len(self._actions),
@@ -519,12 +543,69 @@ class IsolationSession:
                 "max_image_size": list(self.settings.max_image_size),
                 "browser_cdp": self.settings.browser_cdp,
                 "shared_yield_idle_ms": self.settings.shared_yield_idle_ms,
+                "vdd_mode": self.settings.vdd_mode,
+                "vdd_lifecycle": self.settings.vdd_lifecycle,
             },
         }
 
     def notify_state(self) -> None:
         """Broadcast the current status (used after shared-window state changes)."""
         self._emit_state()
+
+    # ------------------------------------------------------------------
+    # VDD on-demand lifecycle (only mounted while the monitor runs)
+    # ------------------------------------------------------------------
+    def set_monitor_running(self, running: bool, visible: bool | None = None) -> dict[str, Any]:
+        self._monitor_running = bool(running)
+        if visible is not None:
+            self._monitor_visible = bool(visible)
+        try:
+            return self.display_lifecycle.ensure_state(self._monitor_running, self._monitor_visible)
+        except Exception as exc:  # noqa: BLE001
+            self.display_lifecycle._last_error = str(exc)
+            return self.display_lifecycle.status()
+
+    def set_monitor_visible(self, visible: bool) -> dict[str, Any]:
+        self._monitor_visible = bool(visible)
+        if not self.display_lifecycle.managed:
+            return self.display_lifecycle.status()
+        try:
+            return self.display_lifecycle.ensure_state(self._monitor_running, self._monitor_visible)
+        except Exception as exc:  # noqa: BLE001
+            self.display_lifecycle._last_error = str(exc)
+            return self.display_lifecycle.status()
+
+    def on_monitor_exited(self) -> dict[str, Any]:
+        """Monitor process exited unexpectedly/stopped: restore migrated windows, then detach VDD."""
+        try:
+            self.virtual_desktop.release_all()
+        except Exception:
+            pass
+        self._monitor_running = False
+        return self.set_monitor_running(False)
+
+    def prepare_virtual_desktop(self) -> dict[str, Any]:
+        """Attach the VDD before a VirtualDesktop request when the monitor lifecycle manages it."""
+        lifecycle = self.display_lifecycle
+        if not lifecycle.managed:
+            return lifecycle.status()
+        res = lifecycle.attach()
+        if not res.get("ok"):
+            raise WMISError(
+                VDD_UNAVAILABLE,
+                f"Could not attach the virtual display: {res.get('error') or res.get('last_error') or 'attach failed'}",
+                details={"lifecycle": res},
+                hint="Make sure the signed MttVDD driver is installed and the monitor is allowed to manage the display topology (WMIS_VDD_LIFECYCLE=monitor), or use Route 2 ShareWindow.",
+            )
+        return res
+
+    def cleanup_prepared_virtual_desktop(self) -> None:
+        """Rollback a prepare_virtual_desktop() attach when the request did not start."""
+        if self.display_lifecycle.managed and not self._monitor_running:
+            try:
+                self.display_lifecycle.ensure_state(False, False)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Lifecycle

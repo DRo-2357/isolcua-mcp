@@ -64,11 +64,23 @@ def register(mcp: Any) -> None:
             manager = session.virtual_desktop
             try:
                 if action == "request":
-                    return manager.request_virtual_desktop(
-                        scope=scope,
-                        reason=reason or "",
-                        window_id=window_id or None,
-                    )
+                    prepared = False
+                    prepare = getattr(session, "prepare_virtual_desktop", None)
+                    if callable(prepare):
+                        prepare()
+                        prepared = True
+                    try:
+                        return manager.request_virtual_desktop(
+                            scope=scope,
+                            reason=reason or "",
+                            window_id=window_id or None,
+                        )
+                    except Exception:
+                        if prepared:
+                            cleanup = getattr(session, "cleanup_prepared_virtual_desktop", None)
+                            if callable(cleanup):
+                                cleanup()
+                        raise
                 if action == "attach_window":
                     if not window_id:
                         raise ValueError("window_id is required for VirtualDesktop(action='attach_window')")

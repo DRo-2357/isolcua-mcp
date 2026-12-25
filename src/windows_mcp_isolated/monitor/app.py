@@ -697,6 +697,7 @@ class MonitorWindow(QMainWindow):
         self._last_vdd_prompt_id: Any = None
         self._shared_sessions: list[dict[str, Any]] = []
         self._exit_in_progress = False
+        self._monitor_visible_sent: bool | None = None
         self._source = "desktop"
         self._seen_share_ids: set[str] = set()
         self._source_signature: tuple[Any, ...] = ()
@@ -1994,6 +1995,14 @@ class MonitorWindow(QMainWindow):
         if active != self._viewer_active:
             self._viewer_active = active
             self._send_viewer_target()
+        settings = self._status.get("settings") if isinstance(self._status, dict) else None
+        if isinstance(settings, dict) and str(settings.get("vdd_lifecycle") or "") == "visible":
+            if active != self._monitor_visible_sent:
+                self._monitor_visible_sent = active
+                try:
+                    self.client.post_control("monitor_visibility", visible=active, timeout=8.0)
+                except Exception:
+                    pass
 
     @staticmethod
     def _force_hwnd_to_front(hwnd: int) -> None:

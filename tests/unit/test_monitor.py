@@ -725,11 +725,37 @@ def test_preview_server_spawns_monitor_once_per_session(monkeypatch, tmp_path) -
     monkeypatch.setattr("windows_mcp_isolated.preview.server.subprocess.Popen", fake_popen)
     settings = Settings(preview=True, monitor=True, runtime_dir=tmp_path / "runtime", preview_max_width=0)
     session = IsolationSession(settings)
+
+    class FakeLifecycle:
+        managed = True
+        lifecycle_mode = "monitor"
+
+        def __init__(self) -> None:
+            self._last_error = ""
+            self.calls: list[tuple] = []
+
+        def ensure_state(self, running, visible=None, *, force=False):
+            self.calls.append(("ensure", bool(running), visible))
+            return {"ok": True, "attached": bool(running), "lifecycle_mode": "monitor"}
+
+        def reconcile_startup(self):
+            self.calls.append(("reconcile",))
+            return {"attached": False}
+
+        def status(self):
+            attached = bool(self.calls and self.calls[-1][0] == "ensure" and self.calls[-1][1])
+            return {"attached": attached, "lifecycle_mode": "monitor", "last_error": ""}
+
+    fake_lifecycle = FakeLifecycle()
+    session.display_lifecycle = fake_lifecycle  # type: ignore[assignment]
     preview = PreviewServer(session, settings)
     preview._ensure_monitor({"state": "starting", "session_id": "sid1"})
     assert launched == []
+    assert fake_lifecycle.calls == []
     preview._ensure_monitor({"state": "running", "session_id": "sid1"})
     assert len(launched) == 1
+    # VDD is attached only after the monitor process has been launched.
+    assert ("ensure", True, True) in fake_lifecycle.calls
     cmd, kwargs = launched[0]
     assert cmd[1:] == ["-m", "windows_mcp_isolated.monitor"]
     pythonw = Path(sys.executable).resolve().with_name("pythonw.exe")
@@ -744,10 +770,13 @@ def test_preview_server_spawns_monitor_once_per_session(monkeypatch, tmp_path) -
     # Repeated state broadcasts for the same running session must not spawn duplicates.
     preview._ensure_monitor({"state": "running", "session_id": "sid1"})
     assert len(launched) == 1
-    # A new session after stop gets a fresh monitor.
+    # A new session after stop gets a fresh monitor; stopping first detaches the VDD.
     preview._ensure_monitor({"state": "stopped", "session_id": "sid1"})
+    assert ("ensure", False, None) in fake_lifecycle.calls or ("ensure", False, True) in fake_lifecycle.calls
+    assert preview._vdd_monitor_running is False
     preview._ensure_monitor({"state": "running", "session_id": "sid2"})
     assert len(launched) == 2
+    assert fake_lifecycle.calls[-1][1] is True
 
     disabled = PreviewServer(IsolationSession(Settings(preview=True, monitor=False, runtime_dir=tmp_path / "r2")), Settings(preview=True, monitor=False, runtime_dir=tmp_path / "r2"))
     disabled._ensure_monitor({"state": "running", "session_id": "sid3"})

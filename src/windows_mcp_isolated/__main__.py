@@ -115,7 +115,12 @@ def serve(transport: str, host: str, port: int, no_preview: bool, preview_port: 
 
 @main.command()
 @click.option("--probe", is_flag=True, help="Start a hidden-desktop worker, compose one frame, and write .runtime/probe.png.")
-def doctor(probe: bool) -> None:
+@click.option(
+    "--vdd-attach-probe",
+    is_flag=True,
+    help="Temporarily detach/attach the MttVDD virtual display to verify the topology API, then restore the original state.",
+)
+def doctor(probe: bool, vdd_attach_probe: bool) -> None:
     """Print environment diagnostics; --probe verifies the hidden-desktop runtime."""
     settings = Settings.from_env()
     base: dict[str, object] = {
@@ -132,13 +137,27 @@ def doctor(probe: bool) -> None:
             "max_image_size": list(settings.max_image_size),
             "browser_cdp": settings.browser_cdp,
             "vdd_mode": settings.vdd_mode,
+            "vdd_lifecycle": settings.vdd_lifecycle,
             "runtime_dir": str(settings.runtime_dir),
         },
     }
     try:
+        from windows_mcp_isolated.controller.display_lifecycle import VddTopologyController
         from windows_mcp_isolated.controller.virtual_display import probe_virtual_display
 
-        base["vdd"] = probe_virtual_display(settings)
+        probe_result = probe_virtual_display(settings)
+        controller = VddTopologyController(settings)
+        lifecycle = controller.status()
+        probe_result["lifecycle_mode"] = lifecycle.get("lifecycle_mode")
+        probe_result["attached"] = lifecycle.get("attached")
+        probe_result["attach_supported"] = lifecycle.get("supported")
+        probe_result["detach_supported"] = lifecycle.get("detached_supported")
+        probe_result["last_error"] = lifecycle.get("last_error")
+        probe_result["topology_snapshot"] = lifecycle.get("topology_snapshot")
+        probe_result["lifecycle"] = lifecycle
+        base["vdd"] = probe_result
+        if vdd_attach_probe:
+            base["vdd_attach_probe"] = controller.attach_probe_restore()
     except Exception as exc:  # noqa: BLE001
         base["vdd"] = {"available": False, "reason": f"probe_failed: {exc}"}
     try:

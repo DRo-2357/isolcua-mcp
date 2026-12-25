@@ -104,6 +104,11 @@ class Settings:
     # when a safe virtual display and WGC are available, otherwise silently use Route 2;
     # require: fail loudly unless VDD is usable.
     vdd_mode: str = "prefer"
+    # Virtual-display topology lifecycle:
+    # monitor (default): attach while the IsolCUA monitor process runs, detach on exit;
+    # always: legacy, leave the driver's display attached and never edit topology;
+    # visible: optional, attach only while the monitor window is visible (not minimized/hidden).
+    vdd_lifecycle: str = "monitor"
     vdd_display_device: str = ""
     vdd_display_width: int = 1920
     vdd_display_height: int = 1080
@@ -138,6 +143,10 @@ class Settings:
         if vdd_mode not in {"off", "prefer", "require"}:
             logging.getLogger(__name__).warning("Invalid WMIS_VDD_MODE=%r, using off", vdd_mode)
             vdd_mode = "off"
+        vdd_lifecycle = os.getenv("WMIS_VDD_LIFECYCLE", "monitor").strip().lower()
+        if vdd_lifecycle not in {"monitor", "always", "visible"}:
+            logging.getLogger(__name__).warning("Invalid WMIS_VDD_LIFECYCLE=%r, using monitor", vdd_lifecycle)
+            vdd_lifecycle = "monitor"
         vdd_width = max(320, _env_int("WMIS_VDD_WIDTH", 1920))
         vdd_height = max(240, _env_int("WMIS_VDD_HEIGHT", 1080))
         return cls(
@@ -168,6 +177,7 @@ class Settings:
             shared_yield_idle_ms=max(0, _env_int("WMIS_SHARED_YIELD_IDLE_MS", 500)),
             shared_uia_timeout=max(1.0, _env_float("WMIS_SHARED_UIA_TIMEOUT", 8.0)),
             vdd_mode=vdd_mode,
+            vdd_lifecycle=vdd_lifecycle,
             vdd_display_device=os.getenv("WMIS_VDD_DISPLAY_DEVICE", "").strip(),
             vdd_display_width=vdd_width,
             vdd_display_height=vdd_height,

@@ -25,7 +25,9 @@
           "WMIS_MONITOR_DEBUG": "0",
           "WMIS_CONTROL_CONSENT_SECONDS": "10",
           "WMIS_SHARED_CONSENT_SECONDS": "10",
-          "WMIS_SHARED_YIELD_IDLE_MS": "500"
+          "WMIS_SHARED_YIELD_IDLE_MS": "500",
+          "WMIS_VDD_MODE": "prefer",
+          "WMIS_VDD_LIFECYCLE": "monitor"
         },
         "timeout": {
           "startup": 34000,

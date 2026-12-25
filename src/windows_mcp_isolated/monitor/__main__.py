@@ -103,7 +103,32 @@ def main(argv: list[str] | None = None) -> int:
     window.show()
     client.start()
     logger.info("monitor window started port=%s debug=%s log=%s", args.port, args.debug, log_path)
-    return int(app.exec())
+    try:
+        return int(app.exec())
+    finally:
+        # Local fallback: if the controller/preview server crashed or never detached the
+        # virtual display, the monitor process removes it when it exits (same user, no
+        # elevation). On a normal tray Exit the server already detached it first.
+        _detach_vdd_on_exit(runtime_dir)
+
+
+def _detach_vdd_on_exit(runtime_dir: str) -> None:
+    try:
+        import dataclasses
+
+        from windows_mcp_isolated.config import Settings
+        from windows_mcp_isolated.controller.display_lifecycle import VddTopologyController
+
+        settings = Settings.from_env()
+        root = Path(runtime_dir).expanduser()
+        if not root.is_absolute():
+            root = (Path.cwd() / root).resolve()
+        settings = dataclasses.replace(settings, runtime_dir=root)
+        controller = VddTopologyController(settings)
+        if controller.managed:
+            controller.detach()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("VDD detach on monitor exit failed: %s", exc)
 
 
 if __name__ == "__main__":

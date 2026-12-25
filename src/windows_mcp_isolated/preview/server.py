@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import hashlib
 from collections import deque
 
@@ -69,6 +70,9 @@ class PreviewServer:
         self._monitor_lock = threading.RLock()
         self._monitor_proc: subprocess.Popen[bytes] | None = None
         self._monitor_sid: str | None = None
+        self._vdd_monitor_running = False
+        self._monitor_watch_thread: threading.Thread | None = None
+        self._atexit_registered = False
         self.broker.add_frame_listener(self._on_broker_frame)
         self.broker.add_status_listener(self._on_broker_status)
 
@@ -114,6 +118,19 @@ class PreviewServer:
         self._input_thread.start()
         self._shared_preview_thread = threading.Thread(target=self._shared_preview_loop, name="wmis-shared-preview", daemon=True)
         self._shared_preview_thread.start()
+        # Crash recovery + on-demand VDD lifecycle: no monitor runs yet at server start,
+        # so any leftover virtual display from a previous crash is detached first.
+        try:
+            self.session.display_lifecycle.reconcile_startup()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("VDD startup reconcile failed: %s", exc)
+        try:
+            atexit.register(self._atexit_cleanup)
+            self._atexit_registered = True
+        except Exception:
+            pass
+        self._monitor_watch_thread = threading.Thread(target=self._monitor_watch_loop, name="wmis-monitor-watch", daemon=True)
+        self._monitor_watch_thread.start()
         print(f"[isolcua-mcp] Preview: {self.url}", file=sys.stderr, flush=True)
         logger.info("preview server started on 127.0.0.1:%s (on-demand rendering)", self.port)
 
@@ -122,7 +139,19 @@ class PreviewServer:
             return
         self._started = False
         self._stop_event.set()
+        # Release virtual-desktop sessions (restore migrated windows) and detach VDD
+        # before/while the monitor exits; _terminate_monitor then ends the process.
+        try:
+            self._set_monitor_lifecycle(False, force_detach=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("VDD detach on preview stop failed: %s", exc)
         self._terminate_monitor()
+        if self._atexit_registered:
+            try:
+                atexit.unregister(self._atexit_cleanup)
+            except Exception:
+                pass
+            self._atexit_registered = False
         try:
             self.broker.shutdown()
         except Exception:
@@ -209,6 +238,7 @@ class PreviewServer:
             "deny_control": lambda: self.session.deny_control(payload.get("request_id")),
             "set_resolution": lambda: self.session.set_preview_resolution(str(payload.get("resolution") or "")),
             "set_preview_fps": lambda: self.session.set_preview_fps(payload.get("fps")),
+            "monitor_visibility": _share_action(lambda: self.session.set_monitor_visible(bool(payload.get("visible")))),
             # User-only shared-window controls. AI cannot approve its own share request.
             "approve_share": _share_action(
                 lambda: self.session.shared.approve_share(payload.get("request_id"), source=approval_source)
@@ -543,6 +573,58 @@ class PreviewServer:
             except Exception:
                 pass
 
+    def _set_monitor_lifecycle(self, running: bool, *, force_detach: bool = False) -> None:
+        if not self.settings.monitor:
+            return
+        if not running:
+            if not force_detach and not self._vdd_monitor_running:
+                return
+            self._vdd_monitor_running = False
+            try:
+                self.session.on_monitor_exited()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("VDD detach on monitor exit failed: %s", exc)
+            return
+        self._vdd_monitor_running = True
+        try:
+            self.session.set_monitor_running(True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("VDD attach for monitor failed: %s", exc)
+
+    def _atexit_cleanup(self) -> None:
+        try:
+            self._set_monitor_lifecycle(False, force_detach=True)
+        except Exception:
+            pass
+
+    def _monitor_watch_loop(self) -> None:
+        """Detach VDD promptly if the monitor process exits/crashes without a stop event."""
+        while not self._stop_event.wait(0.5):
+            with self._monitor_lock:
+                proc = self._monitor_proc
+            if proc is None:
+                continue
+            try:
+                exited = proc.poll() is not None
+            except Exception:
+                exited = True
+            if not exited:
+                continue
+            with self._monitor_lock:
+                if self._monitor_proc is not proc:
+                    continue
+                self._monitor_proc = None
+                self._monitor_sid = None
+            logger.info("monitor process exited unexpectedly; detaching virtual display")
+            try:
+                self._set_monitor_lifecycle(False, force_detach=True)
+            except Exception:
+                pass
+            try:
+                self.session.notify_state()
+            except Exception:
+                pass
+
     def _ensure_monitor(self, status: dict[str, Any]) -> None:
         if not self.settings.monitor:
             return
@@ -562,17 +644,27 @@ class PreviewServer:
             if not has_shared_activity:
                 with self._monitor_lock:
                     self._monitor_sid = None
+                # The session is gone and no share/vdd work remains: remove the virtual
+                # display and let the monitor exit (tray Exit / stop / idle).
+                if self._vdd_monitor_running:
+                    self._set_monitor_lifecycle(False)
+                    self._terminate_monitor()
                 return
             # Real-desktop sharing can be active while the hidden-desktop session is idle;
             # keep the single monitor window available so the user can see/approve it.
             sid = "shared"
         elif state != "running" or not sid:
             if not has_shared_activity:
+                if self._vdd_monitor_running:
+                    self._set_monitor_lifecycle(False)
+                    self._terminate_monitor()
                 return
             sid = "shared"
         with self._monitor_lock:
             proc = self._monitor_proc
             if self._monitor_sid == sid and proc is not None and proc.poll() is None:
+                if not self._vdd_monitor_running:
+                    self._set_monitor_lifecycle(True)
                 return
             old = proc
             if old is not None and old.poll() is None:
@@ -597,6 +689,12 @@ class PreviewServer:
             except Exception as exc:
                 self._monitor_proc = None
                 logger.warning("monitor launch failed: %s", exc)
+                # No monitor process means no virtual display: undo any attach.
+                if self._vdd_monitor_running:
+                    self._set_monitor_lifecycle(False)
+                return
+        # Attach the virtual display only after the monitor process is running.
+        self._set_monitor_lifecycle(True)
 
     def _on_session_event(self, event: str, data: dict[str, Any]) -> None:
         if event == "state":

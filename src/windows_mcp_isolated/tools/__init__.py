@@ -16,6 +16,7 @@ from windows_mcp_isolated.tools import (
     multi,
     share,
     snapshot,
+    virtual_desktop,
 )
 
 _MODULES: tuple[Any, ...] = (
@@ -27,6 +28,7 @@ _MODULES: tuple[Any, ...] = (
     multi,
     clipboard,
     share,
+    virtual_desktop,
 )
 
 

@@ -22,7 +22,7 @@ from PIL import Image
 
 from windows_mcp_isolated.config import Settings
 from windows_mcp_isolated.controller import virtual_display as vd
-from windows_mcp_isolated.controller.shared_desktop import SharedDesktopManager
+from windows_mcp_isolated.controller.virtual_desktop_manager import VirtualDesktopManager
 from windows_mcp_isolated.controller.window_mover import move_window_to_display, restore_window, save_window_state
 from windows_mcp_isolated.errors import UNSUPPORTED_INTERACTION, WMISError
 from windows_mcp_isolated.runtime import desktop_api as api
@@ -232,15 +232,16 @@ def test_real_edge_full_display_popup_foreign_window_and_restore(tmp_path: Path)
             shared_consent_countdown_seconds=2.0,
             shared_uia_timeout=6.0,
         )
-        manager = SharedDesktopManager(settings)
+        manager = VirtualDesktopManager(settings)
         window_id = f"win-{hwnd:x}"
         candidates = manager.list_candidates(include_all=True)
         assert any(c["window_id"] == window_id for c in candidates), candidates
-        requested = manager.request_share(window_id, "integration: full display", "interact", "auto")
+        requested = manager.request_virtual_desktop(scope="interact", reason="integration: full display", window_id=window_id)
         assert requested["status"] == "pending_user_approval"
+        assert requested["request"]["kind"] == "virtual_desktop"
         assert requested["request"]["share_mode"] == "virtual-display"
         assert requested["request"]["will_share_full_display"] is True
-        ack = manager.approve_share(requested["request"]["id"])
+        ack = manager.approve_request(requested["request"]["id"], source="user_click")
         assert ack["status"] == "approving"
         deadline = time.monotonic() + 10.0
         approved = None
@@ -254,12 +255,13 @@ def test_real_edge_full_display_popup_foreign_window_and_restore(tmp_path: Path)
             time.sleep(0.05)
         assert approved is not None
         session = approved["session"]
-        share_id = session["share_id"]
+        share_id = session["session_id"]
         assert session["route"] == "shared-vdd"
         assert session["route_name"] == "虚拟桌面 (Route 3, VDD 整屏共享)"
         assert session["share_mode"] == "virtual-display"
         assert session["capture_backend"] == "wgc-monitor"
         assert session["display_device"] == display["device"]
+        assert session["approved_by"] == "user_click"
         assert str((api.monitor_from_window(hwnd) or {}).get("device", "")) == display["device"]
 
         shot = manager.screenshot(share_id)
@@ -270,7 +272,7 @@ def test_real_edge_full_display_popup_foreign_window_and_restore(tmp_path: Path)
         assert (meta["width"], meta["height"]) == (display_rect["width"], display_rect["height"])
         assert (meta["origin_x"], meta["origin_y"]) == (display_rect["left"], display_rect["top"])
         assert any(w["hwnd"] == hwnd for w in meta["allowed_windows"])
-        assert "Shared Virtual Display Screenshot" in shot["text"]
+        assert "Virtual Desktop Screenshot" in shot["text"]
 
         # Use Snapshot labels to click the seeded "College" bookmark folder.
         initial_snapshot = manager.snapshot(share_id)
@@ -367,7 +369,7 @@ def test_real_edge_full_display_popup_foreign_window_and_restore(tmp_path: Path)
         # The input router itself refuses to send posted messages to another process's
         # window, even if the yield state check is bypassed.
         with pytest.raises(WMISError) as hit_exc:
-            manager._target_at(session_obj(manager, share_id), hwnd, bx, by)
+            manager._target_at(session_obj(manager, share_id), bx, by)
         assert hit_exc.value.code == UNSUPPORTED_INTERACTION
         assert "another process" in str(hit_exc.value)
         with pytest.raises(WMISError) as excinfo:
@@ -382,7 +384,7 @@ def test_real_edge_full_display_popup_foreign_window_and_restore(tmp_path: Path)
         label_after_restore = api.get_control_text(label_hwnd, timeout_ms=800) or ""
         assert "Button clicked" not in label_after_restore
 
-        released = manager.release_share(share_id)
+        released = manager.release_session(share_id)
         share_id = None
         assert released["status"] == "released"
         assert released["restored"] is True, released
@@ -396,7 +398,7 @@ def test_real_edge_full_display_popup_foreign_window_and_restore(tmp_path: Path)
     finally:
         if manager is not None and share_id is not None:
             try:
-                manager.release_share(share_id)
+                manager.release_session(share_id)
             except Exception:
                 pass
         if fixture_saved is not None and fixture_hwnd:
@@ -408,5 +410,5 @@ def test_real_edge_full_display_popup_foreign_window_and_restore(tmp_path: Path)
         _kill_tree(edge_proc)
 
 
-def session_obj(manager: SharedDesktopManager, share_id: str):
+def session_obj(manager: VirtualDesktopManager, share_id: str):
     return manager._get_session(share_id)

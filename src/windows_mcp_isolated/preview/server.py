@@ -216,6 +216,37 @@ class PreviewServer:
             "deny_share": _share_action(lambda: self.session.shared.deny_share(payload.get("request_id"))),
             "revoke_share": _share_action(lambda: self.session.shared.revoke_share(payload.get("share_id") or None)),
             "resume_share": _share_action(lambda: self.session.shared.resume_share(payload.get("share_id") or None)),
+            # Route 3 virtual desktop permissions (whole virtual display, not a window share).
+            "approve_vdd": _share_action(
+                lambda: self.session.virtual_desktop.approve_request(payload.get("request_id"), source=approval_source)
+            ),
+            "deny_vdd": _share_action(lambda: self.session.virtual_desktop.deny_request(payload.get("request_id"))),
+            "revoke_vdd": _share_action(
+                lambda: self.session.virtual_desktop.revoke(payload.get("session_id") or payload.get("share_id") or None)
+            ),
+            "resume_vdd": _share_action(
+                lambda: self.session.virtual_desktop.resume_session(payload.get("session_id") or payload.get("share_id") or None)
+            ),
+            "request_vdd": _share_action(
+                lambda: self.session.virtual_desktop.request_virtual_desktop(
+                    scope=str(payload.get("scope") or "observe"),
+                    reason=str(payload.get("reason") or ""),
+                    window_id=(str(payload.get("window_id")) if payload.get("window_id") else None),
+                )
+            ),
+            "attach_vdd_window": _share_action(
+                lambda: self.session.virtual_desktop.request_attach(
+                    str(payload.get("window_id") or ""),
+                    scope=str(payload.get("scope") or "observe"),
+                    reason=str(payload.get("reason") or ""),
+                )
+            ),
+            "detach_vdd_window": _share_action(
+                lambda: self.session.virtual_desktop.detach_window(
+                    str(payload.get("window_id") or ""),
+                    session_id=(str(payload.get("session_id")) if payload.get("session_id") else None),
+                )
+            ),
             # Request only (does not approve): lets local automation ask the user for a share;
             # approval stays with the user / consent countdown.
             "request_share": _share_action(
@@ -518,7 +549,15 @@ class PreviewServer:
         state = str(status.get("state") or "")
         sid = status.get("session_id")
         shared = status.get("shared") or {}
-        has_shared_activity = bool(shared.get("pending_request")) or bool(shared.get("sessions"))
+        vdd = status.get("virtual_desktop") or {}
+        has_shared_activity = (
+            bool(shared.get("pending_request"))
+            or bool(shared.get("sessions"))
+            or bool(vdd.get("pending_request"))
+            or bool(vdd.get("sessions"))
+            or (isinstance(shared.get("approval"), dict) and shared["approval"].get("state") == "approving")
+            or (isinstance(vdd.get("approval"), dict) and vdd["approval"].get("state") == "approving")
+        )
         if state in {"idle", "stopped", "failed", "stopping"}:
             if not has_shared_activity:
                 with self._monitor_lock:
@@ -716,9 +755,16 @@ class PreviewServer:
             if self._shared_resend:
                 self._shared_resend = False
                 next_due.clear()
+            managers: dict[str, Any] = {}
             try:
                 targets, wildcard = self._active_shared_targets()
-                sessions = self.session.shared.active_sessions() if (targets or wildcard) else []
+                if targets or wildcard:
+                    pairs = [(self.session.shared, s) for s in self.session.shared.active_sessions()]
+                    pairs += [(self.session.virtual_desktop, s) for s in self.session.virtual_desktop.active_sessions()]
+                    sessions = [s for _, s in pairs]
+                    managers = {s.share_id: mgr for mgr, s in pairs}
+                else:
+                    sessions = []
             except Exception:
                 targets, wildcard, sessions = set(), False, []
             if not sessions:
@@ -756,7 +802,10 @@ class PreviewServer:
                 started = time.monotonic()
                 next_due[sid] = started + interval
                 try:
-                    frame = self.session.shared.preview_raw(
+                    manager = managers.get(sid)
+                    if manager is None:
+                        continue
+                    frame = manager.preview_raw(
                         sid,
                         max_width=box[0],
                         max_height=box[1],

@@ -15,7 +15,7 @@ from windows_mcp_isolated.compat.snapshot_format import (
 )
 from windows_mcp_isolated.controller.session import get_session
 from windows_mcp_isolated.errors import UNSUPPORTED_INTERACTION, WMISError
-from windows_mcp_isolated.tools._helpers import _summarize, ensure_and_request, parse_shared_target, run_action
+from windows_mcp_isolated.tools._helpers import _summarize, ensure_and_request, parse_shared_target, parse_vdd_target, run_action
 
 
 def register(mcp: Any) -> None:
@@ -26,7 +26,8 @@ def register(mcp: Any) -> None:
             "Skips UI tree extraction for speed. Set display=[0] to select a display index; "
             "region=[left, top, right, bottom] crops the capture in hidden-desktop screen coordinates; "
             "save_path saves the PNG (existing files are never overwritten). "
-            "target='shared:<share_id>' captures the user-shared target (Route 3: the whole shared virtual display full-screen including same-app popups/menus; Route 2: the shared real-desktop window) that the user shared via ShareWindow "
+            "target='vdd' captures the approved Route 3 virtual desktop (whole virtual display full-screen via WGC, including same-app popups/menus) requested via VirtualDesktop; "
+            "target='shared:<share_id>' captures a Route 2 user-shared real-desktop window requested via ShareWindow "
             "(background observation only; works even when other windows cover it and never activates it; "
             "region/display/annotation do not apply). "
             "Use Snapshot when you need labelled interactive elements."
@@ -54,6 +55,18 @@ def register(mcp: Any) -> None:
             annotate = as_bool(use_annotation, "use_annotation", False)
             display_list = as_int_list(display, "display")
             region_list = as_region(region)
+            vdd_target = parse_vdd_target(target)
+            if vdd_target is not None:
+                if annotate or display_list is not None or region_list is not None or width_reference_line or height_reference_line:
+                    raise ValueError("Virtual desktop screenshots do not support annotation, display, region or reference lines; use Snapshot(target='vdd') to annotate.")
+                sid = session.virtual_desktop.resolve_session_id(vdd_target or None)
+                result = session.virtual_desktop.screenshot(sid)
+                text = result["text"]
+                if save_path:
+                    saved = save_screenshot(result["data"], save_path)
+                    text += f"\nScreenshot Saved To: {saved}"
+                session.notify_state()
+                return [text, Image(data=result["data"], format="png")]
             share_id = parse_shared_target(target)
             if share_id is not None:
                 if annotate or display_list is not None or region_list is not None or width_reference_line or height_reference_line:
@@ -113,9 +126,10 @@ def register(mcp: Any) -> None:
             "(existing files are never overwritten). Use label ids from the output with Click/Type/Scroll. "
             "Set use_dom=True for a worker-launched browser with CDP attached to list page DOM elements instead of "
             "UIA. Hidden-desktop limitations: GPU/Canvas, some WPF and Store/UWP apps may not render or expose UIA. "
-            "target='shared:<share_id>' snapshots the shared target (Route 3: full virtual-display frame + merged read-only UIA of all allowed windows on that display; Route 2: real-desktop window PrintWindow + read-only UIA, "
-            "client-area elements; works even when other windows cover it; labels are used with Click/Type/Scroll "
-            "using the same target)."
+            "target='vdd' snapshots the approved Route 3 virtual desktop (full virtual-display frame + merged read-only UIA of all allowed windows on that display); "
+            "target='shared:<share_id>' snapshots a Route 2 shared real-desktop window (PrintWindow + read-only UIA, "
+            "client-area elements; works even when other windows cover it). Labels are used with Click/Type/Scroll "
+            "using the same target."
         ),
         annotations=ToolAnnotations(
             title="Snapshot",
@@ -146,6 +160,18 @@ def register(mcp: Any) -> None:
             as_bool(use_vision, "use_vision", False)  # validate type only
             display_list = as_int_list(display, "display")
             region_list = as_region(region)
+            vdd_target = parse_vdd_target(target)
+            if vdd_target is not None:
+                if dom or display_list is not None or region_list is not None:
+                    raise ValueError("Virtual desktop snapshots do not support use_dom, display or region.")
+                sid = session.virtual_desktop.resolve_session_id(vdd_target or None)
+                result = session.virtual_desktop.snapshot(sid, use_annotation=annotate and ui_tree)
+                text = result["text"]
+                if save_path:
+                    saved = save_screenshot(result["data"], save_path)
+                    text += f"\nScreenshot Saved To: {saved}"
+                session.notify_state()
+                return [text, Image(data=result["data"], format="png")]
             share_id = parse_shared_target(target)
             if share_id is not None:
                 if dom or display_list is not None or region_list is not None:

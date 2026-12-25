@@ -13,6 +13,7 @@ from windows_mcp_isolated.config import DEFAULT_PREVIEW_RESOLUTION, PREVIEW_FPS_
 from windows_mcp_isolated.controller.gate import Gate
 from windows_mcp_isolated.controller.shared_desktop import SharedDesktopManager
 from windows_mcp_isolated.controller.snapshot_cache import SnapshotCache
+from windows_mcp_isolated.controller.virtual_desktop_manager import VirtualDesktopManager
 from windows_mcp_isolated.controller.worker_manager import WorkerHandle, WorkerManager
 from windows_mcp_isolated.errors import (
     ISOLATION_BUSY,
@@ -41,6 +42,9 @@ class IsolationSession:
         # Shared real-desktop windows (user-owned; AI borrows in the background). Runs in
         # this controller process on the default desktop; independent of the hidden worker.
         self.shared = SharedDesktopManager(self.settings, on_event=self._shared_event)
+        # Route 3 virtual-desktop (VDD) permissions are managed separately from Route 2
+        # window-level shares; both report through the same monitor/status stream.
+        self.virtual_desktop = VirtualDesktopManager(self.settings, on_event=self._shared_event)
         self._manager = WorkerManager(self.settings)
         self._worker: WorkerHandle | None = None
         self._lifecycle_lock = threading.RLock()
@@ -477,6 +481,7 @@ class IsolationSession:
             "desktop_ok": bool(worker.hello.get("desktop_ok")) if worker else False,
             "preview": preview,
             "shared": self.shared.status_snapshot(),
+            "virtual_desktop": self.virtual_desktop.status_snapshot(),
             "last_error": self._last_error,
             "snapshot_epoch": self.snapshot_cache.epoch,
             "actions_count": len(self._actions),
@@ -497,6 +502,7 @@ class IsolationSession:
                 "browser_cdp": self.settings.browser_cdp != "off",
                 "single_source_render": True,
                 "shared_windows": True,
+                "virtual_desktop": True,
             },
             "settings": {
                 "preview": self.settings.preview,
@@ -648,6 +654,7 @@ class IsolationSession:
                 self.gate.set(SessionState.STOPPED)
                 self._reset_control_locked()
                 self.shared.release_all()
+                self.virtual_desktop.release_all()
                 return self.status()
             if state is SessionState.STOPPING:
                 raise WMISError(ISOLATION_BUSY, "The isolated desktop session is already stopping.")
@@ -666,6 +673,7 @@ class IsolationSession:
             self._latest_frame = None
             self._reset_control_locked()
             self.shared.release_all()
+            self.virtual_desktop.release_all()
             self._preview_runtime["rendering"] = False
             self._preview_runtime["has_frame"] = False
             self.gate.set(SessionState.STOPPED)

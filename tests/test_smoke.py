@@ -27,6 +27,7 @@ EXPECTED_TOOLS = {
     "MultiEdit",
     "Clipboard",
     "ShareWindow",
+    "VirtualDesktop",
 }
 
 
@@ -50,6 +51,7 @@ def test_server_lists_tools_and_status_schema() -> None:
             assert data["runtime_ready"] is True
             assert "state" in data
             assert "capabilities" in data
+            assert "shared" in data and "virtual_desktop" in data
 
     asyncio.run(scenario())
 

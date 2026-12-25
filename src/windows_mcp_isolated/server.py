@@ -38,8 +38,10 @@ INSTRUCTIONS = dedent(
       It does NOT use the user's real mouse/keyboard or system clipboard.
     - Unsupported applications/controls (GPU/Canvas, some WPF, Store/UWP, real-pointer or
       raw-input widgets) return an explicit error instead of falling back to the user's desktop.
-    - To borrow an already-running REAL-desktop window (e.g. WeChat) in the background, use
-      ShareWindow(action='list') then ShareWindow(action='start', window_id=..., scope='observe'|'interact').
+    - Route 2 (window-level shared desktop): to borrow an already-running REAL-desktop window
+      (e.g. WeChat) in the background, use ShareWindow(action='list') then
+      ShareWindow(action='start', window_id=..., scope='observe'|'interact', placement='keep').
+      ShareWindow never routes to the virtual display (placement='auto'|'virtual' returns an error).
       The request surfaces and focuses the monitor window and is approved by the USER, or
       automatically after the consent countdown (default 10s) unless the user denies it; AI cannot
       approve itself. Use target='shared:<share_id>' with Screenshot/Snapshot/Click/Type/Scroll. The
@@ -48,9 +50,18 @@ INSTRUCTIONS = dedent(
       the shared window must not be minimized or hidden. AI yields automatically (WINDOW_YIELDED)
       when the user touches it, uses physical input, moves the window, when it (or the same app) is
       in the foreground, or when an action makes the app open a new window (call Snapshot again).
-      Only posted window messages are used for input. Shared windows are shown read-only inside the
-      single main monitor window (source selector) with the same AI logical pointer overlay and the
-      shared 30/10/5 FPS cap / 1080p/720p/480p resolution presets.
+      Only posted window messages are used for input.
+    - Route 3 (virtual desktop, VDD): request permission for the WHOLE virtual display with
+      VirtualDesktop(action='request', scope='observe'|'interact', window_id optional). The
+      virtual display exists only while the IsolCUA monitor runs; the request surfaces the monitor
+      and attaches the display. Use VirtualDesktop(action='attach_window', window_id=...) for a
+      separate user migration approval of another existing window, and VirtualDesktop(action='release')
+      to give it up (all migrated windows are restored). After approval use target='vdd' with
+      Screenshot/Snapshot/Click/Type/Scroll/Move; input goes only to allowed windows/popups of the
+      approved app(s) on that display, and other processes' windows are never clicked (AI yields).
+      The physical primary screen is never captured. Shared sources are shown read-only in the
+      single main monitor window (source selector) with the same AI pointer overlay and 30/10/5 FPS,
+      1080p/720p/480p presets.
     - Pause/Resume/Stop are available via IsolationControl and the localhost preview page.
       Never claim success for an unverified operation.
 

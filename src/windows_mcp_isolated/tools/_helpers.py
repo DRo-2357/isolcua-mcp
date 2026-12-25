@@ -84,6 +84,24 @@ def parse_shared_target(target: Any) -> str | None:
     raise ValueError("target must be 'shared:<share_id>' (for example target='shared:s1')")
 
 
+def parse_vdd_target(target: Any) -> str | None:
+    """Return the session id (or '' for the single active session) for target='vdd'/'vdd:<id>', else None."""
+    if target is None:
+        return None
+    raw = str(target).strip()
+    if not raw:
+        return None
+    lower = raw.lower()
+    if lower == "vdd":
+        return ""
+    if lower.startswith("vdd:"):
+        session_id = raw.split(":", 1)[1].strip()
+        if not session_id:
+            raise ValueError("target='vdd:' is missing a session id")
+        return session_id
+    return None
+
+
 def resolve_target(session: Any, loc: Any, label: Any) -> tuple[list[int], dict[str, Any] | None]:
     """Resolve [x, y] from loc or a Snapshot label; returns (loc, label_entry)."""
     loc_parsed = as_loc(loc)

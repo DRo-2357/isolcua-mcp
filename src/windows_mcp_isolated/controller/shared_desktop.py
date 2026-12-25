@@ -47,6 +47,7 @@ from windows_mcp_isolated.config import Settings
 from windows_mcp_isolated.errors import (
     CAPTURE_UNAVAILABLE,
     ELEMENT_NOT_FOUND,
+    INVALID_ARGUMENT,
     LABEL_NOT_FOUND,
     LABEL_STALE,
     SHARE_READ_ONLY,
@@ -617,13 +618,9 @@ class SharedDesktopManager:
         self._uia: _UiaWorker | None = None
         self._on_event = on_event
         ensure_controller_log(self.settings)
+        # Route 3 journal reconciliation lives in VirtualDesktopManager; Route 2 never
+        # touches the virtual display or its journal.
         self._vdd_journal: VddJournal | None = None
-        if self.settings.vdd_mode != "off":
-            self._vdd_journal = VddJournal(journal_path(self.settings))
-            try:
-                self._reconcile_vdd_journal()
-            except Exception:
-                pass
 
     def _journal(self) -> VddJournal:
         with self._lock:
@@ -795,86 +792,29 @@ class SharedDesktopManager:
         window_id: str,
         reason: str = "",
         scope: str = "observe",
-        placement: str = "auto",
+        placement: str = "keep",
     ) -> dict[str, Any]:
+        """Route 2 only: request a window-level share on the real desktop.
+
+        Route 3 (virtual desktop / VDD) is a separate permission requested through the
+        VirtualDesktop tool; ``placement='auto'|'virtual'`` is rejected explicitly here
+        instead of silently routing or falling back.
+        """
         scope = (scope or "observe").strip().lower()
         if scope not in {"observe", "interact"}:
             raise ValueError("scope must be 'observe' or 'interact'")
-        placement_raw = (placement or "auto").strip().lower()
+        placement_raw = (placement or "keep").strip().lower()
         if placement_raw not in {"auto", "keep", "virtual"}:
             raise ValueError("placement must be 'auto', 'keep' or 'virtual'")
-        vdd_mode = str(self.settings.vdd_mode or "off").lower()
-        if placement_raw == "virtual" and vdd_mode == "off":
+        if placement_raw != "keep":
             raise WMISError(
-                VDD_UNAVAILABLE,
-                "Virtual display mode is disabled.",
-                hint="Set WMIS_VDD_MODE=prefer (or require) and install/configure the virtual display driver first.",
+                INVALID_ARGUMENT,
+                f"ShareWindow is Route 2 window-level sharing only; placement={placement_raw!r} is not supported.",
+                hint="Use VirtualDesktop(action='request', scope='observe'|'interact', window_id=...) for the virtual desktop (Route 3, VDD whole-display sharing), or placement='keep' for Route 2.",
             )
-        resolved_placement = "keep"
-        fallback_reason = ""
-        display: dict[str, Any] | None = None
-        monitor_index = 0
-        if placement_raw == "virtual":
-            resolved_placement = "virtual"
-        elif placement_raw == "auto" and vdd_mode in {"prefer", "require"}:
-            resolved_placement = "virtual"
-        if resolved_placement == "virtual":
-            probe = probe_virtual_display(self.settings)
-            if not probe.get("available"):
-                if vdd_mode == "require" or placement_raw == "virtual":
-                    raise WMISError(
-                        VDD_UNAVAILABLE,
-                        f"No safe virtual display is available ({probe.get('reason') or 'unavailable'}).",
-                        details=probe,
-                        hint="Install the signed Virtual-Display-Driver (MttVDD), configure one non-primary extended virtual monitor, and keep it non-overlapping with physical displays.",
-                    )
-                resolved_placement = "keep"
-                fallback_reason = f"vdd_unavailable:{probe.get('reason') or 'unavailable'}"
-            else:
-                from windows_mcp_isolated.runtime.wgc_capture import wgc_available
-
-                if not wgc_available():
-                    if vdd_mode == "require" or placement_raw == "virtual":
-                        raise WMISError(
-                            VDD_UNAVAILABLE,
-                            "Windows Graphics Capture (windows-capture) is unavailable.",
-                            details={"reason": "wgc_unavailable", "probe": probe},
-                            hint="Install the windows-capture dependency (uv sync), or use WMIS_VDD_MODE=off / placement='keep' for Route 2 (shared desktop PrintWindow).",
-                        )
-                    resolved_placement = "keep"
-                    fallback_reason = "wgc_unavailable"
-                else:
-                    display = probe.get("selected")
-                    try:
-                        monitor_index = monitor_index_for_display(display)
-                    except Exception as exc:  # noqa: BLE001
-                        if vdd_mode == "require" or placement_raw == "virtual":
-                            raise WMISError(
-                                VDD_UNAVAILABLE,
-                                f"Could not map the virtual display to a WGC monitor index: {exc}",
-                                details={"reason": "monitor_mapping_failed", "probe": probe},
-                            ) from exc
-                        resolved_placement = "keep"
-                        fallback_reason = f"monitor_mapping_failed:{exc}"
-        route = ROUTE_SHARED_VDD if resolved_placement == "virtual" else ROUTE_SHARED_DESKTOP
-        will_move_window = resolved_placement == "virtual"
-        share_mode = "virtual-display" if will_move_window else "window"
+        route = ROUTE_SHARED_DESKTOP
         route_limitations = _limitations_for(route)
         cand = self._candidate(window_id)
-        # A full-display share owns the whole virtual monitor; another approved window
-        # joins that existing session instead of opening a second capture of the screen.
-        join_share_id = ""
-        if will_move_window and display:
-            with self._lock:
-                for existing in self._sessions.values():
-                    if (
-                        existing.is_full_display()
-                        and existing.vdd_display
-                        and str(existing.vdd_display.get("device", "")) == str(display.get("device", ""))
-                        and existing.hwnd != cand["hwnd"]
-                    ):
-                        join_share_id = existing.share_id
-                        break
         countdown = max(0.0, float(self.settings.shared_consent_countdown_seconds))
         with self._lock:
             for session in self._sessions.values():
@@ -885,6 +825,7 @@ class SharedDesktopManager:
             now_wall = time.time()
             request = {
                 "id": self._request_counter,
+                "kind": "share_window",
                 "window_id": window_id,
                 "hwnd": cand["hwnd"],
                 "pid": cand["pid"],
@@ -892,17 +833,18 @@ class SharedDesktopManager:
                 "title": cand["title"],
                 "class_name": cand["class_name"],
                 "scope": scope,
-                "placement": resolved_placement,
+                "placement": "keep",
                 "route": route,
-                "share_mode": share_mode,
-                "display_device": str((display or {}).get("device", "")),
-                "display_rect": dict((display or {}).get("rect") or {}),
-                "monitor_index": int(monitor_index),
-                "join_share_id": join_share_id,
-                "will_move_window": will_move_window,
-                "will_share_full_display": will_move_window,
+                "route_name": _route_name(route),
+                "share_mode": "window",
+                "display_device": "",
+                "display_rect": {},
+                "monitor_index": 0,
+                "join_share_id": "",
+                "will_move_window": False,
+                "will_share_full_display": False,
                 "limitations": route_limitations,
-                "fallback_reason": fallback_reason,
+                "fallback_reason": "",
                 "reason": str(reason or ""),
                 "created_at": now_wall,
                 "expires_mono": now_mono + countdown,
@@ -921,12 +863,8 @@ class SharedDesktopManager:
                 "request": public_request,
                 "note": (
                     "Waiting for the user to approve in the monitor window; if nobody answers, "
-                    "the share is approved automatically after the countdown. AI cannot approve its own request."
-                    + (
-                        " Route 3 shares the whole virtual display (full-screen capture, including same-app popups/menus/dialogs) and temporarily moves the approved window (and later same-app windows) there; everything is restored on release/revoke."
-                        if will_move_window
-                        else ""
-                    )
+                    "the window share is approved automatically after the countdown. AI cannot approve its own request. "
+                    "Route 2 borrows this real-desktop window in the background (PrintWindow + posted messages, no activation)."
                 ),
             }
 
@@ -2182,8 +2120,6 @@ class SharedDesktopManager:
             "sessions": public_sessions,
             "vdd_mode": self.settings.vdd_mode,
         }
-        if self.settings.vdd_mode != "off":
-            status["vdd"] = probe_virtual_display(self.settings)
         return status
 
     # ------------------------------------------------------------------

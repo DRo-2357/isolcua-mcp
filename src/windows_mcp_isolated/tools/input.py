@@ -12,7 +12,7 @@ from windows_mcp_isolated.compat.wait_for import validate_wait_for_args
 from windows_mcp_isolated.controller.session import get_session
 from windows_mcp_isolated.errors import ISOLATION_PAUSED, TIMEOUT, WMISError
 from windows_mcp_isolated.models import SessionState
-from windows_mcp_isolated.tools._helpers import ensure_and_request, parse_shared_target, resolve_target, run_action
+from windows_mcp_isolated.tools._helpers import ensure_and_request, parse_shared_target, parse_vdd_target, resolve_target, run_action
 
 
 def register(mcp: Any) -> None:
@@ -23,10 +23,11 @@ def register(mcp: Any) -> None:
             "Uses UI Automation patterns first (invoke/toggle/select), then posted window messages. "
             "button: 'left' | 'right' | 'middle'; clicks: 0=hover, 1=single, 2=double. "
             "The user's real cursor and keyboard are never touched. Unsupported controls return an explicit error. "
-            "target='shared:<share_id>' clicks a user-shared target with posted window messages only "
-            "(Route 3: whole shared virtual display, z-order hit test to allowed app windows/popups, foreign-process windows are rejected; "
-            "Route 2: shared window client area, other windows may cover the target without blocking the click; "
-            "no activation; Route 2 yields when the shared window or its app is in the foreground or the user is active)."
+            "target='vdd' clicks the approved Route 3 virtual desktop with posted window messages only "
+            "(z-order hit test to allowed app windows/popups on the virtual display; foreign-process windows are rejected; "
+            "no activation). target='shared:<share_id>' clicks a Route 2 user-shared window client area "
+            "(other windows may cover the target without blocking the click; no activation; yields when the shared window "
+            "or its app is in the foreground or the user is active)."
         ),
         annotations=ToolAnnotations(
             title="Click",
@@ -51,6 +52,19 @@ def register(mcp: Any) -> None:
             clicks_int = int(clicks)
             if clicks_int < 0:
                 raise ValueError("clicks must be 0 or more")
+            vdd_target = parse_vdd_target(target)
+            if vdd_target is not None:
+                sid = session.virtual_desktop.resolve_session_id(vdd_target or None)
+                if label is not None:
+                    entry = session.virtual_desktop.resolve_label(sid, int(label))
+                    point = [int(entry["x"]), int(entry["y"])]
+                else:
+                    point = as_loc(loc)
+                    if point is None:
+                        raise ValueError("Either loc or label must be provided.")
+                result = session.virtual_desktop.click(sid, point[0], point[1], button=button, clicks=clicks_int)
+                session.notify_state()
+                return session.virtual_desktop.describe_click_result(result)
             share_id = parse_shared_target(target)
             if share_id is not None:
                 if label is not None:
@@ -85,9 +99,9 @@ def register(mcp: Any) -> None:
             "Set clear=True to clear existing text first, caret_position='start'|'idle'|'end', "
             "press_enter=True to send Enter after typing. Uses UIA ValuePattern / WM_SETTEXT / "
             "WM_CHAR and verifies the value when the control exposes it; never touches the system clipboard. "
-            "Provide either loc or label. target='shared:<share_id>' types into the shared target with posted window "
-            "messages only (Route 3: targets the allowed window/popup under the point on the shared virtual display; "
-            "Route 2: shared window; standard Edit controls via WM_SETTEXT/read-back, custom-drawn UI is unverified); "
+            "Provide either loc or label. target='vdd' types into the allowed window/popup under the point on the "
+            "approved Route 3 virtual desktop with posted window messages only; target='shared:<share_id>' types into "
+            "a Route 2 user-shared window (standard Edit controls via WM_SETTEXT/read-back, custom-drawn UI is unverified); "
             "no activation and no system clipboard."
         ),
         annotations=ToolAnnotations(
@@ -116,6 +130,35 @@ def register(mcp: Any) -> None:
             enter_b = as_bool(press_enter, "press_enter", False)
             if caret_position not in {"start", "idle", "end"}:
                 raise ValueError("caret_position must be 'start', 'idle' or 'end'")
+            vdd_target = parse_vdd_target(target)
+            if vdd_target is not None:
+                sid = session.virtual_desktop.resolve_session_id(vdd_target or None)
+                if label is not None:
+                    entry = session.virtual_desktop.resolve_label(sid, int(label))
+                    point = [int(entry["x"]), int(entry["y"])]
+                else:
+                    point = as_loc(loc)
+                    if point is None:
+                        raise ValueError("Either loc or label must be provided.")
+                result = session.virtual_desktop.type_text(
+                    sid,
+                    point[0],
+                    point[1],
+                    text,
+                    clear=clear_b,
+                    caret_position=caret_position,
+                    press_enter=enter_b,
+                )
+                session.notify_state()
+                message = f"Typed {text} at ({point[0]},{point[1]}) in virtual desktop session {sid}."
+                if isinstance(result, dict):
+                    if result.get("verified") == "unverifiable":
+                        message += " Warning: input could not be verified (control exposes no readable value or is custom-drawn)."
+                    elif result.get("verified") == "readback":
+                        message += f" Verified by read-back ({result.get('method')})."
+                    if result.get("note"):
+                        message += f" {result['note']}"
+                return message
             share_id = parse_shared_target(target)
             if share_id is not None:
                 if label is not None:
@@ -177,9 +220,9 @@ def register(mcp: Any) -> None:
             "Scrolls at coordinates [x, y], a Snapshot label, or the last focused hidden-desktop control if loc=None. "
             "type: 'vertical' | 'horizontal'; direction: up/down/left/right (matching axis); wheel_times controls amount. "
             "Uses UIA ScrollPattern first, then WM_MOUSEWHEEL/WM_MOUSEHWHEEL posted messages. "
-            "target='shared:<share_id>' scrolls the shared target with posted wheel messages only "
-            "(requires loc or label; Route 3 routes by z-order to allowed windows on the shared virtual display; "
-            "Route 2 scrolls the shared window; no activation, no physical cursor)."
+            "target='vdd' scrolls the approved Route 3 virtual desktop with posted wheel messages only "
+            "(requires loc or label; routes by z-order to allowed windows on the virtual display); "
+            "target='shared:<share_id>' scrolls a Route 2 shared window; no activation, no physical cursor)."
         ),
         annotations=ToolAnnotations(
             title="Scroll",
@@ -209,6 +252,26 @@ def register(mcp: Any) -> None:
                 raise ValueError("direction for vertical scroll must be 'up' or 'down'")
             if type == "horizontal" and direction not in {"left", "right"}:
                 raise ValueError("direction for horizontal scroll must be 'left' or 'right'")
+            vdd_target = parse_vdd_target(target)
+            if vdd_target is not None:
+                sid = session.virtual_desktop.resolve_session_id(vdd_target or None)
+                if label is not None:
+                    entry = session.virtual_desktop.resolve_label(sid, int(label))
+                    point = [int(entry["x"]), int(entry["y"])]
+                else:
+                    point = as_loc(loc)
+                    if point is None:
+                        raise ValueError("Virtual desktop scrolling requires loc or label.")
+                if type == "vertical":
+                    delta = (-120 if direction == "down" else 120) * times
+                else:
+                    delta = (120 if direction == "right" else -120) * times
+                result = session.virtual_desktop.scroll(sid, point[0], point[1], horizontal=(type == "horizontal"), delta=delta)
+                session.notify_state()
+                state_note = ""
+                if isinstance(result, dict) and result.get("yielded_after"):
+                    state_note = f" AI now yields after this action ({result.get('state_reason') or 'yielded'})."
+                return f"Scrolled {type} {direction} by {times} wheel times at ({point[0]},{point[1]}) in virtual desktop session {sid} via posted message (unverified).{state_note}"
             share_id = parse_shared_target(target)
             if share_id is not None:
                 if label is not None:
@@ -264,7 +327,9 @@ def register(mcp: Any) -> None:
         description=(
             "Moves the logical pointer to [x, y] or a Snapshot label in the hidden AI desktop (posted WM_MOUSEMOVE; "
             "the user's system cursor never moves). Set drag=True with from_loc=[x, y] to emulate drag-and-drop "
-            "using posted mouse messages; results may be unverified for controls that require a real pointer."
+            "using posted mouse messages; results may be unverified for controls that require a real pointer. "
+            "target='vdd' moves the logical AI pointer over the approved Route 3 virtual desktop (posted WM_MOUSEMOVE "
+            "to the allowed window under the point; the physical cursor never moves)."
         ),
         annotations=ToolAnnotations(
             title="Move",
@@ -280,11 +345,29 @@ def register(mcp: Any) -> None:
         drag: bool | str = False,
         from_loc: list[int] | str | None = None,
         duration: float | int | str | None = None,
+        target: str | None = None,
     ) -> str:
         session = get_session()
 
         def _do() -> str:
             drag_b = as_bool(drag, "drag", False)
+            vdd_target = parse_vdd_target(target)
+            if vdd_target is not None:
+                if drag_b:
+                    raise ValueError("Move(target='vdd') supports hover/move only (drag=True is not supported).")
+                sid = session.virtual_desktop.resolve_session_id(vdd_target or None)
+                if label is not None:
+                    entry = session.virtual_desktop.resolve_label(sid, int(label))
+                    point = [int(entry["x"]), int(entry["y"])]
+                else:
+                    point = as_loc(loc)
+                    if point is None:
+                        raise ValueError("Either loc or label must be provided.")
+                session.virtual_desktop.click(sid, point[0], point[1], clicks=0)
+                session.notify_state()
+                return f"Moved the logical pointer to ({point[0]},{point[1]}) on virtual desktop session {sid}."
+            if target is not None:
+                raise ValueError("Move target supports only 'vdd' (or omit target for the hidden desktop).")
             point, entry = resolve_target(session, loc, label)
             start = as_loc(from_loc)
             duration_f = as_float(duration, "duration")
@@ -309,7 +392,7 @@ def register(mcp: Any) -> None:
 
         return run_action(
             "Move",
-            f"loc={loc}, label={label}, drag={drag}, from_loc={from_loc}",
+            f"loc={loc}, label={label}, drag={drag}, from_loc={from_loc}, target={target}",
             _do,
             session=session,
         )

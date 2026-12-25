@@ -59,41 +59,53 @@ it at any time, and AI yields automatically as soon as the user touches it.
 - **Monitor takeover input:** while the user holds control, the monitor frame
   accepts clicks, drags, wheel, and keyboard input (including IME text). AI
   desktop actions return `CONTROL_REQUIRED` during manual takeover.
-- **17 MCP tools** aligned with the Windows-MCP tool surface: UIA snapshots /
+- **18 MCP tools** aligned with the Windows-MCP tool surface: UIA snapshots /
   element actions, posted window-message input, and input read-back.
-- **Shared real-desktop windows (`ShareWindow`, Route 2 共享桌面 / Route 3 虚拟桌面):** the user can hand an
+- **Route 2 — shared real-desktop window (`ShareWindow`):** the user can hand an
   already-running window on the real desktop (for example WeChat) to AI without
-  moving or restarting it. Route 2 keeps the window on the user's desktop and AI
-  borrows it in the background: `PrintWindow` observation plus read-only UIA
-  snapshots, and **posted window messages only** for input (no activation, no
-  window move/resize/hide/cloak, no UIA writes, no physical mouse/keyboard, no
-  system clipboard). Route 3 (when a signed MttVDD virtual display is available
-  and approved) temporarily moves the approved window onto the non-primary
-  virtual display and shares the **whole virtual display full-screen** (WGC
-  monitor capture): same-app popups/menus/dialogs rendered as separate HWNDs on
-  that display are part of the picture and clickable, additional approved
-  windows join the single full-display session, and newly opened same-app
-  windows are auto-moved there; the physical primary screen is never captured,
-  and every moved window is restored on release/revoke. In both routes a share
-  request surfaces and focuses the monitor window; it stays pending until the
-  **user** approves it, or is approved automatically when the consent countdown
-  (default 10 s) ends unless the user denies it; AI cannot approve itself. The
-  user can revoke at any time. Route 2 yields automatically when the target
-  window (or another window of the same app) is in the foreground, when physical
-  input was just seen, when the window moved/resized, when it is hidden/minimized
-  (for example in the tray), or when an action makes the app open a new
-  top-level window (call `Snapshot` again to acknowledge it). Route 3 does not
-  yield on physical input or same-app popups on its virtual display, but yields
-  when another process's window appears on the shared display or a new same-app
-  window cannot be moved there. Route 2's window-level observation cannot see
-  or click top-level popups/menus/dialogs created as separate HWNDs by the app.
-  Use `target="shared:<share_id>"` with `Screenshot` / `Snapshot` / `Click` /
-  `Type` / `Scroll`. All pictures (virtual desktop and shared windows) are shown
-  inside the **single main monitor window** via a read-only picture-source
-  selector; shared frames are streamed as binary `frame_meta + JPEG` (with
-  `source="shared"`, `share_id`, logical pointer and state metadata) and paced by
-  the selected FPS cap and resolution preset. The real window stays on the user's
-  desktop; the shared view never sends monitor input back to it.
+  moving or restarting it. The window stays on the user's desktop and AI borrows
+  it in the background: `PrintWindow` observation plus read-only UIA snapshots,
+  and **posted window messages only** for input (no activation, no window
+  move/resize/hide/cloak, no UIA writes, no physical mouse/keyboard, no system
+  clipboard). `ShareWindow(action='start', window_id=..., placement='keep')` is
+  window-level only; `placement='auto'|'virtual'` returns an explicit error
+  pointing to `VirtualDesktop`. Use `target="shared:<share_id>"` with
+  `Screenshot` / `Snapshot` / `Click` / `Type` / `Scroll`.
+- **Route 3 — virtual desktop permission (`VirtualDesktop`, VDD):** permission is
+  requested for the **whole virtual display**, not a window (when a signed MttVDD
+  virtual display is available and the IsolCUA monitor is running).
+  `VirtualDesktop(action='request', scope='observe'|'interact', window_id
+  optional)` asks the user for virtual-desktop permission; with `window_id` it
+  also migrates that window, without it the empty virtual desktop is shared.
+  `VirtualDesktop(action='attach_window', window_id=...)` asks for a separate
+  migration approval before another existing user window is moved onto the
+  already authorized virtual desktop; `detach_window` restores one window;
+  `release` gives up the session and restores every moved window. The entire
+  virtual monitor is captured full-screen with WGC monitor capture: same-app
+  popups/menus/dialogs rendered as separate HWNDs on that display are part of
+  the picture and clickable, newly opened same-app windows on the physical
+  desktop are auto-moved there, the physical primary screen is never captured,
+  and every moved window is restored on release/revoke/crash recovery. Use
+  `target="vdd"` (or `target="vdd:<session_id>"`) with `Screenshot` / `Snapshot` /
+  `Click` / `Type` / `Scroll` / `Move`. In both routes a request surfaces and
+  focuses the monitor window; it stays pending until the **user** approves it, or
+  is approved automatically when the consent countdown (default 10 s) ends
+  unless the user denies it; AI cannot approve itself. The user can revoke at any
+  time. Route 2 yields automatically when the target window (or another window
+  of the same app) is in the foreground, when physical input was just seen, when
+  the window moved/resized, when it is hidden/minimized (for example in the
+  tray), or when an action makes the app open a new top-level window (call
+  `Snapshot` again to acknowledge it). Route 3 does not yield on physical input
+  or same-app popups on its virtual display, but yields when another process's
+  window appears on the shared display or a new same-app window cannot be moved
+  there. Route 2's window-level observation cannot see or click top-level
+  popups/menus/dialogs created as separate HWNDs by the app. All pictures
+  (virtual desktop and shared windows) are shown inside the **single main monitor
+  window** via a read-only picture-source selector; shared frames are streamed as
+  binary `frame_meta + JPEG` (with `source="shared"`, `share_id`, logical pointer
+  and state metadata) and paced by the selected FPS cap and resolution preset.
+  The real window stays on the user's desktop; the shared view never sends
+  monitor input back to it.
 - **Single-source rendering:** every frame pixel comes from each window's own
   `PrintWindow(PW_RENDERFULLCONTENT)` bitmap, captured in an independent helper
   process with shared-memory zero-copy buffers. CDP is used only for input,
@@ -115,11 +127,11 @@ it at any time, and AI yields automatically as soon as the user touches it.
 |---|---|---|---|---|
 | **1** | **隔离桌面** | AI 在 `CreateDesktop` 隐藏桌面里**新开**自己的应用和窗口；UIA/窗口消息/CDP 输入，逐窗 `PrintWindow` 合成画面 | AI 自己开新环境、不触碰用户已有窗口，用户照常使用真实桌面 | 不能实时接管用户正在用的页面（必须新开）；GPU/直绘/部分 WPF/UWP 应用抓不到或点不动；实际帧率受渲染速度限制 |
 | **2** | **共享桌面** | `ShareWindow` 借用用户真实桌面已有窗口，窗口级 `PrintWindow` 直抓 + posted 消息输入，**零安装** | 不装任何驱动即可用；实时接管用户已登录的页面/应用 | 窗口级共享：应用新开的独立顶层弹窗/菜单/下拉/对话框（单独 HWND）**不会被捕获或点击**；被遮挡的 Chromium/视频可能停止重绘；GPU/DRM 表面可能抓不到；Qt 自绘（如微信）后台输入未验证；不是隔离（同一真实会话/账号/文件/通知） |
-| **3** | **虚拟桌面（VDD）** | 共享桌面的增强档：经用户批准把共享窗口临时移到虚拟显示器，**共享整个虚拟显示器整屏**（WGC monitor 采集，含同应用弹窗/菜单/对话框）；输入按共享屏 z-order 只命中允许窗口；释放/收回自动还原所有迁移窗口 | 已安装签名版 MttVDD 驱动、需要被遮挡/动态/GPU 页面持续产生高保真新帧，以及需要操作独立弹窗/菜单/对话框的场景 | 需用户一次性**管理员手动安装签名版 MttVDD 虚拟显示器驱动**并配置非主屏扩展（三条路线里系统侵入最重）；窗口会被临时迁移；其他进程窗口在共享屏上会让位；仍不是隔离 |
+| **3** | **虚拟桌面（VDD）** | 独立权限工具 `VirtualDesktop`：经用户批准使用**整个虚拟显示器**（整屏 WGC monitor 采集，含同应用弹窗/菜单/对话框）；可选迁入窗口、`attach_window` 逐窗迁移审批、`target="vdd"`；输入按虚拟屏 z-order 只命中允许窗口；释放/收回自动还原所有迁移窗口 | 已安装签名版 MttVDD 驱动、需要被遮挡/动态/GPU 页面持续产生高保真新帧，以及需要操作独立弹窗/菜单/对话框的场景 | 需用户一次性**管理员手动安装签名版 MttVDD 虚拟显示器驱动**并配置非主屏扩展（三条路线里系统侵入最重）；窗口会被临时迁移；其他进程窗口在共享屏上会让位；仍不是隔离 |
 
 - **口径说明**：本项目的“虚拟桌面（路线 3）”指**虚拟显示器（VDD）**，不是 Windows 任务视图的“虚拟桌面（Virtual Desktop）”，也不是路线 1 的隐藏 `CreateDesktop` 桌面。
 - **推荐选择**：要实时接管用户正在用的窗口/页面 → 路线 2/3；有条件装 VDD 时**推荐路线 3**（渲染保真、被遮挡仍能出新帧）；没装 VDD 就零配置走路线 2。要让 AI 自己开新环境、完全不影响用户已有窗口 → 路线 1。
-- **默认策略**：`WMIS_VDD_MODE` 内置默认为 `prefer`（auto）。`ShareWindow(start, placement='auto')` 自动探测：已装 VDD 且探测到安全虚拟显示器、WGC（`windows-capture`）可用 → **默认走路线 3**；否则静默回退路线 2 并在结果 `fallback_reason`/`limitations` 里说明。`WMIS_VDD_MODE=off` 强制路线 2；`require` 或显式 `placement='virtual'` 在不可用时返回 `VDD_UNAVAILABLE`。
+- **路径分层**：`ShareWindow` 只负责路线 2 窗口级共享（`placement='keep'`；`auto`/`virtual` 显式报错并提示改用 `VirtualDesktop`，不静默路由/回退）；路线 3 由独立工具 `VirtualDesktop` 申请虚拟桌面权限、用 `target="vdd"` 操作。`WMIS_VDD_MODE` 默认 `prefer`：仅决定 `VirtualDesktop` 是否接受请求（`off` 拒绝、`prefer/require` 在可用时走路线 3，不可用时返回 `VDD_UNAVAILABLE` 并提示路线 2 `ShareWindow`；绝不抓主屏或静默回退）；`ShareWindow` 始终走路线 2。
 
 ## 快速开始
 
@@ -152,7 +164,8 @@ uv run isolcua-mcp serve --no-preview
 | 类别 | 工具 |
 |---|---|
 | 隔离管理 | `IsolationStatus`, `IsolationControl(action=start\|pause\|resume\|stop\|cleanup\|request_control)` |
-| 共享真实窗口 | `ShareWindow(action=list\|start\|status\|release)`（申请显示/聚焦监控窗口，10 秒倒计时内未拒绝即自动共享；批准/收回入口在监视窗口或本地控制接口；`target="shared:<share_id>"`） |
+| 共享真实窗口（Route 2） | `ShareWindow(action=list\|start\|status\|release)`（窗口级共享，`placement='keep'`；申请显示/聚焦监控窗口，10 秒倒计时内未拒绝即自动共享；批准/收回入口在监视窗口或本地控制接口；`target="shared:<share_id>"`） |
+| 虚拟桌面权限（Route 3） | `VirtualDesktop(action=request\|attach_window\|detach_window\|list\|status\|release)`（申请整个虚拟桌面权限；`target="vdd"` 用于 `Screenshot`/`Snapshot`/`Click`/`Type`/`Scroll`/`Move`） |
 | 观察 | `Screenshot`, `Snapshot`（标注 + label 缓存；`use_dom=True` 需已附加 CDP 的浏览器） |
 | 输入 | `Click`, `Type`, `Scroll`, `Move`, `Shortcut`, `Wait`, `WaitFor` |
 | 应用/显示 | `App`（`launch` / `launch_executable` / `resize` / `switch`）, `DisplayInventory` |
@@ -206,7 +219,8 @@ OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
 - **1080p**：档位表示最大边界框，2560×1600 隐藏桌面等比缩放：1080p → 1728×1080，720p → 1152×720，480p → 768×480；`WMIS_PREVIEW_MAX_WIDTH` 可作额外宽度上限（默认 0 = 不限制）。
 - **AI 指针**：worker 在 AI 的点击/移动/拖拽/滚轮/输入动作时记录虚拟屏坐标；共享会话也在后台 `Click/Type/Scroll` 时记录自己的逻辑指针。帧元数据携带 `pointer {x,y,visible,down,seq,press_seq,press_ts,action,source}`（共享帧为窗口屏幕坐标，配合 `origin_x/origin_y` 与 `capture_width/capture_height` 映射）；监控窗口在虚拟桌面 `control_owner=ai` 时绘制指针与点击波纹，接管后隐藏；共享源只读显示时始终允许绘制该共享会话的 AI 逻辑指针，不绘制也不移动物理光标。
 - **控制申请**：服务端计时，`pending_request` 到期且 `user_active=false` 时自动转为 `owner=ai`；用户点击「拒绝」或倒计时期间在预览画面输入任意桌面操作，都不会自动放行。AI 控制无到期时间；用户 `takeover` 立即收回，`release` 只结束用户输入态，不会把控制权自动交还 AI。
-- **共享真实窗口（`ShareWindow`，路线 2/3）流程**：`ShareWindow(action='list')` 查看真实桌面候选窗口 → `start(window_id=..., scope='observe'|'interact', placement='auto'|'keep'|'virtual')` 发起申请（`pending_user_approval`，带 `remaining_seconds` / `expires_at` / `auto_approve` / `route` / `share_mode` / `will_move_window` / `will_share_full_display` / `display_device` / `limitations` / `fallback_reason`；监控窗口会被唤出/聚焦）→ 监视窗口显示“允许共享 / 拒绝共享”和倒计时；用户允许立即生效，拒绝取消，倒计时（`WMIS_SHARED_CONSENT_SECONDS`，默认 10 s）结束且未拒绝时自动共享并记录 `Share:auto_approve`（AI 始终不能自行批准）。默认 `placement='auto'` + `WMIS_VDD_MODE=prefer`：探测到安全 VDD 且 WGC 可用时默认走**路线 3 虚拟桌面整屏共享**（`share_mode="virtual-display"`，窗口迁移 + WGC monitor 整屏抓帧 `capture_backend="wgc-monitor"`；同一虚拟显示器只保留一个整屏会话，后续批准的其他窗口加入该会话的 allowed 集合，同应用新开在物理桌面的窗口自动迁到虚拟屏并记入待还原列表；monitor 采集不可用时回退窗口级 WGC，再失败才还原并回退路线 2 `fallback_reason="wgc_monitor_unavailable"`）；否则静默走**路线 2 共享桌面**（窗口级 `PrintWindow`，不捕获独立顶层弹窗）；批准后得到 `share_id`，用 `target="shared:<share_id>"` 调 `Screenshot/Snapshot/Click/Type/Scroll`（只观察 scope 下输入返回 `SHARE_READ_ONLY`）；监视窗口「收回共享」或用户点目标窗口即收回/让位，路线 3 同时还原所有被迁移窗口（含自动迁入窗口，多窗口记录写入 `.runtime/vdd-journal.json`，启动时逐窗恢复）。共享逻辑在控制器的真实桌面进程运行：隐藏桌面 worker 与共享互不影响，共享不需要隐藏桌面运行（但监视窗口仅在虚拟桌面运行期间显示，本地控制接口 `/api/control` 的 `approve_share`/`deny_share`/`revoke_share`/`resume_share` 为受 token 保护的用户入口）。预览服务按当前可见查看者订阅的源按需抓取：路线 3 直接取整屏 WGC 帧（origin=虚拟显示器左上角、整屏尺寸）缩放编码 JPEG，路线 2 由 `PrintWindow` 位图缩放编码 JPEG（按 1080p/720p/480p 最大框，不裁剪/拉伸/放大），按运行时帧率上限（30/10/5）节流，与隐藏桌面共用 `frame_meta + 二进制 JPEG` 协议（meta 带 `source="shared"`, `share_id`, `share_mode`, 共享逻辑指针、原点/尺寸、状态），在主监控窗口的「画面」源选择器中只读显示；内容或指针/状态签名未变化时不重复推帧，新订阅者会立即收到当前帧。不再有独立的共享预览窗口。
+- **路线 2 窗口共享流程（`ShareWindow`）**：`ShareWindow(action='list')` 查看真实桌面候选窗口 → `start(window_id=..., scope='observe'|'interact')` 发起申请（`pending_user_approval`，带 `remaining_seconds` / `expires_at` / `auto_approve` / `route="shared-desktop"` / `share_mode="window"` / `limitations`；监控窗口被唤出/聚焦）→ 监控窗口显示“允许共享 / 拒绝共享”和倒计时；点击后按钮立即禁用并显示“正在共享…”，服务端立即确认 `approving` 并在后台完成授权（返回 `approval` 审计：`state/source(user_click|user_api|auto_countdown)/stages/duration_ms/error`），失败时恢复按钮并显示常驻错误条；倒计时（`WMIS_SHARED_CONSENT_SECONDS`，默认 10 s）到期且未拒绝时自动共享并记录 `Share:approve`（source=`auto_countdown`）与 `Share:auto_approve`（AI 始终不能自行批准）。批准后得到 `share_id`，用 `target="shared:<share_id>"` 调 `Screenshot/Snapshot/Click/Type/Scroll`（scope observe 下输入返回 `SHARE_READ_ONLY`）；监视窗口「收回共享」或用户点目标窗口即收回/让位。`placement='auto'|'virtual'` 显式返回 `INVALID_ARGUMENT` 并提示改用 `VirtualDesktop`，不再走路线 3。共享逻辑在控制器的真实桌面进程运行，隐藏桌面 worker 与共享互不影响；本地控制接口 `/api/control` 的 `approve_share`/`deny_share`/`revoke_share`/`resume_share` 为受 token 保护的用户入口，审批来源与阶段耗时写入 `.runtime/logs/controller.log`。
+- **路线 3 虚拟桌面权限流程（`VirtualDesktop`）**：`VirtualDesktop(action='list')` 查看候选窗口与状态 → `VirtualDesktop(action='request', scope='observe'|'interact', window_id=可选)` 申请虚拟桌面权限（请求前自动确保监控运行并挂载 VDD；`WMIS_VDD_MODE=off`/不可用时返回 `VDD_UNAVAILABLE`，不抓主屏、不静默回退）→ 监控窗口显示“允许使用虚拟桌面 / 拒绝虚拟桌面”和倒计时；点击/倒计时走与服务端一致的立即 `approving` + 后台授权流程，监控 UI 显示“正在共享…”并在失败时显示错误条；授权后创建 `VirtualDesktopSession`（`session_id="vdd1"`、`route="shared-vdd"`、`share_mode="virtual-display"`、`capture_backend="wgc-monitor"`、`approved_by` 审计）。可选 `window_id` 会把该窗口迁入虚拟显示器；其他已有窗口用 `VirtualDesktop(action='attach_window', window_id=...)` 经用户单独迁移确认后加入同一会话；`detach_window` 迁回单个窗口；`release` 释放会话并还原全部迁移窗口。整屏 WGC monitor 帧供 `Screenshot(target='vdd')`/`Snapshot(target='vdd')`/预览同源；`Click/Type/Scroll/Move(target='vdd')` 在虚拟显示器 rect 内按 z-order 只命中允许窗口；同 PID 新开在物理桌面的窗口自动迁入并记入多窗口 `.runtime/vdd-journal.json`，释放/收回/崩溃恢复逐窗还原。状态见 `IsolationStatus.virtual_desktop`（`pending_request`/`approval`/`sessions`），控制接口提供 `approve_vdd`/`deny_vdd`/`revoke_vdd`/`resume_vdd`/`request_vdd`/`attach_vdd_window`/`detach_vdd_window`。
 - **共享窗口/让位仲裁**：每次只读观察或输入前评估：路线 2：目标窗口或同进程窗口在前台（`target_foreground`）、最近 `WMIS_SHARED_YIELD_IDLE_MS` 内有物理输入（`user_input_recent`）、窗口几何与上次 Snapshot 基线不一致（`geometry_changed`）、窗口隐藏/最小化（`window_hidden`，报 `WINDOW_NOT_RENDERABLE`）、动作后同进程出现新的顶层可见窗口（`app_window_opened`，返回 `WINDOW_YIELDED`，调用一次新 `Snapshot` 确认后解除）或无法唯一找回（`window_lost`）。路线 3 整屏共享：不因物理键鼠或前台窗口让位；同 PID 新顶层弹窗出现在共享屏内直接纳入画面与 allowed，不再触发 `app_window_opened`；同 PID 新窗口出现在主屏时自动迁到共享虚拟屏并记入 `moved_windows`；其他进程窗口出现在共享屏（`foreign_window_on_display`）时让位且永不点击；迁移失败的额外窗口触发 `app_window_opened` 让位；仍检查锚点窗口 `geometry_changed`/`window_hidden`/`window_lost`。命中即返回 `WINDOW_YIELDED`/对应错误，隐藏桌面操作不受影响；条件解除后自动回到 `active`。窗口被销毁重建（同 PID + 同窗口类且唯一）时透明重绑并清除标签与几何基线。**遮挡不阻止观察或输入（路线 2）**：输入仅校验落点在共享窗口自己的客户区内，并只遍历共享窗口自己的子窗口树（不查桌面 z-order；跳过 `WS_EX_TRANSPARENT` 渲染表面）：Chromium 的透明 `Intermediate D3D Window` 被跳过，消息落到 `Chrome_WidgetWin_1`；经典控件仍落到按钮/输入框等；被其他窗口（含全屏终端）完全遮挡时仍可后台 `Click/Type/Scroll` 且绝不激活或置前共享窗口；`Screenshot/Snapshot` 仍用 `PrintWindow` 抓窗口自己的位图，并在 `occluded` 字段/文本中提示遮挡（不影响状态）。**路线 3 整屏输入与 Snapshot**：点击/输入/滚轮先在共享虚拟显示器 rect 内按 EnumWindows z-order 找最顶层可见窗口，只允许初始批准/追加批准 PID 的窗口及其 owner/owned 链（菜单/弹窗/对话框）；落点被其他进程窗口覆盖或落在空白/任务栏时返回明确 `UNSUPPORTED_INTERACTION`（绝不向非允许窗口发消息）；命中允许窗口后再下钻其自身子窗口树（跳过 `WS_EX_TRANSPARENT`）换算客户区坐标发 posted 消息。Snapshot 对共享屏内所有可见允许顶层窗口逐一做只读 UIA 遍历并合并标注（统一用虚拟屏屏幕坐标），文本列出当前路线/模式、共享显示器与允许窗口列表；`Screenshot` 返回整屏 WGC 帧（1920×1080，origin 为虚拟显示器左上角）。
 - **CDP 稳定性与多标签/多窗口跟随**：CDP 收发分离（独立 writer 线程发送，reader 只读响应）；主线程仅在请求队列空闲时（每 ≥1.5 秒、UIA 超时 0.2 秒）读取浏览器当前选中的 TabItem 并自动重连到对应页面目标，输入热路径不再做任何 UIA/切目标查询；服务端只对无按键的悬停 move 做队列合并，拖拽 move（`buttons != 0`）按顺序全部送入 worker，避免长按拖动丢步；输入超时后也会重连当前活动目标并重试一次。
 - **人工接管输入（拖拽/键盘/浏览器外壳）**：页面内点击/拖动/滚轮/键盘走 CDP，并在浏览器窗口移动、缩放、最大化后刷新 CDP 几何缓存；点击页面输入框后普通字符、退格/回车等特殊键与中文输入法提交均正确路由。浏览器地址栏、标签与工具栏通过 UIA 回退聚焦/触发，地址栏与工具栏输入框的文本与退格通过 UI Automation 值写入并回读（首次输入替换地址栏整段内容）；带标题的浏览器气泡（如 Edge「还原页面」）不再被当作模态弹窗吞掉页面点击/移动，弹窗关闭失败时继续正常路由输入，残留的 pointer-swallow/手势状态在新按下、接管时会清理。
@@ -321,18 +335,19 @@ CONTRIBUTING.md / SECURITY.md
 [`third_party/windows-mcp/LICENSE.md`](third_party/windows-mcp/LICENSE.md)。
 运行依赖（包括以 LGPL-3.0 许可的 PySide6）独立安装、不打捆进本仓库。
 
-## 路线 3：虚拟桌面（VDD）共享模式（推荐升级项）
+## 路线 3：虚拟桌面（VDD）权限模式（推荐升级项）
 
-> **必须先安装驱动才能使用**：路线 3 依赖用户手动安装的已签名 **Virtual-Display-Driver（MttVDD）** 驱动。本项目和 `isolcua-mcp` **不包含、不自动安装、不自动提权、也不会修改系统策略/Test Signing/Secure Boot**。路线 3 是三条路线里系统侵入最重的，这也是它不能取代路线 2 的原因：未安装驱动或未启用虚拟显示器时，默认 `WMIS_VDD_MODE=prefer` 会静默回退到路线 2（`PrintWindow` 共享桌面），`require` 会直接报 `VDD_UNAVAILABLE`。
+> **必须先安装驱动才能使用**：路线 3 依赖用户手动安装的已签名 **Virtual-Display-Driver（MttVDD）** 驱动。本项目和 `isolcua-mcp` **不包含、不自动安装、不自动提权、也不会修改系统策略/Test Signing/Secure Boot**。路线 3 是三条路线里系统侵入最重的，这也是它不能取代路线 2 的原因：未安装驱动或未启用虚拟显示器时，`VirtualDesktop` 返回明确的 `VDD_UNAVAILABLE` 并提示改用路线 2 `ShareWindow`（绝不静默抓主屏或回退）；`WMIS_VDD_MODE=off` 完全禁用虚拟桌面路径。
 
-**默认策略**：`WMIS_VDD_MODE` 内置默认为 `prefer`（auto）。当探测到已安装的签名 VDD、安全虚拟显示器与可用 WGC 时，`ShareWindow(action='start', placement='auto')` 默认走**路线 3**（虚拟桌面）；否则零配置走**路线 2**（共享桌面）并在结果的 `route`/`fallback_reason`/`limitations` 中说明。若需要让被其他窗口完全遮挡的 Chromium/动态页面也持续产生新帧，推荐使用路线 3：
+**路径分层**：路线 2 `ShareWindow` 保持窗口级共享（`placement='keep'`；`auto`/`virtual` 显式报错并提示改用 `VirtualDesktop`）。路线 3 的权限与操作单元是**整个虚拟桌面（虚拟显示器）**：`VirtualDesktop(action='request')` 申请虚拟桌面权限，`target="vdd"` 操作；不再以锚点窗口为会话中心。条件允许时推荐路线 3：被遮挡的 Chromium/动态页面仍能持续产生新帧，并可操作系统级弹窗/菜单/对话框。
 
-- **驱动要求**：先从 [Virtual-Display-Driver Releases](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) 手动下载签名版并安装（管理员/UAC）；项目只读探测已安装驱动，不打包也不自动安装；
-- 在 Windows 设置中配置一块**非主屏、扩展模式、与物理屏不重叠**的虚拟显示器（推荐 1920x1080 @ 60Hz、100% 缩放）；
-- `ShareWindow(action='start', placement='auto'|'keep'|'virtual')` 在 `prefer/require` 模式下默认请求把窗口临时移到虚拟显示器并**共享整个虚拟显示器整屏**；监控窗口自动唤起并显示 **10 秒倒计时**，倒计时结束未拒绝即自动同意，文案明确写出“会把该窗口临时移到虚拟显示器，并共享整个虚拟显示器画面（含同一应用的弹窗/菜单/对话框）；该应用新开的窗口也会被移到虚拟桌面，释放/收回时全部还原；只共享虚拟显示器，绝不抓取主屏”；释放/收回时恢复所有被迁移窗口的 `WINDOWPLACEMENT`/原矩形并清理 `.runtime/vdd-journal.json`（该 journal 按 share 存多条窗口记录，崩溃恢复逐窗还原，部分失败保留失败记录供下次重试）；
-- 采集使用 `WgcMonitorSession`（`windows-capture` 的 `monitor_index`，cursor_capture=False）抓整屏，Screenshot/Snapshot/预览同源；同一虚拟显示器只保留一个整屏会话，后续批准的其他窗口迁入同一会话并加入 `allowed_pids`/`root_windows`；monitor 采集不可用时回退窗口级 WGC（`capture_backend="wgc"`, `share_mode="window"`），仍失败才还原窗口并回退路线 2（`fallback_reason="wgc_monitor_unavailable"`），不静默留在虚拟屏上当路线 3 用；
-- 共享结果暴露 `route`（`shared-desktop` / `shared-vdd`）、`route_name`（路线 3 为“虚拟桌面 (Route 3, VDD 整屏共享)”）、`share_mode`（`virtual-display` / `window`）、`capture_backend`（`printwindow` / `wgc` / `wgc-monitor`）、`display_device`/`display_rect`、`allowed_pids`、`root_windows`、`moved_windows`、`limitations`、`fallback_reason`，AI 可据此向用户说明当前路线与限制；
-- 已知边界：路线 3 的整屏共享只针对 VDD 虚拟显示器；无 VDD 时路线 2 仍是窗口级共享，应用独立顶层弹窗/菜单/下拉/对话框不会被捕获或点击；其他进程窗口出现在共享虚拟屏时 AI 自动让位、不参与输入；IME 候选窗可能可见但不支持 posted 点击；Windows 虚拟桌面切换（窗口在别的虚拟桌面时 cloaked，不能迁入路线 3）、最小化/隐藏窗口、`WDA_EXCLUDEFROMCAPTURE`/DRM/独占全屏；虚拟显示器不是输入/焦点隔离，后台输入仍走 posted 消息/CDP/UIA 通道；
-- 回退：将 `WMIS_VDD_MODE` 设回 `off` 即强制只走路线 2；虚拟显示器驱动可在测试后通过 MttVDD 控制台/系统设置卸载，无需修改 Test Signing/Secure Boot。
+- **驱动要求**：先从 [Virtual-Display-Driver Releases](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) 手动下载签名版并安装（管理员/UAC）；项目只读探测已安装驱动，不打包也不自动安装；详细部署步骤见 [docs/deployment.md](docs/deployment.md)；
+- **按需挂载（默认 `WMIS_VDD_LIFECYCLE=monitor`）**：虚拟显示器只在 IsolCUA 监控进程运行期间通过 Windows 显示拓扑 API（`SetDisplayConfig`，非管理员）挂载；监控退出（托盘「退出」/`IsolationControl stop`/服务停止/监控进程退出）或崩溃恢复时从活动拓扑移除，避免平时鼠标滑入虚拟桌面。`always` 保留旧行为（不改拓扑），`visible` 为可选增强（窗口隐藏到托盘即移除）；
+- 在 Windows 设置中配置一块**非主屏、扩展模式、与物理屏不重叠**的虚拟显示器（推荐 1920x1080 @ 60Hz、100% 缩放）；`monitor` 模式下监控启动时会按保存的拓扑自动挂载/恢复位置（如 `2560,0`）；
+- `VirtualDesktop(action='request', scope='observe'|'interact', window_id=可选)`：监控窗口自动唤起并显示 **10 秒倒计时**与“允许使用虚拟桌面 / 拒绝虚拟桌面”；若无 `window_id` 则授权空虚拟桌面，若带 `window_id` 则同时请求迁移该窗口。其他已有窗口用 `VirtualDesktop(action='attach_window', window_id=...)` 单独弹迁移确认（AI 不能未经批准迁入用户已有窗口）；同 PID 新窗口自动迁入。
+- 采集使用 `WgcMonitorSession`（`monitor_index` 1-based EnumDisplayMonitors 顺序，按设备名映射并校验 rect 与帧尺寸）抓整屏，Screenshot/Snapshot/预览同源；同一虚拟显示器只保留一个虚拟桌面会话；整屏捕获不可用时审批失败（不迁窗口、不抓主屏）。
+- 结果暴露 `route="shared-vdd"`、`route_name="虚拟桌面 (Route 3, VDD 整屏共享)"`、`share_mode="virtual-display"`、`capture_backend="wgc-monitor"`、`display`（device/rect/work_rect/attached/monitor_index）、`allowed_pids`、`allowed_windows`、`moved_windows`、`approved_by`、`limitations`；`IsolationStatus.virtual_desktop` 同步返回审批审计（`approval`）与 VDD 生命周期状态（`vdd.lifecycle`）。
+- 释放/收回时恢复所有被迁移窗口的 `WINDOWPLACEMENT`/原矩形并清理 `.runtime/vdd-journal.json`（多窗口记录按 session 存多条，崩溃恢复逐窗还原，部分失败保留失败记录供下次重试）。
+- 已知边界：整屏共享只针对 VDD 虚拟显示器；其他进程窗口出现在虚拟显示器时 AI 自动让位（`foreign_window_on_display`）且永不点击；同 PID 窗口迁移失败返回 `WINDOW_YIELDED`（`app_window_opened`）；被迁入窗口隐藏/最小化时只标记该窗口不可用（命中返回 `WINDOW_NOT_RENDERABLE`），不使整个会话失效；空虚拟桌面仍可观察/截图；IME 候选窗可能可见但不支持 posted 点击；Windows 虚拟桌面切换（窗口 cloaked）、`WDA_EXCLUDEFROMCAPTURE`/DRM/独占全屏仍受限；虚拟显示器不是输入/焦点隔离，后台输入仍走 posted 消息/CDP/UIA 通道。
 
-相关环境变量：`WMIS_VDD_MODE`（`off`/`prefer`/`require`，默认 `prefer`）、`WMIS_VDD_DISPLAY_DEVICE`（默认空 = 自动选择安全虚拟显示器）、`WMIS_VDD_WIDTH`、`WMIS_VDD_HEIGHT`。`isolcua-mcp doctor` 会输出 `vdd`（只读显示器探测结果，含 `available`/`reason`）与 `wgc`（捕获包可用性）——未安装驱动时 `vdd.available=false`、`reason=no_virtual_display`。`windows-capture` 是 Python 依赖（由 `uv sync` 安装），但**虚拟显示器驱动必须另行手动安装**。
+相关环境变量：`WMIS_VDD_MODE`（`off`/`prefer`/`require`，默认 `prefer`）、`WMIS_VDD_LIFECYCLE`（`monitor`/`always`/`visible`，默认 `monitor`）、`WMIS_VDD_DISPLAY_DEVICE`（默认空 = 自动选择安全虚拟显示器）、`WMIS_VDD_WIDTH`、`WMIS_VDD_HEIGHT`。`isolcua-mcp doctor` 输出 `vdd`（显示器探测）、`vdd.lifecycle`（`attached`/`attach_supported`/`detached_supported`/`lifecycle_mode`/`last_error`/拓扑快照）与 `wgc`；`--vdd-attach-probe` 可做可恢复的挂载/移除探测（默认不改变用户拓扑）。`windows-capture` 是 Python 依赖（由 `uv sync` 安装），但**虚拟显示器驱动必须另行手动安装**。

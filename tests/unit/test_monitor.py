@@ -863,3 +863,165 @@ def test_monitor_window_switcher_restores_minimized_window() -> None:
         assert not window.window_combo.isEnabled()
     finally:
         window._finish_quit()
+
+def test_share_allow_click_loading_and_failure_recovery(monkeypatch) -> None:
+    window = _make_window(debug=False)
+    try:
+        posted: list[tuple[str, dict]] = []
+        monkeypatch.setattr(window.client, "post_control", lambda action, **kwargs: posted.append((action, kwargs)))
+        pending = {
+            "id": 3,
+            "title": "微信",
+            "exe": "Weixin.exe",
+            "pid": 1234,
+            "scope": "interact",
+            "remaining_seconds": 8.0,
+        }
+        status = _status("user", state="running")
+        status["shared"] = {"pending_request": pending, "approval": None, "sessions": []}
+        window._on_state(status)
+        window._on_share_allow()
+        assert posted == [("approve_share", {"request_id": 3, "source": "user_click", "timeout": 30.0})]
+        assert window.share_allow_btn.isEnabled() is False
+        assert window.share_deny_btn.isEnabled() is False
+        assert "正在" in window.share_allow_btn.text()
+        assert "正在" in window.status_label.text()
+        # A second click while the request is in flight is ignored.
+        window._on_share_allow()
+        assert len(posted) == 1
+
+        # HTTP timeout before the server acknowledged: buttons recover and an error is visible.
+        window._on_action_result("approve_share", False, {"ok": False, "error": "timed out"})
+        assert window.share_allow_btn.isEnabled() is True
+        assert window.share_deny_btn.isEnabled() is True
+        assert window.share_allow_btn.text() == "允许共享"
+        assert not window.share_error_label.isHidden()
+        assert "timed out" in window.share_error_label.text()
+        assert window._share_action_pending is None
+
+        # Retry: server acknowledges "approving" immediately; loading state stays until final.
+        window._on_share_allow()
+        approving = dict(pending)
+        approving_status = _status("user", state="running")
+        approving_status["shared"] = {
+            "pending_request": None,
+            "approval": {"approval_id": "a1", "request_id": 3, "source": "user_click", "state": "approving"},
+            "sessions": [],
+        }
+        window._on_action_result(
+            "approve_share",
+            True,
+            {"ok": True, "result": {"status": "approving", "approval": approving_status["shared"]["approval"]}, "status": approving_status},
+        )
+        assert window._share_action_pending is not None
+        assert "正在共享" in window.status_label.text()
+
+        # Server-side completion: session appears and loading clears.
+        done = _status("user", state="running")
+        done["shared"] = {
+            "pending_request": None,
+            "approval": {"approval_id": "a1", "request_id": 3, "source": "user_click", "state": "approved", "duration_ms": 120.0, "error": ""},
+            "sessions": [{"share_id": "s1", "title": "微信", "exe": "Weixin.exe", "scope": "interact", "state": "active", "approved_by": "user_click"}],
+        }
+        window._on_state(done)
+        assert window._share_action_pending is None
+        assert window._share_error == ""
+        assert window.share_allow_btn.isHidden()
+        assert window._source == "s1"
+
+        # Next request fails in the background (e.g. WGC failure) -> prominent error stays visible.
+        pending2 = dict(pending, id=4)
+        status2 = _status("user", state="running")
+        status2["shared"] = {"pending_request": pending2, "approval": None, "sessions": []}
+        window._on_state(status2)
+        window._on_share_allow()
+        failed = _status("user", state="running")
+        failed["shared"] = {
+            "pending_request": None,
+            "approval": {"approval_id": "a2", "request_id": 4, "source": "user_click", "state": "failed", "error": "WGC monitor failed", "code": "VDD_UNAVAILABLE"},
+            "sessions": [],
+        }
+        window._on_state(failed)
+        assert window._share_action_pending is None
+        assert not window.share_error_label.isHidden()
+        assert "WGC monitor failed" in window.share_error_label.text()
+        assert window.share_allow_btn.isHidden()
+    finally:
+        window._finish_quit()
+
+
+def test_vdd_permission_request_buttons_loading_and_source(monkeypatch) -> None:
+    window = _make_window(debug=False)
+    try:
+        posted: list[tuple[str, dict]] = []
+        monkeypatch.setattr(window.client, "post_control", lambda action, **kwargs: posted.append((action, kwargs)))
+        pending = {"id": 7, "kind": "virtual_desktop", "scope": "interact", "reason": "整屏观察", "remaining_seconds": 8.0, "title": "Edge"}
+        status = _status("user", state="running")
+        status["virtual_desktop"] = {"pending_request": pending, "approval": None, "sessions": []}
+        window._on_state(status)
+        assert not window.vdd_allow_btn.isHidden() and not window.vdd_deny_btn.isHidden()
+        assert window.vdd_allow_btn.text() == "允许使用虚拟桌面"
+        assert "AI 申请使用虚拟桌面" in window.status_label.text()
+        assert "整屏共享" in window.status_label.text()
+        assert window.share_allow_btn.isHidden()
+        window._on_vdd_allow()
+        assert posted == [("approve_vdd", {"request_id": 7, "source": "user_click", "timeout": 30.0})]
+        assert window.vdd_allow_btn.isEnabled() is False
+        assert "正在" in window.vdd_allow_btn.text()
+
+        approving = _status("user", state="running")
+        approving["virtual_desktop"] = {
+            "pending_request": None,
+            "approval": {"approval_id": "av1", "request_id": 7, "source": "user_click", "state": "approving"},
+            "sessions": [],
+        }
+        window._on_action_result(
+            "approve_vdd",
+            True,
+            {"ok": True, "result": {"status": "approving", "approval": approving["virtual_desktop"]["approval"]}, "status": approving},
+        )
+        assert window._vdd_action_pending is not None
+
+        active = _status("user", state="running")
+        active["virtual_desktop"] = {
+            "pending_request": None,
+            "approval": {"approval_id": "av1", "request_id": 7, "source": "user_click", "state": "approved", "error": ""},
+            "sessions": [
+                {
+                    "session_id": "vdd1",
+                    "share_id": "vdd1",
+                    "route": "shared-vdd",
+                    "route_name": "虚拟桌面 (Route 3, VDD 整屏共享)",
+                    "share_mode": "virtual-display",
+                    "scope": "interact",
+                    "state": "active",
+                    "state_reason": "",
+                    "capture_backend": "wgc-monitor",
+                    "approved_by": "user_click",
+                    "title": "",
+                    "exe": "",
+                }
+            ],
+        }
+        window._on_state(active)
+        assert window._vdd_action_pending is None
+        assert window.vdd_allow_btn.isHidden()
+        assert not window.vdd_revoke_btn.isHidden()
+        assert window._source == "vdd1"
+        items = [window.source_combo.itemText(i) for i in range(window.source_combo.count())]
+        assert any("虚拟桌面 vdd1" in text and "整屏共享" in text for text in items), items
+        assert "路线 3" in window.source_combo.toolTip() and "整屏共享" in window.source_combo.toolTip()
+
+        # attach_window permission is a separate migration confirmation with its own wording.
+        attach = _status("user", state="running")
+        attach["virtual_desktop"] = {
+            "pending_request": {"id": 8, "kind": "attach_window", "scope": "interact", "title": "记事本", "exe": "notepad.exe", "pid": 55, "remaining_seconds": 7.0},
+            "approval": None,
+            "sessions": [],
+        }
+        window._on_state(attach)
+        assert window.vdd_allow_btn.text() == "允许迁入窗口"
+        assert "迁入虚拟桌面" in window.status_label.text()
+        assert "还原" in window.status_label.toolTip()
+    finally:
+        window._finish_quit()

@@ -174,6 +174,26 @@ class IsolationSession:
                 duration_ms=0.0,
                 result_summary=str(payload.get("result_summary") or ""),
             )
+        elif kind == "approval":
+            manager = str(payload.get("manager") or "shared")
+            tool = "VirtualDesktop:approve" if manager == "virtual_desktop" else "Share:approve"
+            stages = payload.get("stages") or {}
+            self.record_action(
+                tool,
+                f"source={payload.get('source')!r}, request_id={payload.get('request_id')!r}",
+                ok=bool(payload.get("ok")),
+                duration_ms=float(payload.get("duration_ms") or 0.0),
+                result_summary=f"{payload.get('result_summary') or ''} stages={stages}".strip(),
+            )
+        elif kind == "vdd_auto_approve":
+            ok = bool(payload.get("ok"))
+            self.record_action(
+                "VirtualDesktop:auto_approve",
+                f"request_id={payload.get('request_id')!r}, scope={payload.get('scope')!r}",
+                ok=ok,
+                duration_ms=float(payload.get("duration_ms") or 0.0),
+                result_summary=str(payload.get("result_summary") or ""),
+            )
         self._emit_state()
 
     # ------------------------------------------------------------------

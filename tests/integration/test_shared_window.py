@@ -145,10 +145,34 @@ def _share(manager: SharedDesktopManager, hwnd: int, scope: str) -> str:
     cand = _candidate_for(manager, hwnd)
     requested = manager.request_share(cand["window_id"], "pytest shared window", scope=scope)
     assert requested["status"] == "pending_user_approval"
-    # Approval is a user-only action through the manager's user API.
-    approved = manager.approve_share(requested["request"]["id"])
-    assert approved["status"] == "approved"
-    return approved["session"]["share_id"]
+    # Approval is a user-only action through the manager's user API; it acknowledges
+    # immediately and completes in the background.
+    ack = manager.approve_share(requested["request"]["id"])
+    assert ack["status"] == "approving"
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        status = manager.status_snapshot()
+        approval = status.get("approval") or {}
+        if approval.get("request_id") == requested["request"]["id"] and approval.get("state") in {"approved", "failed"}:
+            assert approval["state"] == "approved", approval
+            session = next(s for s in status["sessions"] if s["share_id"] == approval["share_id"])
+            return session["share_id"]
+        time.sleep(0.02)
+    raise AssertionError("approval did not finish")
+
+
+def _approve_session(manager: SharedDesktopManager, request_id: int) -> dict:
+    ack = manager.approve_share(request_id)
+    assert ack["status"] == "approving"
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        status = manager.status_snapshot()
+        approval = status.get("approval") or {}
+        if approval.get("request_id") == request_id and approval.get("state") in {"approved", "failed"}:
+            assert approval["state"] == "approved", approval
+            return next(s for s in status["sessions"] if s["share_id"] == approval["share_id"])
+        time.sleep(0.02)
+    raise AssertionError("approval did not finish")
 
 
 def test_parse_shared_target():
@@ -172,8 +196,8 @@ def test_approval_gate_and_observe_scope(manager: SharedDesktopManager, test_win
         manager.deny_share(requested["request"]["id"] + 99)
     assert excinfo.value.code == SHARE_REQUEST_NOT_FOUND
 
-    approved = manager.approve_share(requested["request"]["id"])
-    share_id = approved["session"]["share_id"]
+    approved_session = _approve_session(manager, requested["request"]["id"])
+    share_id = approved_session["share_id"]
     shot = manager.screenshot(share_id)
     assert shot["meta"]["source"] == "shared"
     assert shot["meta"]["width"] == 620 and shot["meta"]["height"] == 420
@@ -453,10 +477,24 @@ def test_preview_control_api_is_the_user_approval_entry(tmp_path: Path, test_win
         rid = requested["request"]["id"]
         approved = _post_control(preview.port, preview.token, {"action": "approve_share", "request_id": rid})
         assert approved["ok"] is True
-        sessions = approved["status"]["shared"]["sessions"]
+        # Approval is acknowledged immediately ("approving") and finishes in the background.
+        assert approved["result"]["status"] == "approving"
+        assert approved["result"]["source"] == "user_api"
+        sessions: list[dict] = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            sessions = session.status()["shared"]["sessions"]
+            approval = session.status()["shared"].get("approval") or {}
+            if sessions and approval.get("state") == "approved":
+                break
+            time.sleep(0.05)
         assert len(sessions) == 1
         share_id = sessions[0]["share_id"]
         assert sessions[0]["scope"] == "interact"
+        assert sessions[0]["approved_by"] == "user_api"
+        approval = session.status()["shared"]["approval"]
+        assert approval["state"] == "approved" and approval["source"] == "user_api"
+        assert approval["duration_ms"] is not None
 
         revoked = _post_control(preview.port, preview.token, {"action": "revoke_share"})
         assert revoked["ok"] is True

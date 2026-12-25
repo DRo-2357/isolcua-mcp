@@ -1090,3 +1090,18 @@ controller
 3. **VDD 按需挂载**：`WMIS_VDD_LIFECYCLE=monitor`（默认）让虚拟显示器仅在监控进程存活期间通过 Windows 显示拓扑 API（`SetDisplayConfig`/`ChangeDisplaySettingsEx`，先做非管理员 PoC）挂载为 1920×1080 非主屏扩展；监控退出/服务停止/崩溃恢复时从活动拓扑移除并清理 journal，避免鼠标平时滑入；`always` 保留旧行为，`visible` 作为可选增强。
 4. **完整部署文档**：新增 `docs/deployment.md`，覆盖 Windows 11 + Python 3.14 + uv 环境、`uv sync`、MttVDD 签名驱动手动安装/1920×1080 非主屏配置/`doctor` 验证/卸载回滚、OpenCode 项目级 `opencode.json` MCP 示例与重启生效、端到端验收清单与故障排查；不同步全局安装或修改系统策略/Test Signing/Secure Boot。
 5. 建议实施顺序：Phase 0 审批超时复现埋点 + VDD 拓扑 detach/attach PoC → Phase 1 审批修复 commit → Phase 2 `VirtualDesktop` 路径分层重构 commit → Phase 3 VDD 生命周期 commit → Phase 4 部署文档 commit → 全量 `uv run pytest -q`、`uv build`、脱敏检查并 push；完成后清理 `.plan/` 中该交接文件。
+
+## 19. 下一阶段实施记录（2026-12-25）
+
+### 19.1 Phase 0：审批超时复现与 VDD 拓扑 PoC
+
+- **审批耗时实测（修复前）**：fixture 窗口 + `PreviewServer` `/api/control` 调 `approve_share`：Route 2 响应 12 ms、`_grant_request` 2.5 ms；Route 3 热态（VDD 已在位、WGC 已初始化）响应 235 ms，其中 `_start_monitor_wgc` 195 ms、`move_window` 12 ms、journal 写入 2.5 ms、probe 1 ms。热态未复现 >8 s；根因是旧实现把整条同步审批链（探测/保存/迁移/WGC 首帧/还原/回退）放在 HTTP 请求线程里执行，冷启动或回退链超过客户端 `timeout=8.0` 即误报超时，且没有审批来源与阶段耗时审计，无法区分点击/倒计时完成。
+- **VDD 拓扑 PoC（非管理员）**：`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)` 枚举物理主屏 `\\.\DISPLAY1`（2560×1600）和 VDD `\\.\DISPLAY5`（VDD by MTT，1920×1080 @ 2560,0，60/1）；`SetDisplayConfig(SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_ALLOW_CHANGES)` 移除 VDD path 后只剩物理屏且分辨率/主屏不变；保存完整 path/mode 结构后同法重新合并 VDD path+source/target mode 可恢复 `DISPLAY5`，`probe_virtual_display` 恢复 `available=true`。结论：非管理员可安全 detach/attach，无需卸载驱动或提权。
+
+### 19.2 Phase 1：共享审批立即确认 + 异步执行 + 来源审计 + 监控 UI
+
+- `SharedDesktopManager.approve_share(request_id, source="user_api")` 原子取走 pending、取消倒计时 Timer、创建 approval 记录并启动后台线程执行 `_grant_request`，立即返回 `{"status":"approving","approval_id":...,"approval":{...},"source":...}`；倒计时到期（`pending_request`/`_on_pending_timer`）走同一异步路径并标记 `source="auto_countdown"`；已在审批中的重复点击/倒计时竞争返回 `already_in_progress`，不会二次批准。
+- 审批记录与状态：`status.shared.approval` 暴露 `approval_id/request_id/source/state(approving|approved|failed)/stage/stages/completed_at/duration_ms/error/code/share_id`；会话 `public()` 增加 `approved_by`（`user_click`/`user_api`/`auto_countdown`）；`_grant_request` 分阶段计时 `probe_display/topology/save_state/move_window/journal/adopt_windows/start_capture/total`，写入 `.runtime/logs/controller.log` 并记录 `Share:approve` action（含来源、耗时、阶段）。
+- HTTP 控制：`/api/control` 记录 `received/finished/latency_ms`，响应增加 `result`（审批调用返回 `approving`）；监控窗口 `approve_share` 提交 `source="user_click"`，审批/停止类 `post_control` 超时提升到 30 s。
+- 监控窗口：点击「允许共享」后立即禁用允许/拒绝按钮、显示「正在共享…」并进入状态机；HTTP ack 成功保持 loading，最终由 WebSocket `state.shared.approval` 确认成功或失败；超时/失败恢复按钮并显示常驻红色错误条（`share_error_label`）+ 8 秒画面提示；同时新增虚拟桌面权限按钮与状态分支（Phase 2 接入后端）。
+- 测试：新增 `tests/unit/test_approval_async.py`（立即返回/后台完成/重复点击幂等/倒计时竞态/自动批准来源/失败记录/HTTP 延迟 <1 s 与 controller.log 审计）；`tests/unit/test_monitor.py` 新增 loading、失败恢复、虚拟桌面请求 UI 用例；`tests/integration/test_shared_window.py` 适配异步审批。

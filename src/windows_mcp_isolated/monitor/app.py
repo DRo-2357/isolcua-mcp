@@ -683,7 +683,18 @@ class MonitorWindow(QMainWindow):
         self._pending_deadline: float | None = None
         self._shared_pending: dict[str, Any] | None = None
         self._shared_pending_deadline: float | None = None
+        self._shared_approval: dict[str, Any] | None = None
+        self._share_action_pending: dict[str, Any] | None = None
+        self._vdd_pending: dict[str, Any] | None = None
+        self._vdd_pending_deadline: float | None = None
+        self._vdd_approval: dict[str, Any] | None = None
+        self._vdd_action_pending: dict[str, Any] | None = None
+        self._vdd_sessions: list[dict[str, Any]] = []
+        self._share_error: str = ""
+        self._vdd_error: str = ""
+        self._seen_approvals: set[str] = set()
         self._last_share_prompt_id: Any = None
+        self._last_vdd_prompt_id: Any = None
         self._shared_sessions: list[dict[str, Any]] = []
         self._exit_in_progress = False
         self._source = "desktop"
@@ -782,6 +793,37 @@ class MonitorWindow(QMainWindow):
         self.share_revoke_btn.clicked.connect(self._on_share_revoke)
         self.share_revoke_btn.setVisible(False)
         bar.addWidget(self.share_revoke_btn)
+
+        # Virtual-desktop (Route 3) permission/migration controls.
+        self.vdd_allow_btn = QPushButton("允许使用虚拟桌面", toolbar)
+        self.vdd_allow_btn.setObjectName("primary")
+        self.vdd_allow_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.vdd_allow_btn.setToolTip("允许 AI 使用虚拟桌面（整屏观察/操作）")
+        self.vdd_allow_btn.clicked.connect(self._on_vdd_allow)
+        self.vdd_allow_btn.setVisible(False)
+        bar.addWidget(self.vdd_allow_btn)
+
+        self.vdd_deny_btn = QPushButton("拒绝虚拟桌面", toolbar)
+        self.vdd_deny_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.vdd_deny_btn.clicked.connect(self._on_vdd_deny)
+        self.vdd_deny_btn.setVisible(False)
+        bar.addWidget(self.vdd_deny_btn)
+
+        self.vdd_revoke_btn = QPushButton("收回虚拟桌面", toolbar)
+        self.vdd_revoke_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.vdd_revoke_btn.clicked.connect(self._on_vdd_revoke)
+        self.vdd_revoke_btn.setVisible(False)
+        bar.addWidget(self.vdd_revoke_btn)
+
+        self.share_error_label = QLabel("", toolbar)
+        self.share_error_label.setObjectName("shareError")
+        self.share_error_label.setStyleSheet(
+            "color:#fecaca; background:#7f1d1d; border:1px solid #ef4444; border-radius:6px; "
+            "padding:3px 8px; font-size:12px;"
+        )
+        self.share_error_label.setMaximumWidth(280)
+        self.share_error_label.setVisible(False)
+        bar.addWidget(self.share_error_label)
 
         self.source_label = QLabel("画面", toolbar)
         self.source_label.setToolTip("主窗口显示的画面源：虚拟桌面或共享真实窗口（共享源只读观察）")
@@ -1015,6 +1057,26 @@ class MonitorWindow(QMainWindow):
                 text = f"AI 申请控制 · {countdown} 后自动允许"
                 tooltip = "倒计时结束后将允许 AI 控制；点击“拒绝”或在画面中操作可保持你的控制。"
             color, tray_color = "#60a5fa", "#3b82f6"
+        elif (
+            self._share_action_pending is not None
+            or self._vdd_action_pending is not None
+            or (isinstance(self._shared_approval, dict) and self._shared_approval.get("state") == "approving")
+            or (isinstance(self._vdd_approval, dict) and self._vdd_approval.get("state") == "approving")
+        ):
+            action = self._share_action_pending or self._vdd_action_pending or {}
+            act_name = str(action.get("action") or "")
+            approval_running = any(
+                isinstance(a, dict) and a.get("state") == "approving"
+                for a in (self._shared_approval, self._vdd_approval)
+            )
+            if act_name in {"deny_share", "deny_vdd"}:
+                text = "正在取消申请…"
+            elif action.get("acknowledged") or approval_running:
+                text = "正在共享…"
+            else:
+                text = "正在准备共享…"
+            tooltip = "已收到点击并立即确认；正在后台完成共享准备（窗口迁移/虚拟桌面采集/日志），完成后自动切换画面。"
+            color, tray_color = "#60a5fa", "#3b82f6"
         elif self._shared_pending is not None:
             req = self._shared_pending
             title = str(req.get("title") or req.get("exe") or "窗口")
@@ -1046,14 +1108,47 @@ class MonitorWindow(QMainWindow):
                 if fallback:
                     tooltip += f"\n路线 3 虚拟桌面不可用（{fallback}），本次默认走路线 2。"
             color, tray_color = "#60a5fa", "#3b82f6"
+        elif self._vdd_pending is not None:
+            req = self._vdd_pending
+            kind = str(req.get("kind") or "virtual_desktop")
+            scope_text = "仅观察" if str(req.get("scope")) != "interact" else "后台输入"
+            reason = str(req.get("reason") or "").strip()
+            countdown = self._remaining_text(self._vdd_pending_deadline)
+            if kind == "attach_window":
+                title = str(req.get("title") or req.get("exe") or "窗口")
+                short = self.status_label.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 180)
+                text = f"AI 申请把窗口迁入虚拟桌面：{short}（{scope_text}）"
+                tooltip = (
+                    f"AI 申请把已有窗口迁入已授权的虚拟桌面：{title}（{req.get('exe')}，PID {req.get('pid')}，{scope_text}）"
+                    "\n允许后该窗口会被临时移到虚拟显示器（VDD）并记录还原信息；收回虚拟桌面/退出时自动还原到原来的物理屏位置。"
+                    "\n倒计时结束后将自动允许；点击“拒绝虚拟桌面”可取消。"
+                )
+            else:
+                title = str(req.get("title") or "").strip()
+                suffix = f"：{self.status_label.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 140)}" if title else ""
+                text = f"AI 申请使用虚拟桌面（整屏共享，{scope_text}）{suffix}"
+                tooltip = (
+                    "AI 申请使用虚拟桌面权限（路线 3，虚拟显示器 VDD，非 Windows 任务视图虚拟桌面）："
+                    "共享整个虚拟显示器画面（整屏采集，含同一应用的弹窗/菜单/对话框）。"
+                    "\n只共享虚拟显示器，绝不抓取主屏；其他应用的窗口出现在虚拟桌面时 AI 会让位且绝不点击。"
+                )
+                if title:
+                    tooltip += "\n允许后会把指定窗口临时迁入虚拟显示器，释放/收回时自动还原。"
+                tooltip += "\n虚拟显示器不是输入隔离，输入仍由 AI 后台通道发送。"
+            if countdown:
+                text += f" · {countdown} 后自动允许"
+            if reason:
+                tooltip += f"\n理由：{reason}"
+            color, tray_color = "#60a5fa", "#3b82f6"
         elif state == "paused":
             text = "虚拟桌面已暂停"
             color, tray_color = "#94a3b8", "#94a3b8"
         else:
             text = "你在控制 · AI 未控制桌面" if self._status.get("control", {}).get("last_end_reason") in {"takeover", "released"} else "你在控制"
-            if self._shared_sessions:
-                yielded = any(str(s.get("state")) == "yielded" for s in self._shared_sessions)
-                text += f" · 共享中 {len(self._shared_sessions)}" + ("（AI 已让位）" if yielded else "")
+            all_sessions = list(self._shared_sessions) + list(self._vdd_sessions)
+            if all_sessions:
+                yielded = any(str(s.get("state")) == "yielded" for s in all_sessions)
+                text += f" · 共享中 {len(all_sessions)}" + ("（AI 已让位）" if yielded else "")
             color, tray_color = "#34d399", "#10b981"
         self.status_label.setText(text)
         self.status_label.setToolTip(tooltip)
@@ -1070,10 +1165,19 @@ class MonitorWindow(QMainWindow):
         self.takeover_btn.setVisible(self._owner == "ai" and running)
         self.takeover_btn.setEnabled(running)
         share_pending = self._shared_pending is not None
+        share_busy = (
+            self._share_action_pending is not None
+            or (isinstance(self._shared_approval, dict) and self._shared_approval.get("state") == "approving")
+        )
         self.share_allow_btn.setVisible(share_pending)
-        self.share_allow_btn.setEnabled(share_pending)
+        self.share_allow_btn.setEnabled(share_pending and not share_busy)
+        self.share_allow_btn.setText(
+            "正在共享…"
+            if share_busy and not (self._share_action_pending or {}).get("action") == "deny_share"
+            else "允许共享"
+        )
         self.share_deny_btn.setVisible(share_pending)
-        self.share_deny_btn.setEnabled(share_pending)
+        self.share_deny_btn.setEnabled(share_pending and not share_busy)
         self.share_revoke_btn.setVisible(bool(self._shared_sessions))
         self.share_revoke_btn.setEnabled(bool(self._shared_sessions))
         if self._shared_sessions:
@@ -1081,7 +1185,35 @@ class MonitorWindow(QMainWindow):
                 "当前共享：" + "，".join(str(s.get("title") or s.get("exe") or s.get("share_id")) for s in self._shared_sessions)
                 + "。点击立即收回全部共享窗口。"
             )
-        has_sources = bool(self._shared_sessions)
+        vdd_pending = self._vdd_pending is not None
+        vdd_busy = (
+            self._vdd_action_pending is not None
+            or (isinstance(self._vdd_approval, dict) and self._vdd_approval.get("state") == "approving")
+        )
+        vdd_kind = str((self._vdd_pending or {}).get("kind") or "virtual_desktop")
+        self.vdd_allow_btn.setVisible(vdd_pending)
+        self.vdd_allow_btn.setEnabled(vdd_pending and not vdd_busy)
+        self.vdd_allow_btn.setText(
+            ("正在共享…" if vdd_kind == "virtual_desktop" else "正在迁移…")
+            if vdd_busy and not (self._vdd_action_pending or {}).get("action") == "deny_vdd"
+            else ("允许使用虚拟桌面" if vdd_kind == "virtual_desktop" else "允许迁入窗口")
+        )
+        self.vdd_deny_btn.setVisible(vdd_pending)
+        self.vdd_deny_btn.setEnabled(vdd_pending and not vdd_busy)
+        self.vdd_revoke_btn.setVisible(bool(self._vdd_sessions))
+        self.vdd_revoke_btn.setEnabled(bool(self._vdd_sessions))
+        if self._vdd_sessions:
+            self.vdd_revoke_btn.setToolTip("当前虚拟桌面会话：" + "，".join(str(s.get("session_id") or s.get("share_id")) for s in self._vdd_sessions) + "。点击立即收回虚拟桌面（还原迁入窗口）。")
+        if self._share_error or self._vdd_error:
+            err_text = self._share_error or self._vdd_error
+            short = err_text if len(err_text) <= 36 else err_text[:35] + "…"
+            self.share_error_label.setText(f"共享失败：{short}")
+            self.share_error_label.setToolTip(err_text)
+            self.share_error_label.setVisible(True)
+        else:
+            self.share_error_label.setVisible(False)
+            self.share_error_label.setText("")
+        has_sources = bool(self._shared_sessions) or bool(self._vdd_sessions)
         self.source_label.setVisible(has_sources)
         self.source_combo.setVisible(has_sources)
         self.source_combo.setEnabled(has_sources)
@@ -1126,11 +1258,13 @@ class MonitorWindow(QMainWindow):
         if self._source == "desktop":
             self.source_combo.setToolTip("当前显示：虚拟桌面（可接管交互）")
             return
-        session = next((s for s in self._shared_sessions if str(s.get("share_id")) == self._source), None)
+        session = next((s for s in self._all_sessions() if str(s.get("share_id")) == self._source), None)
         if session is None:
             self.source_combo.setToolTip("共享源已结束，已切回虚拟桌面")
             return
-        title = str(session.get("title") or session.get("exe") or self._source)
+        route = str(session.get("route") or "")
+        default_title = "虚拟桌面（整屏共享）" if route == "shared-vdd" else self._source
+        title = str(session.get("title") or session.get("exe") or default_title)
         scope = "后台输入" if str(session.get("scope")) == "interact" else "仅观察"
         state = str(session.get("state") or "")
         reason = str(session.get("state_reason") or "")
@@ -1138,7 +1272,6 @@ class MonitorWindow(QMainWindow):
         if reason:
             state_text += f"（{reason}）"
         extra = ""
-        route = str(session.get("route") or "")
         backend = str(session.get("capture_backend") or "")
         share_mode = str(session.get("share_mode") or "")
         if route == "shared-vdd":
@@ -1224,9 +1357,12 @@ class MonitorWindow(QMainWindow):
             self._shared_pending_deadline = time.monotonic() + max(0.0, float(self._shared_pending["remaining_seconds"]))
         else:
             self._shared_pending_deadline = None
+        shared_approval = shared.get("approval") if isinstance(shared, dict) else None
+        self._shared_approval = shared_approval if isinstance(shared_approval, dict) else None
         prompt_id = self._shared_pending.get("id") if self._shared_pending is not None else None
         if prompt_id is not None and prompt_id != self._last_share_prompt_id:
             self._last_share_prompt_id = prompt_id
+            self._share_error = ""
             # A new share request must surface the monitor window: restore it from the
             # tray/minimized state (or simply focus it if already open).
             self.show_monitor()
@@ -1234,6 +1370,34 @@ class MonitorWindow(QMainWindow):
             self.video.show_message(f"AI 申请共享窗口：{title}", 3600)
         shared_sessions = shared.get("sessions") if isinstance(shared, dict) else None
         self._shared_sessions = [s for s in shared_sessions if isinstance(s, dict)] if isinstance(shared_sessions, list) else []
+
+        vdd = status.get("virtual_desktop") or {}
+        vdd = vdd if isinstance(vdd, dict) else {}
+        vdd_pending = vdd.get("pending_request")
+        self._vdd_pending = vdd_pending if isinstance(vdd_pending, dict) else None
+        if self._vdd_pending is not None and self._vdd_pending.get("remaining_seconds") is not None:
+            self._vdd_pending_deadline = time.monotonic() + max(0.0, float(self._vdd_pending["remaining_seconds"]))
+        else:
+            self._vdd_pending_deadline = None
+        vdd_approval = vdd.get("approval")
+        self._vdd_approval = vdd_approval if isinstance(vdd_approval, dict) else None
+        vdd_prompt_id = (
+            (self._vdd_pending.get("kind"), self._vdd_pending.get("id"))
+            if self._vdd_pending is not None
+            else None
+        )
+        if vdd_prompt_id is not None and vdd_prompt_id != self._last_vdd_prompt_id:
+            self._last_vdd_prompt_id = vdd_prompt_id
+            self._vdd_error = ""
+            self.show_monitor()
+            if str(self._vdd_pending.get("kind") or "virtual_desktop") == "attach_window":
+                title = str(self._vdd_pending.get("title") or self._vdd_pending.get("exe") or "窗口")
+                self.video.show_message(f"AI 申请把窗口迁入虚拟桌面：{title}", 3600)
+            else:
+                self.video.show_message("AI 申请使用虚拟桌面（整屏共享）", 3600)
+        vdd_sessions = vdd.get("sessions")
+        self._vdd_sessions = [s for s in vdd_sessions if isinstance(s, dict)] if isinstance(vdd_sessions, list) else []
+        self._resolve_approval_states()
         settings = status.get("settings") or {}
         preview = status.get("preview") or {}
         resolution = str(preview.get("resolution") or settings.get("preview_resolution") or "1080p")
@@ -1247,13 +1411,59 @@ class MonitorWindow(QMainWindow):
                 self._fps_cap = float(fps_target)
             except (TypeError, ValueError):
                 pass
-        self._sync_source_state(self._shared_sessions)
+        self._sync_source_state(list(self._shared_sessions) + list(self._vdd_sessions))
         self._update_controls()
         self._refresh_status_text()
         self._update_fps_label()
         state = str(status.get("state") or "")
         if state in {"stopped", "failed"}:
             QTimer.singleShot(250, self._finish_quit)
+
+    def _resolve_approval_states(self) -> None:
+        """Advance local click loading/error state from server approval records."""
+        for manager, approval, attr, error_attr in (
+            ("shared", self._shared_approval, "_share_action_pending", "_share_error"),
+            ("vdd", self._vdd_approval, "_vdd_action_pending", "_vdd_error"),
+        ):
+            if not isinstance(approval, dict):
+                continue
+            state = str(approval.get("state") or "")
+            approval_id = str(approval.get("approval_id") or "")
+            action = getattr(self, attr)
+            try:
+                same_request = action is not None and (
+                    (action.get("approval_id") and action.get("approval_id") == approval_id)
+                    or int(action.get("request_id", -1)) == int(approval.get("request_id", -2))
+                )
+            except Exception:
+                same_request = False
+            if state == "approving":
+                if same_request and action is not None:
+                    action["acknowledged"] = True
+                continue
+            if state == "approved":
+                if same_request:
+                    setattr(self, attr, None)
+                setattr(self, error_attr, "")
+                continue
+            if state == "failed":
+                if same_request:
+                    setattr(self, attr, None)
+                if action is not None and str(action.get("action") or "") in {"deny_share", "deny_vdd"}:
+                    setattr(self, error_attr, "")
+                    continue
+                key = f"{manager}:{approval_id}"
+                if key in self._seen_approvals:
+                    continue
+                self._seen_approvals.add(key)
+                err = str(approval.get("error") or "共享失败")
+                setattr(self, error_attr, err)
+                self.video.show_message(f"共享失败：{err}", 8000)
+                if not self.isVisible():
+                    self.show_monitor()
+
+    def _all_sessions(self) -> list[dict[str, Any]]:
+        return list(self._shared_sessions) + list(self._vdd_sessions)
 
     # ------------------------------------------------------------------ frame sources
     @staticmethod
@@ -1294,9 +1504,12 @@ class MonitorWindow(QMainWindow):
                 share_id = str(session.get("share_id") or "")
                 if not share_id:
                     continue
-                title = str(session.get("title") or session.get("exe") or "共享窗口")
-                short = title if len(title) <= 22 else title[:21] + "…"
-                self.source_combo.addItem(f"共享 {share_id} · {short}", share_id)
+                if str(session.get("route") or "") == "shared-vdd" or str(session.get("share_mode") or "") == "virtual-display":
+                    self.source_combo.addItem(f"虚拟桌面 {share_id} · 整屏共享", share_id)
+                else:
+                    title = str(session.get("title") or session.get("exe") or "共享窗口")
+                    short = title if len(title) <= 22 else title[:21] + "…"
+                    self.source_combo.addItem(f"共享 {share_id} · {short}", share_id)
             index = self.source_combo.findData(self._source)
             self.source_combo.setCurrentIndex(index if index >= 0 else 0)
             self.source_combo.blockSignals(False)
@@ -1328,7 +1541,7 @@ class MonitorWindow(QMainWindow):
         self.video.set_degraded({}, set())
 
     def _activate_source(self, source: str, *, user: bool = False) -> None:
-        if source != "desktop" and not any(str(s.get("share_id")) == source for s in self._shared_sessions):
+        if source != "desktop" and not any(str(s.get("share_id")) == source for s in self._all_sessions()):
             source = "desktop"
         self._source = source
         self._sync_source_combo_selection()
@@ -1524,7 +1737,26 @@ class MonitorWindow(QMainWindow):
         if self._quitting:
             return
         if not ok:
-            self.video.show_message(self._short_error(data))
+            short = self._short_error(data)
+            if action in {"approve_share", "deny_share", "revoke_share"}:
+                self._share_action_pending = None
+                self._share_error = f"{action} 失败：{short}"
+                self.video.show_message(f"共享操作失败：{short}", 8000)
+                if not self.isVisible():
+                    self.show_monitor()
+                self._update_controls()
+                self._refresh_status_text()
+                return
+            if action in {"approve_vdd", "deny_vdd", "revoke_vdd"}:
+                self._vdd_action_pending = None
+                self._vdd_error = f"{action} 失败：{short}"
+                self.video.show_message(f"虚拟桌面操作失败：{short}", 8000)
+                if not self.isVisible():
+                    self.show_monitor()
+                self._update_controls()
+                self._refresh_status_text()
+                return
+            self.video.show_message(short)
             if action == "stop":
                 self._exit_in_progress = False
                 # If Exit was triggered from the tray while the window was hidden, surface
@@ -1535,6 +1767,30 @@ class MonitorWindow(QMainWindow):
         if action == "stop":
             self._finish_quit()
             return
+        if action == "approve_share":
+            result = data.get("result") if isinstance(data.get("result"), dict) else {}
+            approval = result.get("approval")
+            if isinstance(approval, dict):
+                self._shared_approval = approval
+            if self._share_action_pending is not None:
+                self._share_action_pending["acknowledged"] = True
+                if isinstance(approval, dict) and approval.get("state") in {"approved", "failed"}:
+                    self._resolve_approval_states()
+            self._share_error = ""
+        elif action == "deny_share":
+            self._share_action_pending = None
+        elif action == "approve_vdd":
+            result = data.get("result") if isinstance(data.get("result"), dict) else {}
+            approval = result.get("approval")
+            if isinstance(approval, dict):
+                self._vdd_approval = approval
+            if self._vdd_action_pending is not None:
+                self._vdd_action_pending["acknowledged"] = True
+                if isinstance(approval, dict) and approval.get("state") in {"approved", "failed"}:
+                    self._resolve_approval_states()
+            self._vdd_error = ""
+        elif action == "deny_vdd":
+            self._vdd_action_pending = None
         if action in {
             "approve_control",
             "deny_control",
@@ -1544,39 +1800,115 @@ class MonitorWindow(QMainWindow):
             "approve_share",
             "deny_share",
             "revoke_share",
+            "approve_vdd",
+            "deny_vdd",
+            "revoke_vdd",
         }:
             status = data.get("status")
             if isinstance(status, dict):
                 self._on_state(status)
+            self._refresh_status_text()
             self.video.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _on_allow(self) -> None:
         if self._pending is None:
             return
-        self.client.post_control("approve_control", request_id=self._pending.get("id"), timeout=8.0)
+        self.client.post_control("approve_control", request_id=self._pending.get("id"), timeout=30.0)
 
     def _on_deny(self) -> None:
         if self._pending is None:
             return
-        self.client.post_control("deny_control", request_id=self._pending.get("id"), timeout=8.0)
+        self.client.post_control("deny_control", request_id=self._pending.get("id"), timeout=30.0)
 
     def _on_takeover(self) -> None:
         if self._owner != "ai":
             return
-        self.client.post_control("takeover", timeout=8.0)
+        self.client.post_control("takeover", timeout=30.0)
 
     def _on_share_allow(self) -> None:
-        if self._shared_pending is None:
+        if self._shared_pending is None or self._share_action_pending is not None:
             return
-        self.client.post_control("approve_share", request_id=self._shared_pending.get("id"), timeout=8.0)
+        # Immediate feedback: disable both buttons, show loading text/status, and record
+        # when the click was sent. The server acknowledges immediately ("approving") and
+        # finishes in the background; WebSocket state then confirms success/failure.
+        self._share_action_pending = {
+            "action": "approve_share",
+            "request_id": self._shared_pending.get("id"),
+            "acknowledged": False,
+            "sent_at": time.monotonic(),
+        }
+        self._share_error = ""
+        self._update_controls()
+        self._refresh_status_text()
+        self.video.show_message("正在共享…", 3000)
+        self.client.post_control(
+            "approve_share",
+            request_id=self._shared_pending.get("id"),
+            source="user_click",
+            timeout=30.0,
+        )
 
     def _on_share_deny(self) -> None:
-        if self._shared_pending is None:
+        if self._shared_pending is None or self._share_action_pending is not None:
             return
-        self.client.post_control("deny_share", request_id=self._shared_pending.get("id"), timeout=8.0)
+        self._share_action_pending = {
+            "action": "deny_share",
+            "request_id": self._shared_pending.get("id"),
+            "acknowledged": True,
+            "sent_at": time.monotonic(),
+        }
+        self._update_controls()
+        self._refresh_status_text()
+        self.client.post_control(
+            "deny_share",
+            request_id=self._shared_pending.get("id"),
+            source="user_click",
+            timeout=30.0,
+        )
 
     def _on_share_revoke(self) -> None:
-        self.client.post_control("revoke_share", timeout=8.0)
+        self.client.post_control("revoke_share", source="user_click", timeout=30.0)
+
+    def _on_vdd_allow(self) -> None:
+        if self._vdd_pending is None or self._vdd_action_pending is not None:
+            return
+        self._vdd_action_pending = {
+            "action": "approve_vdd",
+            "request_id": self._vdd_pending.get("id"),
+            "acknowledged": False,
+            "sent_at": time.monotonic(),
+        }
+        self._vdd_error = ""
+        self._update_controls()
+        self._refresh_status_text()
+        self.video.show_message("正在共享…", 3000)
+        self.client.post_control(
+            "approve_vdd",
+            request_id=self._vdd_pending.get("id"),
+            source="user_click",
+            timeout=30.0,
+        )
+
+    def _on_vdd_deny(self) -> None:
+        if self._vdd_pending is None or self._vdd_action_pending is not None:
+            return
+        self._vdd_action_pending = {
+            "action": "deny_vdd",
+            "request_id": self._vdd_pending.get("id"),
+            "acknowledged": True,
+            "sent_at": time.monotonic(),
+        }
+        self._update_controls()
+        self._refresh_status_text()
+        self.client.post_control(
+            "deny_vdd",
+            request_id=self._vdd_pending.get("id"),
+            source="user_click",
+            timeout=30.0,
+        )
+
+    def _on_vdd_revoke(self) -> None:
+        self.client.post_control("revoke_vdd", source="user_click", timeout=30.0)
 
     def _on_resolution_changed(self, index: int) -> None:
         if self._updating_ui:

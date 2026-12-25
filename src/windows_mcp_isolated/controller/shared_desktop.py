@@ -35,10 +35,12 @@ Phase 0 experiment results that shaped this module:
 from __future__ import annotations
 
 import ctypes
+import logging
 import queue
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from windows_mcp_isolated.config import Settings
@@ -77,6 +79,40 @@ from windows_mcp_isolated.controller.window_mover import (
 )
 from windows_mcp_isolated.runtime import desktop_api as api
 from windows_mcp_isolated.runtime.uia import CONTROL_TYPE_NAMES, INTERACTIVE_TYPES
+
+logger = logging.getLogger("wmis.controller")
+
+
+def ensure_controller_log(settings: Settings) -> None:
+    """Attach a UTF-8 .runtime/logs/controller.log handler once per path."""
+    try:
+        log_dir = settings.runtime_path / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        target = (log_dir / "controller.log").resolve()
+    except Exception:
+        return
+    for handler in logger.handlers:
+        if isinstance(handler, logging.FileHandler):
+            try:
+                if Path(handler.baseFilename).resolve() == target:
+                    return
+            except Exception:
+                continue
+    try:
+        handler = logging.FileHandler(target, encoding="utf-8")
+    except Exception:
+        return
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logger.addHandler(handler)
+    if logger.level == logging.NOTSET or logger.level > logging.INFO:
+        logger.setLevel(logging.INFO)
+
+
+def _add_stage(stages: dict[str, float] | None, name: str, elapsed_ms: float) -> None:
+    if stages is None:
+        return
+    stages[name] = round(float(stages.get(name, 0.0)) + float(elapsed_ms), 1)
+
 
 EXCLUDED_CANDIDATE_CLASSES = {
     "Progman",
@@ -186,6 +222,8 @@ class SharedSession:
     baseline_pid_windows: set[int] = field(default_factory=set)
     moved_windows: list[dict[str, Any]] = field(default_factory=list)
     capture_backend: str = "printwindow"
+    # Approval audit: "user_click" | "user_api" | "auto_countdown".
+    approved_by: str = ""
     # Set when the effective route is Route 2 although Route 3 was preferred/requested.
     fallback_reason: str = ""
     wgc_session: Any = field(default=None, repr=False, compare=False)
@@ -248,6 +286,7 @@ class SharedSession:
                 for item in self.moved_windows
             ],
             "vdd_restore_status": self.vdd_restore_status,
+            "approved_by": self.approved_by,
         }
 
 
@@ -568,8 +607,16 @@ class SharedDesktopManager:
         self._pending_timer: threading.Timer | None = None
         self._request_counter = 0
         self._share_counter = 0
+        # Asynchronous approval jobs: approve_share acknowledges immediately and the
+        # migration/WGC work finishes in a background thread with source/duration audit.
+        self._approval_counter = 0
+        self._approvals_active: dict[str, dict[str, Any]] = {}
+        self._approval_last: dict[str, Any] | None = None
+        self._approving: dict[str, Any] | None = None
+        self._approval_threads: list[threading.Thread] = []
         self._uia: _UiaWorker | None = None
         self._on_event = on_event
+        ensure_controller_log(self.settings)
         self._vdd_journal: VddJournal | None = None
         if self.settings.vdd_mode != "off":
             self._vdd_journal = VddJournal(journal_path(self.settings))
@@ -884,7 +931,6 @@ class SharedDesktopManager:
             }
 
     def pending_request(self) -> dict[str, Any] | None:
-        expired: dict[str, Any] | None = None
         with self._lock:
             pending = self._pending
             if pending is None:
@@ -892,13 +938,16 @@ class SharedDesktopManager:
             if time.monotonic() >= float(pending["expires_mono"]):
                 self._pending = None
                 self._cancel_pending_timer_locked()
-                expired = pending
-                public = None
-            else:
-                public = self._public_pending_locked(pending)
-        if expired is not None:
-            self._complete_auto_grant(expired)
-        return public
+                already_approving = any(
+                    int(a.get("request_id", -1)) == int(pending["id"]) and a.get("state") == "approving"
+                    for a in self._approvals_active.values()
+                )
+                if not already_approving:
+                    # Countdown expiry starts the same asynchronous approval path and
+                    # records source="auto_countdown"; it never blocks status() callers.
+                    self._start_approval_locked(pending, source="auto_countdown")
+                return None
+            return self._public_pending_locked(pending)
 
     def _on_pending_timer(self, request_id: int) -> None:
         pending: dict[str, Any] | None = None
@@ -916,8 +965,137 @@ class SharedDesktopManager:
                 return
             self._pending = None
             pending = request
-        if pending is not None:
-            self._complete_auto_grant(pending)
+            if pending is not None:
+                already_approving = any(
+                    int(a.get("request_id", -1)) == int(pending["id"]) and a.get("state") == "approving"
+                    for a in self._approvals_active.values()
+                )
+                if not already_approving:
+                    self._start_approval_locked(pending, source="auto_countdown")
+                pending = None
+
+    # ------------------------------------------------------------------
+    # Asynchronous approval jobs + audit
+    # ------------------------------------------------------------------
+    def _public_approval_locked(self, approval: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        record = approval
+        if record is None:
+            active = [a for a in self._approvals_active.values() if a.get("state") == "approving"]
+            if active:
+                record = sorted(active, key=lambda a: a.get("_started_seq", 0))[-1]
+            else:
+                record = self._approval_last
+        if record is None:
+            return None
+        out = {k: v for k, v in record.items() if not str(k).startswith("_")}
+        out["stages"] = dict(record.get("stages") or {})
+        if out.get("state") == "approving":
+            started = record.get("_started_perf")
+            if started is not None:
+                out["elapsed_ms"] = round(max(0.0, (time.perf_counter() - float(started)) * 1000.0), 1)
+        return out
+
+    def _start_approval_locked(self, pending: dict[str, Any], *, source: str) -> dict[str, Any]:
+        self._approval_counter += 1
+        approval_id = f"a{self._approval_counter}"
+        now = time.time()
+        approval: dict[str, Any] = {
+            "approval_id": approval_id,
+            "request_id": int(pending.get("id") or 0),
+            "source": str(source or "user_api"),
+            "state": "approving",
+            "stage": "starting",
+            "started_at": now,
+            "request_received_at": float(pending.get("created_at") or now),
+            "completed_at": None,
+            "duration_ms": None,
+            "stages": {},
+            "error": "",
+            "code": "",
+            "share_id": "",
+            "session": None,
+            "_started_perf": time.perf_counter(),
+            "_started_seq": self._approval_counter,
+        }
+        self._approvals_active[approval_id] = approval
+        self._approval_last = approval
+        self._approving = approval
+        thread = threading.Thread(
+            target=self._run_approval,
+            args=(pending, approval),
+            name=f"wmis-share-approve-{approval_id}",
+            daemon=True,
+        )
+        self._approval_threads.append(thread)
+        thread.start()
+        return approval
+
+    def _run_approval(self, pending: dict[str, Any], approval: dict[str, Any]) -> None:
+        start_perf = float(approval.get("_started_perf") or time.perf_counter())
+        stages: dict[str, float] = approval["stages"]
+        result: dict[str, Any] | None = None
+        error: Exception | None = None
+        try:
+            approval["stage"] = "granting"
+            result = self._grant_request(pending, approval=approval)
+            approval["state"] = "approved"
+            approval["stage"] = "done"
+            session_public = result.get("session") if isinstance(result, dict) else None
+            if isinstance(session_public, dict):
+                approval["share_id"] = str(session_public.get("share_id") or "")
+                approval["session"] = session_public
+        except Exception as exc:  # noqa: BLE001
+            error = exc
+            approval["state"] = "failed"
+            approval["stage"] = "failed"
+            approval["error"] = str(exc)
+            approval["code"] = str(getattr(exc, "code", "ERROR"))
+        finally:
+            approval["duration_ms"] = round(max(0.0, (time.perf_counter() - start_perf) * 1000.0), 1)
+            approval["completed_at"] = time.time()
+            approval.pop("_started_perf", None)
+            with self._lock:
+                self._approvals_active.pop(approval["approval_id"], None)
+                if self._approving is approval:
+                    self._approving = None
+            with self._lock:
+                if len(self._approval_threads) > 32:
+                    self._approval_threads = [t for t in self._approval_threads if t.is_alive()][-16:]
+            ok = error is None
+            logger.info(
+                "Share:approve approval_id=%s request_id=%s source=%s ok=%s duration_ms=%.1f stages=%s%s",
+                approval.get("approval_id"),
+                approval.get("request_id"),
+                approval.get("source"),
+                ok,
+                float(approval.get("duration_ms") or 0.0),
+                approval.get("stages") or {},
+                "" if ok else f" error={approval.get('error')}",
+            )
+            self._emit_event(
+                "approval",
+                {
+                    "manager": "shared",
+                    "ok": ok,
+                    "approval_id": approval.get("approval_id"),
+                    "request_id": approval.get("request_id"),
+                    "source": approval.get("source"),
+                    "duration_ms": approval.get("duration_ms"),
+                    "stages": dict(approval.get("stages") or {}),
+                    "share_id": approval.get("share_id") or "",
+                    "error": approval.get("error") or "",
+                    "code": approval.get("code") or "",
+                    "result_summary": (
+                        f"share {approval.get('share_id')} approved by {approval.get('source')} "
+                        f"in {approval.get('duration_ms')} ms"
+                        if ok
+                        else f"approval failed ({approval.get('code')}): {approval.get('error')}"
+                    ),
+                },
+            )
+            if approval.get("source") == "auto_countdown":
+                self._emit_auto_approve(pending, result, error)
+            self._emit_event("state", {"reason": "approval"})
 
     # ------------------------------------------------------------------
     # Virtual display placement / WGC session helpers
@@ -1033,9 +1211,11 @@ class SharedDesktopManager:
             return
         self._journal().upsert(self._journal_entry_for_session(session, phase=phase))
 
-    def _apply_virtual_placement(self, session: SharedSession) -> None:
+    def _apply_virtual_placement(self, session: SharedSession, *, stages: dict[str, float] | None = None) -> None:
         hwnd = int(session.hwnd)
+        t0 = time.perf_counter()
         probe = probe_virtual_display(self.settings)
+        _add_stage(stages, "probe_display", (time.perf_counter() - t0) * 1000)
         display = probe.get("selected")
         if not display or not display.get("safe"):
             raise WMISError(
@@ -1052,11 +1232,15 @@ class SharedDesktopManager:
                 "The shared window is on another Windows virtual desktop (cloaked); move it to the current desktop before using the virtual-display mode.",
                 details={"reason": "window_cloaked_other_virtual_desktop", "display": display},
             )
+        t0 = time.perf_counter()
         topology_before = snapshot_topology(self.settings)
+        _add_stage(stages, "topology", (time.perf_counter() - t0) * 1000)
         try:
+            t0 = time.perf_counter()
             saved = save_window_state(hwnd)
         except Exception as exc:  # noqa: BLE001
             raise WMISError(VDD_UNAVAILABLE, f"Could not read the window placement: {exc}") from exc
+        _add_stage(stages, "save_state", (time.perf_counter() - t0) * 1000)
         journal = self._journal()
         record = {
             "hwnd": hwnd,
@@ -1075,9 +1259,13 @@ class SharedDesktopManager:
             "moved_at": time.time(),
             "windows": [dict(record)],
         }
+        t0 = time.perf_counter()
         journal.upsert(entry)
+        _add_stage(stages, "journal", (time.perf_counter() - t0) * 1000)
         try:
+            t0 = time.perf_counter()
             moved = move_window_to_display(hwnd, display)
+            _add_stage(stages, "move_window", (time.perf_counter() - t0) * 1000)
         except WindowMoveError as exc:
             journal.remove(session.share_id)
             raise WMISError(
@@ -1106,6 +1294,7 @@ class SharedDesktopManager:
         # are not "popups opened by the shared app" and are left untouched.
         display_rect = self._display_rect_tuple(session)
         baseline: set[int] = set()
+        t0 = time.perf_counter()
         if display_rect is not None:
             for other in api.enum_windows():
                 try:
@@ -1120,16 +1309,24 @@ class SharedDesktopManager:
                         baseline.add(int(other))
                 except Exception:
                     continue
+        _add_stage(stages, "adopt_windows", (time.perf_counter() - t0) * 1000)
         session.baseline_pid_windows = baseline
         entry.update({"phase": "placed", "windows": [dict(session.moved_windows[0])]})
+        t0 = time.perf_counter()
         journal.upsert(entry)
-        if not self._start_monitor_wgc(session):
+        _add_stage(stages, "journal", (time.perf_counter() - t0) * 1000)
+        t0 = time.perf_counter()
+        started = self._start_monitor_wgc(session)
+        _add_stage(stages, "start_capture", (time.perf_counter() - t0) * 1000)
+        if not started:
             # Monitor capture unavailable: fall back to the existing window-level WGC,
             # then to Route 2 PrintWindow if that also fails.
             session.share_mode = "window"
             session.allowed_pids = set()
             session.root_windows = set()
+            t0 = time.perf_counter()
             self._start_wgc(session)
+            _add_stage(stages, "start_capture", (time.perf_counter() - t0) * 1000)
             if session.wgc_session is None or session.capture_backend != "wgc":
                 self._fallback_from_virtual(session, "wgc_monitor_unavailable")
 
@@ -1285,10 +1482,14 @@ class SharedDesktopManager:
             ],
         }
 
-    def _grant_request(self, pending: dict[str, Any]) -> dict[str, Any]:
+    def _grant_request(self, pending: dict[str, Any], *, approval: dict[str, Any] | None = None) -> dict[str, Any]:
         hwnd = int(pending["hwnd"])
         if not api.is_window(hwnd):
             raise WMISError(WINDOW_LOST, "The requested window no longer exists.")
+        stages: dict[str, float] | None = approval.get("stages") if isinstance(approval, dict) else None
+        source = str((approval or {}).get("source") or "")
+        if isinstance(approval, dict) and stages is not None:
+            approval["stage"] = "connecting"
         # Serialize approval/migration with captures and input, and only publish a new
         # session after placement/WGC setup has settled (so status never observes a
         # half-migrated Route 3 session).
@@ -1303,21 +1504,26 @@ class SharedDesktopManager:
                         session.scope = "interact"
                     session.state = "active"
                     session.state_reason = ""
+                    session.approved_by = source
                     if requested_fallback and not session.fallback_reason:
                         session.fallback_reason = requested_fallback
                     if session.placement != "virtual":
                         session.rect = _rect_dict(hwnd)
                         session.top_windows = _same_pid_top_windows(session.pid)
             if session is not None:
+                if isinstance(approval, dict):
+                    approval["stage"] = "granting"
                 if placement == "virtual" and session.placement != "virtual":
-                    self._apply_virtual_placement(session)
+                    self._apply_virtual_placement(session, stages=stages)
                 elif session.placement == "virtual" and session.wgc_session is None:
+                    t0 = time.perf_counter()
                     if session.share_mode == "virtual-display" and session.vdd_display:
                         if not self._start_monitor_wgc(session):
                             session.share_mode = "window"
                             self._start_wgc(session)
                     else:
                         self._start_wgc(session)
+                    _add_stage(stages, "start_capture", (time.perf_counter() - t0) * 1000)
                     if session.wgc_session is None or session.capture_backend not in {"wgc", "wgc-monitor"}:
                         self._fallback_from_virtual(session, "wgc_unavailable")
                 with self._lock:
@@ -1330,7 +1536,9 @@ class SharedDesktopManager:
                 return {"status": "approved", "session": public}
 
             if placement == "virtual":
+                t0 = time.perf_counter()
                 probe = probe_virtual_display(self.settings)
+                _add_stage(stages, "probe_display", (time.perf_counter() - t0) * 1000)
                 display = probe.get("selected") or {}
                 device = str(display.get("device", ""))
                 with self._lock:
@@ -1345,6 +1553,7 @@ class SharedDesktopManager:
                 if existing_full is not None:
                     if requested_fallback and not existing_full.fallback_reason:
                         existing_full.fallback_reason = requested_fallback
+                    existing_full.approved_by = source
                     self._join_full_display_session(existing_full, pending)
                     with self._lock:
                         existing_full.state = "active"
@@ -1352,6 +1561,9 @@ class SharedDesktopManager:
                         public = existing_full.public()
                     return {"status": "approved", "session": public, "joined_share_id": existing_full.share_id}
 
+            if isinstance(approval, dict):
+                approval["stage"] = "creating_session"
+            t0 = time.perf_counter()
             with self._lock:
                 self._share_counter += 1
                 share_id = f"s{self._share_counter}"
@@ -1366,12 +1578,14 @@ class SharedDesktopManager:
                     scope=str(pending["scope"]),
                     rect=_rect_dict(hwnd),
                     top_windows=_same_pid_top_windows(int(pending["pid"])),
+                    approved_by=source,
                 )
                 created_new = True
+            _add_stage(stages, "create_session", (time.perf_counter() - t0) * 1000)
             if requested_fallback and not session.fallback_reason:
                 session.fallback_reason = requested_fallback
             if placement == "virtual":
-                self._apply_virtual_placement(session)
+                self._apply_virtual_placement(session, stages=stages)
             with self._lock:
                 session.state = "active"
                 session.state_reason = ""
@@ -1383,10 +1597,13 @@ class SharedDesktopManager:
                 public = session.public()
             return {"status": "approved", "session": public}
 
-    def _complete_auto_grant(self, pending: dict[str, Any]) -> None:
-        try:
-            result = self._grant_request(pending)
-        except Exception as exc:  # noqa: BLE001
+    def _emit_auto_approve(
+        self,
+        pending: dict[str, Any],
+        result: dict[str, Any] | None,
+        error: Exception | None,
+    ) -> None:
+        if error is not None or not isinstance(result, dict):
             self._emit_event(
                 "auto_approve",
                 {
@@ -1394,13 +1611,13 @@ class SharedDesktopManager:
                     "request_id": pending.get("id"),
                     "window_id": pending.get("window_id"),
                     "scope": pending.get("scope"),
-                    "error": str(exc),
-                    "code": getattr(exc, "code", "ERROR"),
-                    "result_summary": f"auto approval failed: {exc}",
+                    "error": str(error) if error is not None else "approval failed",
+                    "code": getattr(error, "code", "ERROR"),
+                    "result_summary": f"auto approval failed: {error}",
                 },
             )
             return
-        session = result["session"]
+        session = result.get("session") or {}
         self._emit_event(
             "auto_approve",
             {
@@ -1413,16 +1630,48 @@ class SharedDesktopManager:
             },
         )
 
-    def approve_share(self, request_id: int | None = None) -> dict[str, Any]:
+    def approve_share(self, request_id: int | None = None, *, source: str = "user_api") -> dict[str, Any]:
+        """User-only: acknowledge immediately, finish migration/WGC in the background.
+
+        Returns ``{"status": "approving", ...}`` right away (the HTTP call must not wait
+        for window migration/WGC setup); the monitor UI follows ``shared.approval`` via
+        the WebSocket state stream until it becomes ``approved`` or ``failed``.
+        """
+        source = str(source or "user_api")
+        if source not in {"user_click", "user_api"}:
+            source = "user_api"
         with self._lock:
             pending = self._pending
             if pending is None:
+                # Race: a countdown (or a double click) already moved this request into
+                # the asynchronous approval job; return that job instead of an error.
+                active = [
+                    a
+                    for a in self._approvals_active.values()
+                    if a.get("state") == "approving"
+                    and (request_id is None or int(a.get("request_id", -1)) == int(request_id))
+                ]
+                if active:
+                    record = active[-1]
+                    return {
+                        "status": "approving",
+                        "approval_id": record["approval_id"],
+                        "approval": self._public_approval_locked(record),
+                        "source": record.get("source", source),
+                        "already_in_progress": True,
+                    }
                 raise WMISError(SHARE_REQUEST_NOT_FOUND, "No pending share request to approve.")
             if request_id is not None and int(request_id) != int(pending["id"]):
                 raise WMISError(SHARE_REQUEST_NOT_FOUND, f"Pending share request id {request_id!r} does not match.")
             self._pending = None
             self._cancel_pending_timer_locked()
-        return self._grant_request(pending)
+            approval = self._start_approval_locked(pending, source=source)
+            return {
+                "status": "approving",
+                "approval_id": approval["approval_id"],
+                "approval": self._public_approval_locked(approval),
+                "source": source,
+            }
 
     def deny_share(self, request_id: int | None = None) -> dict[str, Any]:
         with self._lock:
@@ -1923,10 +2172,13 @@ class SharedDesktopManager:
         for session in sessions:
             self._evaluate(session)
             public_sessions.append(session.public())
+        with self._lock:
+            approval = self._public_approval_locked()
         status: dict[str, Any] = {
             "mode": "shared-real-desktop",
             "yield_idle_ms": self.settings.shared_yield_idle_ms,
             "pending_request": pending,
+            "approval": approval,
             "sessions": public_sessions,
             "vdd_mode": self.settings.vdd_mode,
         }

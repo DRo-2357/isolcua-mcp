@@ -263,6 +263,24 @@ def _setup_vdd_manager(tmp_path, monkeypatch: pytest.MonkeyPatch, *, wgc_ok: boo
     return manager, moved, restored_calls
 
 
+def _approve_and_wait(manager: SharedDesktopManager, request_id: int) -> dict:
+    ack = manager.approve_share(request_id)
+    assert ack["status"] == "approving"
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        status = manager.status_snapshot()
+        approval = status.get("approval") or {}
+        if approval.get("request_id") == int(request_id) and approval.get("state") in {"approved", "failed"}:
+            assert approval["state"] == "approved", approval
+            session = approval.get("session") or next(
+                (s for s in status.get("sessions") or [] if s.get("share_id") == approval.get("share_id")),
+                None,
+            )
+            return {"status": "approved", "session": session, "joined_share_id": (session or {}).get("share_id")}
+        time.sleep(0.02)
+    raise AssertionError("approval did not finish")
+
+
 def test_vdd_prefer_routes_to_virtual_desktop_when_wgc_works(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     import json
 
@@ -273,7 +291,7 @@ def test_vdd_prefer_routes_to_virtual_desktop_when_wgc_works(tmp_path, monkeypat
     assert requested["request"]["route"] == "shared-vdd"
     assert requested["request"]["will_move_window"] is True
     assert any("MttVDD" in item for item in requested["request"]["limitations"])
-    approved = manager.approve_share(requested["request"]["id"])
+    approved = _approve_and_wait(manager, requested["request"]["id"])
     assert approved["status"] == "approved"
     session = approved["session"]
     assert session["placement"] == "virtual"
@@ -306,7 +324,7 @@ def test_vdd_prefer_falls_back_to_route2_when_wgc_fails(tmp_path, monkeypatch: p
     manager, moved, restored_calls = _setup_vdd_manager(tmp_path, monkeypatch, wgc_ok=False)
     requested = manager.request_share("win-22b", "vdd test", "observe", "auto")
     assert requested["request"]["placement"] == "virtual"
-    approved = manager.approve_share(requested["request"]["id"])
+    approved = _approve_and_wait(manager, requested["request"]["id"])
     assert approved["status"] == "approved"
     session = approved["session"]
     assert session["placement"] == "physical"
@@ -335,7 +353,7 @@ def test_vdd_auto_falls_back_to_route2_when_no_safe_display(tmp_path, monkeypatc
     assert req["will_move_window"] is False
     assert req["fallback_reason"] == "vdd_unavailable:no_virtual_display"
     assert req["limitations"]
-    approved = manager.approve_share(req["id"])
+    approved = _approve_and_wait(manager, req["id"])
     session = approved["session"]
     assert session["route"] == "shared-desktop"
     assert session["fallback_reason"] == "vdd_unavailable:no_virtual_display"
@@ -371,7 +389,7 @@ def test_vdd_off_rejects_explicit_virtual_placement(monkeypatch: pytest.MonkeyPa
 def _approve_full_display(manager: SharedDesktopManager, *, expect_full: bool = True) -> SharedSession:
     requested = manager.request_share("win-22b", "full display test", "interact", "auto")
     assert requested["status"] == "pending_user_approval"
-    approved = manager.approve_share(requested["request"]["id"])
+    approved = _approve_and_wait(manager, requested["request"]["id"])
     session = manager._sessions[approved["session"]["share_id"]]
     assert session.is_full_display() is expect_full
     return session
@@ -566,7 +584,7 @@ def test_full_display_join_second_window_single_session_and_multi_restore(tmp_pa
     second = manager.request_share("win-22c", "join", "interact", "auto")
     assert second["request"]["join_share_id"] == session.share_id
     assert second["request"]["share_mode"] == "virtual-display"
-    approved = manager.approve_share(second["request"]["id"])
+    approved = _approve_and_wait(manager, second["request"]["id"])
     assert approved["joined_share_id"] == session.share_id
     public = approved["session"]
     assert public["share_id"] == session.share_id

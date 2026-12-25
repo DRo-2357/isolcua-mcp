@@ -240,7 +240,19 @@ def test_real_edge_full_display_popup_foreign_window_and_restore(tmp_path: Path)
         assert requested["status"] == "pending_user_approval"
         assert requested["request"]["share_mode"] == "virtual-display"
         assert requested["request"]["will_share_full_display"] is True
-        approved = manager.approve_share(requested["request"]["id"])
+        ack = manager.approve_share(requested["request"]["id"])
+        assert ack["status"] == "approving"
+        deadline = time.monotonic() + 10.0
+        approved = None
+        while time.monotonic() < deadline:
+            status = manager.status_snapshot()
+            approval = status.get("approval") or {}
+            if approval.get("request_id") == requested["request"]["id"] and approval.get("state") in {"approved", "failed"}:
+                assert approval["state"] == "approved", approval
+                approved = {"status": "approved", "session": approval["session"]}
+                break
+            time.sleep(0.05)
+        assert approved is not None
         session = approved["session"]
         share_id = session["share_id"]
         assert session["route"] == "shared-vdd"

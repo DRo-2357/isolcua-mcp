@@ -179,12 +179,17 @@ class PreviewServer:
         token = request.headers.get("x-preview-token") or request.query_params.get("token")
         if not token or not secrets.compare_digest(token, self.token):
             return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
+        received_at = time.time()
+        started_perf = time.perf_counter()
         try:
             body = await request.json()
         except Exception:
             return JSONResponse({"ok": False, "error": "invalid JSON body"}, status_code=400)
         action = str((body or {}).get("action") or "").lower()
         payload = body or {}
+        approval_source = str(payload.get("source") or "user_api")
+        if approval_source not in {"user_click", "user_api"}:
+            approval_source = "user_api"
 
         def _share_action(fn: Any) -> Any:
             def _run() -> Any:
@@ -205,7 +210,9 @@ class PreviewServer:
             "set_resolution": lambda: self.session.set_preview_resolution(str(payload.get("resolution") or "")),
             "set_preview_fps": lambda: self.session.set_preview_fps(payload.get("fps")),
             # User-only shared-window controls. AI cannot approve its own share request.
-            "approve_share": _share_action(lambda: self.session.shared.approve_share(payload.get("request_id"))),
+            "approve_share": _share_action(
+                lambda: self.session.shared.approve_share(payload.get("request_id"), source=approval_source)
+            ),
             "deny_share": _share_action(lambda: self.session.shared.deny_share(payload.get("request_id"))),
             "revoke_share": _share_action(lambda: self.session.shared.revoke_share(payload.get("share_id") or None)),
             "resume_share": _share_action(lambda: self.session.shared.resume_share(payload.get("share_id") or None)),
@@ -227,11 +234,31 @@ class PreviewServer:
         if handler is None:
             return JSONResponse({"ok": False, "error": f"unsupported preview action: {action!r}"}, status_code=400)
         try:
-            await asyncio.to_thread(handler)
-            return JSONResponse({"ok": True, "status": self._status_payload()})
+            result = await asyncio.to_thread(handler)
+            latency_ms = (time.perf_counter() - started_perf) * 1000.0
+            logger.info(
+                "control action=%s received=%.3f finished=%.3f latency_ms=%.1f ok=True",
+                action,
+                received_at,
+                time.time(),
+                latency_ms,
+            )
+            response: dict[str, Any] = {"ok": True, "status": self._status_payload()}
+            if result is not None:
+                response["result"] = result
+            return JSONResponse(response)
         except Exception as exc:
             message = str(exc)
             code = getattr(exc, "code", "ERROR")
+            logger.warning(
+                "control action=%s received=%.3f finished=%.3f latency_ms=%.1f ok=False code=%s error=%s",
+                action,
+                received_at,
+                time.time(),
+                (time.perf_counter() - started_perf) * 1000.0,
+                code,
+                message,
+            )
             return JSONResponse({"ok": False, "error": message, "code": code}, status_code=409)
 
     def _shared_id(self, payload: dict[str, Any]) -> str:

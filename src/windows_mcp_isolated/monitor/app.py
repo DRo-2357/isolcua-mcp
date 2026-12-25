@@ -685,6 +685,7 @@ class MonitorWindow(QMainWindow):
         self._shared_pending_deadline: float | None = None
         self._last_share_prompt_id: Any = None
         self._shared_sessions: list[dict[str, Any]] = []
+        self._exit_in_progress = False
         self._source = "desktop"
         self._seen_share_ids: set[str] = set()
         self._source_signature: tuple[Any, ...] = ()
@@ -723,8 +724,6 @@ class MonitorWindow(QMainWindow):
             QPushButton:disabled { color:#6b7280; background:#151b26; border-color:#263041; }
             QPushButton#primary { background:#2563eb; border-color:#3b82f6; color:#ffffff; font-weight:600; }
             QPushButton#primary:hover { background:#1d4ed8; }
-            QPushButton#danger { background:#3b1d24; border-color:#7f1d1d; color:#fecaca; }
-            QPushButton#danger:hover { background:#5b1f2a; }
             QComboBox { background:#1f2937; color:#e5e7eb; border:1px solid #374151; border-radius:6px; padding:5px 10px; min-width:78px; font-size:13px; }
             QComboBox QAbstractItemView { background:#111827; color:#e5e7eb; selection-background-color:#2563eb; }
             """
@@ -858,12 +857,6 @@ class MonitorWindow(QMainWindow):
             self.diag_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             self.diag_btn.toggled.connect(lambda checked: self.video.set_diag_visible(checked))
             bar.addWidget(self.diag_btn)
-
-        self.close_btn = QPushButton("关闭虚拟桌面", toolbar)
-        self.close_btn.setObjectName("danger")
-        self.close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.close_btn.clicked.connect(self._on_close_desktop)
-        bar.addWidget(self.close_btn)
 
         root.addWidget(toolbar)
 
@@ -1105,7 +1098,6 @@ class MonitorWindow(QMainWindow):
                 self.fps_combo.setCurrentIndex(fps_idx)
         self.fps_combo.blockSignals(False)
         self.resolution_combo.setEnabled(preview_adjustable)
-        self.close_btn.setEnabled(running)
         self.resolution_combo.blockSignals(True)
         idx = self.resolution_combo.findData(self._resolution)
         if idx >= 0:
@@ -1529,7 +1521,7 @@ class MonitorWindow(QMainWindow):
         if not ok:
             self.video.show_message(self._short_error(data))
             if action == "stop":
-                self.close_btn.setEnabled(str(self._status.get("state") or "") in {"running", "paused"})
+                self._exit_in_progress = False
                 # If Exit was triggered from the tray while the window was hidden, surface
                 # the error instead of leaving only an invisible toast behind.
                 if not self.isVisible():
@@ -1611,38 +1603,43 @@ class MonitorWindow(QMainWindow):
         self._update_controls()
         self.client.post_control("set_preview_fps", fps=float(value), timeout=8.0)
 
-    def _on_tray_exit(self, *_: Any) -> None:
-        """Tray Exit closes the whole virtual desktop, not just the tray icon."""
+    def _has_live_work(self) -> bool:
         state = str(self._status.get("state") or "idle")
-        if state in {"running", "paused"}:
-            self._on_close_desktop(True)
+        return (
+            state in {"running", "paused"}
+            or bool(self._shared_sessions)
+            or self._shared_pending is not None
+        )
+
+    def _on_tray_exit(self, *_: Any) -> None:
+        """Tray Exit is the single exit entry point: it closes the session and all shares."""
+        if self._has_live_work():
+            self._on_close_desktop()
         else:
             self._finish_quit()
 
-    def _on_close_desktop(self, from_tray: bool = False) -> None:
-        state = str(self._status.get("state") or "idle")
-        if state not in {"running", "paused"}:
+    def _on_close_desktop(self) -> None:
+        if self._exit_in_progress or not self._has_live_work():
             return
-        # When the monitor window is hidden to the tray, a dialog parented to it may open
-        # behind other windows (or never become the foreground window). Use a top-level,
-        # always-on-top confirmation in that case so tray Exit is visibly the same
-        # full close flow as the in-window button.
-        window_visible = bool(self.isVisible() and not self.isMinimized())
-        box = QMessageBox(self if window_visible and not from_tray else None)
-        box.setWindowTitle("关闭虚拟桌面")
+        # The window X only hides to the tray, so this confirmation is always triggered from
+        # the tray (the window may be hidden). A dialog parented to a hidden window can open
+        # behind other apps, so always use a top-level, always-on-top confirmation.
+        box = QMessageBox(None)
+        box.setWindowTitle("退出监控")
         box.setIcon(QMessageBox.Icon.Question)
-        box.setText("关闭虚拟桌面将结束其中运行的所有程序，并退出监控窗口和托盘。")
+        box.setText(
+            "退出将结束虚拟桌面、收回全部共享窗口（窗口还原到原位置），并退出监控窗口和托盘。"
+        )
         cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
-        confirm = box.addButton("关闭虚拟桌面", QMessageBox.ButtonRole.DestructiveRole)
+        confirm = box.addButton("退出", QMessageBox.ButtonRole.DestructiveRole)
         box.setDefaultButton(cancel)
-        if not window_visible or from_tray:
-            box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-            QTimer.singleShot(0, lambda: self._bring_dialog_to_front(box))
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        QTimer.singleShot(0, lambda: self._bring_dialog_to_front(box))
         box.exec()
         if box.clickedButton() is not confirm:
             return
-        self.close_btn.setEnabled(False)
-        self.video.show_message("正在关闭虚拟桌面…", 5000)
+        self._exit_in_progress = True
+        self.video.show_message("正在退出并收回共享…", 5000)
         self.client.post_control("stop", timeout=30.0)
 
     @staticmethod

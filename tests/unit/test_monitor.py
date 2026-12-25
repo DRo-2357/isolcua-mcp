@@ -291,10 +291,12 @@ def test_fps_cap_combo_presets_and_control(monkeypatch) -> None:
 def test_tray_exit_closes_virtual_desktop_when_running(monkeypatch) -> None:
     window = _make_window(debug=False)
     try:
-        close_calls: list[bool] = []
+        close_calls: list[str] = []
         finish_calls: list[str] = []
-        monkeypatch.setattr(window, "_on_close_desktop", lambda from_tray=False: close_calls.append(bool(from_tray)))
+        monkeypatch.setattr(window, "_on_close_desktop", lambda: close_calls.append("close"))
         monkeypatch.setattr(window, "_finish_quit", lambda: finish_calls.append("finish"))
+        # Exit lives only in the tray; the toolbar must not carry an exit/close button.
+        assert not hasattr(window, "close_btn")
         labels = [action.text() for action in window.tray_menu.actions() if not action.isSeparator()]
         assert labels.count("退出") == 1
         assert "关闭虚拟桌面" not in labels
@@ -302,15 +304,104 @@ def test_tray_exit_closes_virtual_desktop_when_running(monkeypatch) -> None:
 
         window._on_state(_status("user", state="running"))
         window.tray_exit_action.trigger()
-        assert close_calls == [True]
+        assert close_calls == ["close"]
         assert finish_calls == []
 
         window._status = {"state": "stopped"}
         window.tray_exit_action.trigger()
-        assert close_calls == [True]
+        assert close_calls == ["close"]
         assert finish_calls == ["finish"]
     finally:
         MonitorWindow._finish_quit(window)
+
+
+def test_tray_exit_when_idle_without_shares_quits_directly(monkeypatch) -> None:
+    window = _make_window(debug=False)
+    try:
+        close_calls: list[str] = []
+        finish_calls: list[str] = []
+        monkeypatch.setattr(window, "_on_close_desktop", lambda: close_calls.append("close"))
+        monkeypatch.setattr(window, "_finish_quit", lambda: finish_calls.append("finish"))
+        window._on_state(_status("user", state="idle"))
+        assert window._shared_sessions == []
+        assert window._shared_pending is None
+        window.tray_exit_action.trigger()
+        assert close_calls == []
+        assert finish_calls == ["finish"]
+    finally:
+        MonitorWindow._finish_quit(window)
+
+
+def test_tray_exit_when_idle_with_shared_sessions_confirms_and_stops(monkeypatch) -> None:
+    window = _make_window(debug=False)
+    try:
+        status = _status("user", state="idle")
+        status["shared"] = {
+            "pending_request": None,
+            "sessions": [{"share_id": "s1", "title": "Edge", "exe": "msedge.exe", "state": "active", "scope": "interact"}],
+        }
+        window._on_state(status)
+        assert window._shared_sessions
+        posted: list[tuple[str, dict]] = []
+        monkeypatch.setattr(window.client, "post_control", lambda action, **kwargs: posted.append((action, kwargs)))
+        seen: dict = {}
+
+        def _click_confirm() -> None:
+            box = QApplication.activeModalWidget()
+            seen["box"] = box
+            if isinstance(box, QMessageBox):
+                seen["parent_none"] = box.parent() is None
+                seen["topmost"] = bool(box.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+                for button in box.buttons():
+                    if box.buttonRole(button) == QMessageBox.ButtonRole.DestructiveRole:
+                        button.click()
+                        return
+
+        QTimer.singleShot(50, _click_confirm)
+        window.tray_exit_action.trigger()
+        assert isinstance(seen.get("box"), QMessageBox)
+        assert seen["parent_none"] is True
+        assert seen["topmost"] is True
+        assert posted and posted[0][0] == "stop"
+        assert window._exit_in_progress is True
+
+        # Re-entry while the stop is in flight must not open a second dialog or post again.
+        window._on_close_desktop()
+        assert len(posted) == 1
+
+        # A failed stop clears the guard so the user can retry from the tray.
+        window._on_action_result("stop", False, {"error": "stop failed"})
+        assert window._exit_in_progress is False
+    finally:
+        MonitorWindow._finish_quit(window)
+
+
+def test_tray_exit_when_idle_with_pending_share_confirms_and_stops(monkeypatch) -> None:
+    window = _make_window(debug=False)
+    try:
+        status = _status("user", state="idle")
+        status["shared"] = {
+            "pending_request": {"id": 9, "title": "Edge", "exe": "msedge.exe", "pid": 4321, "scope": "interact", "remaining_seconds": 8.0},
+            "sessions": [],
+        }
+        window._on_state(status)
+        assert window._shared_pending is not None
+        posted: list[tuple[str, dict]] = []
+        monkeypatch.setattr(window.client, "post_control", lambda action, **kwargs: posted.append((action, kwargs)))
+
+        def _click_confirm() -> None:
+            box = QApplication.activeModalWidget()
+            if isinstance(box, QMessageBox):
+                for button in box.buttons():
+                    if box.buttonRole(button) == QMessageBox.ButtonRole.DestructiveRole:
+                        button.click()
+                        return
+
+        QTimer.singleShot(50, _click_confirm)
+        window.tray_exit_action.trigger()
+        assert posted and posted[0][0] == "stop"
+    finally:
+        window._finish_quit()
 
 
 def test_close_window_only_hides_to_tray_and_can_be_restored(monkeypatch) -> None:
@@ -368,10 +459,44 @@ def test_tray_exit_confirmation_dialog_is_top_level_when_window_hidden(monkeypat
                         return
 
         QTimer.singleShot(50, _click_confirm)
-        window._on_close_desktop(True)
+        window._on_close_desktop()
         assert isinstance(seen.get("box"), QMessageBox)
         assert seen["parent_none"] is True
         assert seen["topmost"] is True
+        assert posted and posted[0][0] == "stop"
+    finally:
+        window._finish_quit()
+
+
+def test_exit_confirmation_is_always_parentless_topmost_even_when_window_visible(monkeypatch) -> None:
+    window = _make_window(debug=False)
+    try:
+        window._on_state(_status("user", state="running"))
+        window.show()
+        _app().processEvents()
+        assert window.isVisible()
+        posted: list[tuple[str, dict]] = []
+        monkeypatch.setattr(window.client, "post_control", lambda action, **kwargs: posted.append((action, kwargs)))
+        seen: dict = {}
+
+        def _click_confirm() -> None:
+            box = QApplication.activeModalWidget()
+            seen["box"] = box
+            if isinstance(box, QMessageBox):
+                seen["parent_none"] = box.parent() is None
+                seen["topmost"] = bool(box.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+                seen["text"] = box.text()
+                for button in box.buttons():
+                    if box.buttonRole(button) == QMessageBox.ButtonRole.DestructiveRole:
+                        button.click()
+                        return
+
+        QTimer.singleShot(50, _click_confirm)
+        window._on_close_desktop()
+        assert isinstance(seen.get("box"), QMessageBox)
+        assert seen["parent_none"] is True
+        assert seen["topmost"] is True
+        assert "共享" in str(seen.get("text") or "") and "还原" in str(seen.get("text") or "")
         assert posted and posted[0][0] == "stop"
     finally:
         window._finish_quit()
@@ -430,7 +555,6 @@ def test_toolbar_keeps_status_and_approval_stable_when_fps_digits_change() -> No
             "allow": window.allow_btn.x(),
             "deny": window.deny_btn.x(),
             "takeover": window.takeover_btn.x(),
-            "close": window.close_btn.x(),
         }
         for text in (
             "帧率 1.0 · 新画面 1.0 fps",
@@ -444,7 +568,6 @@ def test_toolbar_keeps_status_and_approval_stable_when_fps_digits_change() -> No
             assert window.allow_btn.x() == anchors["allow"]
             assert window.deny_btn.x() == anchors["deny"]
             assert window.takeover_btn.x() == anchors["takeover"]
-            assert window.close_btn.x() == anchors["close"]
             assert window.fps_label.width() == widths["fps"]
             assert window.stale_label.width() == widths["stale"]
             assert window.degraded_label.width() == widths["degraded"]
@@ -469,7 +592,6 @@ def test_toolbar_keeps_status_and_approval_stable_when_fps_digits_change() -> No
             window.takeover_btn,
             window.fps_combo,
             window.resolution_combo,
-            window.close_btn,
         ]
         previous_right = -1
         for widget in ordered:

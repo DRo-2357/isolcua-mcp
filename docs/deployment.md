@@ -1,0 +1,248 @@
+# 部署指南：从 MCP 到 MttVDD 虚拟显示器（以 OpenCode 为例）
+
+本文给出把 IsolCUA（`isolcua-mcp`）从源码部署到本机 Windows、可选安装
+Virtual-Display-Driver（MttVDD）虚拟显示器、并在 **OpenCode** 中以**项目级**
+MCP Server 方式接入的完整链路，以及端到端验收清单与故障排查。
+
+> 约束速览：
+> - 只使用项目级虚拟环境（`uv sync` 生成 `.venv`）与项目级 `opencode.json`；
+>   **不全局安装** `isolcua-mcp`、不写全局 OpenCode 配置、不改系统 PATH。
+> - MttVDD 驱动由**用户手动下载签名版并以管理员/UAC 安装**；本项目不打包驱动、
+>   不自动安装、不自动提权、不修改 Test Signing / Secure Boot。
+> - 虚拟显示器只在 IsolCUA 监控进程运行期间挂载（默认
+>   `WMIS_VDD_LIFECYCLE=monitor`），监控退出/服务停止/崩溃恢复时从 Windows
+>   显示拓扑移除，平时鼠标不会滑入虚拟桌面。
+> - `WMIS_VDD_MODE=off` 可完全跳过虚拟桌面路径，只使用路线 2 窗口共享。
+
+---
+
+## 1. 环境要求
+
+| 项目 | 要求 |
+|---|---|
+| 操作系统 | Windows 11 家庭版或专业版（当前实测基线：Windows 11 家庭版 Build 26200） |
+| 交互会话 | 当前账号必须是**交互式桌面会话**（能打开窗口/系统托盘），不要用服务会话或无头 RDP 会话 |
+| Python | `>= 3.14` |
+| `uv` | 用于管理项目 `.venv` 与 `uv.lock` |
+| Git | 克隆/升级仓库 |
+| 浏览器（可选） | Microsoft Edge，用于路线 3/2 的真实浏览器冒烟与 `test_vdd_full_display.py` |
+| MttVDD 驱动（仅路线 3） | 用户手动安装的签名版 Virtual-Display-Driver（MttVDD）；不装驱动仍可使用路线 1/2 |
+| 磁盘/网络 | 可创建项目目录与 `.venv`；可选访问 PyPI 与 GitHub Releases；本地预览/控制仅绑定 `127.0.0.1` |
+
+检查版本（PowerShell）：
+
+```powershell
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+python --version
+uv --version
+git --version
+```
+
+确认是交互式会话：能正常看到桌面、任务栏和系统托盘，且 `explorer.exe` 运行在当前用户会话中。
+
+---
+
+## 2. 获取代码与项目级虚拟环境
+
+```powershell
+git clone <repository-url> isolcua-mcp
+Set-Location isolcua-mcp
+uv sync
+```
+
+- `uv sync` 只创建/更新当前目录下的 `.venv` 与 `uv.lock` 依赖，不安装全局命令、不改全局 PATH。
+- 可选自检（不启动真实桌面窗口时可以只跑单元测试）：
+
+```powershell
+uv run pytest -q tests/unit tests/test_smoke.py
+uv run pytest -q          # 完整测试（需要 VDD/Edge 的集成测试会自动判断并跳过或运行）
+```
+
+- 常用命令（均在项目目录内执行）：
+
+```powershell
+uv run isolcua-mcp doctor            # 环境诊断（只读；不改显示拓扑）
+uv run isolcua-mcp doctor --probe    # 可选：隐藏桌面探针，写 .runtime/probe.png
+uv run isolcua-mcp serve             # 手动启动 MCP stdio server（OpenCode 会自动拉起）
+```
+
+---
+
+## 3. MttVDD 虚拟显示器驱动部署（仅路线 3 需要；用户手动操作）
+
+> 路线 2（`ShareWindow` 窗口级共享，PrintWindow）**不需要驱动**。只有路线 3
+> `VirtualDesktop`（整屏共享、同应用独立弹窗可点、被遮挡仍持续出帧、按需挂载）
+> 需要签名版 MttVDD 驱动。没有驱动时 `VirtualDesktop` 会返回明确的
+> `VDD_UNAVAILABLE`，不会静默抓主屏或回退。
+
+### 3.1 下载与安装（管理员/UAC，由用户手动完成）
+
+1. 打开上游 [Virtual-Display-Driver Releases](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases)，
+   下载最新的**已签名**发行包（版本策略：选择带签名的稳定 Release；本机 Phase 0/3 实测基线为
+   `26.12.3` 发行线，实际以 Releases 页面最新签名为准）。
+2. 运行官方安装包或签名驱动安装脚本/`VirtualDriverControl`，按向导授予管理员权限（UAC）。
+   本项目**不会**代替你安装、不会提权、不会关闭驱动签名强制。
+3. 在“设备管理器 → 显示适配器”中确认 `Virtual Display Driver`（`Root\MttVDD`）在线，且没有黄色感叹号/未签名错误。
+4. 如使用便携版 `VirtualDriverControl`：用其界面/托盘设置虚拟显示器**数量 = 1**、分辨率
+   **1920×1080**、刷新率 **60 Hz**、缩放 **100%**；不需要额外常驻服务（除非你主动保留控制面板）。
+5. 在 Windows“设置 → 系统 → 显示”中：
+   - 物理屏（如 `\\.\DISPLAY1`）保持为**主显示器**；
+   - 虚拟屏设为**扩展这些显示器**、**非主屏**、与物理屏**不重叠**（推荐位于物理屏右侧，如 `2560,0`）；
+   - 若驱动默认与物理屏重叠，请先手动调整为扩展排列；`probe_virtual_display` 会拒绝主屏/重叠/过小的虚拟屏。
+
+> 日常使用时无需手动开关虚拟显示器：`WMIS_VDD_LIFECYCLE=monitor`（默认）会在 IsolCUA 监控
+> 启动时通过 Windows 显示拓扑 API（`SetDisplayConfig`，**非管理员**）自动把 MttVDD 目标挂载为
+> 1920×1080 非主屏扩展，并在监控退出/停止/崩溃恢复时移除。若希望保留驱动常驻显示不
+> 改拓扑，可设 `WMIS_VDD_LIFECYCLE=always`。
+
+### 3.2 验证驱动与部署
+
+```powershell
+uv run isolcua-mcp doctor
+```
+
+确认输出 JSON 中：
+
+- `vdd.available=true`（当前活动拓扑里存在安全虚拟显示器；若监控尚未运行且 VDD 被按需移除，可能为 `false` 属正常，见下）；
+- `vdd.selected.device`（例如 `\\.\DISPLAY5`）、`vdd.selected.rect`（`1920×1080` 非主屏、不与物理屏重叠）；
+- `vdd.lifecycle_mode="monitor"`、`vdd.attach_supported=true`、`vdd.detach_supported=true`；
+- `vdd.lifecycle.attached` 反映当前活动拓扑是否挂载了 VDD；
+- `wgc.available=true`（`windows-capture` 已随 `uv sync` 安装且可用）。
+
+可选的可恢复拓扑探测（会临时移除/重新挂载 VDD 并**恢复原状态**，仅在需要验证拓扑 API 时使用）：
+
+```powershell
+uv run isolcua-mcp doctor --vdd-attach-probe
+```
+
+输出中 `vdd_attach_probe.was_attached` 为原状态，`attach_ok`/`detach_ok` 均为 `true`，且探测后恢复到原状态。
+
+可选隐藏桌面探针（与 VDD 无关）：
+
+```powershell
+uv run isolcua-mcp doctor --probe
+```
+
+### 3.3 卸载 / 回滚
+
+1. 先把 `WMIS_VDD_MODE=off`（或项目级 `opencode.json` 中设置 `"WMIS_VDD_MODE": "off"`），
+   只用路线 2 `ShareWindow`，确认 MCP 功能正常；
+2. 通过 `VirtualDriverControl` / Windows“设置 → 应用”/设备管理器卸载 Virtual Display Driver；
+3. 删除 `.runtime/vdd-topology.json`（可选，监控下次启动会按新拓扑重建）；
+4. 本项目不会写系统显示策略；若 Windows 显示排列残留虚拟屏位置，在“设置 → 显示”里重新排列物理屏即可。
+
+---
+
+## 4. OpenCode MCP 配置（项目级，以 OpenCode 为例）
+
+在项目根目录的 `opencode.json` 中使用如下项目级配置（仓库自带同款，可直接复制/对照）：
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "isolcua": {
+        "type": "local",
+        "command": ["uv", "run", "isolcua-mcp", "serve"],
+        "cwd": ".",
+        "codemode": false,
+        "environment": {
+          "PYTHONUTF8": "1",
+          "WMIS_LOG_LEVEL": "INFO",
+          "WMIS_PREVIEW_FPS": "10",
+          "WMIS_PREVIEW_MIN_FPS": "1",
+          "WMIS_PREVIEW_GRACE_MS": "400",
+          "WMIS_PREVIEW_JPEG_QUALITY": "70",
+          "WMIS_BROWSER_CDP": "auto",
+          "WMIS_PREVIEW_RESOLUTION": "1080p",
+          "WMIS_MONITOR": "on",
+          "WMIS_MONITOR_DEBUG": "0",
+          "WMIS_CONTROL_CONSENT_SECONDS": "10",
+          "WMIS_SHARED_CONSENT_SECONDS": "10",
+          "WMIS_SHARED_YIELD_IDLE_MS": "500",
+          "WMIS_VDD_MODE": "prefer",
+          "WMIS_VDD_LIFECYCLE": "monitor"
+        },
+        "timeout": {
+          "startup": 34000,
+          "catalog": 30000
+        }
+      }
+    }
+  }
+}
+```
+
+说明：
+
+- `command` 使用项目 `.venv` 中的 `uv run isolcua-mcp serve`，`cwd: "."` 指当前项目根目录；**不要**写入全局 OpenCode 配置或全局 `PATH`。
+- 关键变量：
+  - `WMIS_MONITOR=on`：监控窗口/托盘随会话或共享/虚拟桌面请求自动拉起；设为 `off` 时不启动监控（路线 3 虚拟桌面按需挂载也不会发生，`VirtualDesktop` 会明确报 `VDD_UNAVAILABLE`）。
+  - `WMIS_PREVIEW_FPS=10`、`WMIS_PREVIEW_RESOLUTION=1080p`：预览上限与分辨率框（工具栏可切 30/10/5、1080p/720p/480p）。
+  - `WMIS_CONTROL_CONSENT_SECONDS=10`、`WMIS_SHARED_CONSENT_SECONDS=10`：隐藏桌面控制申请 / 共享或虚拟桌面权限申请的同意倒计时（到期且未被拒绝自动同意；AI 不能自行批准）。
+  - `WMIS_VDD_MODE`：`prefer`（默认；`VirtualDesktop` 在 VDD+WGC 可用时走路线 3，不可用时明确报错并提示路线 2）/ `off`（禁用路线 3，`ShareWindow` 路线 2 始终可用）/ `require`（同 prefer 的显式严格语义，不可用报 `VDD_UNAVAILABLE`）。
+  - `WMIS_VDD_LIFECYCLE`：`monitor`（默认；监控进程存活期间挂载 VDD，退出/停止/崩溃移除）、`always`（旧行为，不改拓扑，驱动常驻显示）、`visible`（仅监控窗口可见且未最小化时挂载）。
+- 修改 `opencode.json` 或升级代码后，需要**重启 MCP**：在 OpenCode 中重启当前会话/重新打开 OpenCode（或重新加载 MCP servers），使新配置和新代码生效。
+- 启动验证：在 OpenCode 中打开本项目后，工具列表应出现 `isolcua` 提供的 **18 个工具**（含 `ShareWindow` 与 `VirtualDesktop`）。
+  - 先调 `IsolationControl(action='start')` 启动隐藏桌面（监控窗口自动弹出，此时 VDD 按 `monitor` 策略挂载）；或直接调 `ShareWindow(action='list')` / `VirtualDesktop(action='list')`（会自动唤起监控）。
+  - 调 `IsolationStatus` 查看：
+    - `state`、`control`、`preview`、`capabilities.virtual_desktop=true`；
+    - `vdd.lifecycle_mode`、`vdd.attached`、`vdd.attach_supported`、`vdd.detach_supported`、`vdd.last_error`、`vdd.topology_snapshot`；
+    - `virtual_desktop.pending_request/approval/sessions` 与 `shared.pending_request/approval/sessions`。
+- 首次路径选择：
+  - 路线 1 隔离桌面：`IsolationControl(action='start')` + 桌面工具（`Screenshot/Snapshot/Click/...`）。
+  - 路线 2 窗口共享：`ShareWindow(action='list')` → `ShareWindow(action='start', window_id=..., scope='observe'|'interact', placement='keep')` → `target="shared:<share_id>"`。`placement='auto'|'virtual'` 会明确报错并提示改用 `VirtualDesktop`。
+  - 路线 3 虚拟桌面：`VirtualDesktop(action='request', scope='observe'|'interact', window_id=可选)` → 监控窗口“允许使用虚拟桌面 / 拒绝虚拟桌面”（10 秒倒计时默认同意，点击后立即显示“正在共享…”，失败显示错误条）→ `target="vdd"`。其他已有窗口用 `VirtualDesktop(action='attach_window', window_id=...)` 单独确认迁移；`VirtualDesktop(action='release')` 释放并还原。
+  - 若 `WMIS_VDD_MODE=prefer` 且 VDD 不可用：`VirtualDesktop` 返回 `VDD_UNAVAILABLE`（不抓主屏）；`WMIS_VDD_MODE=off` 时只使用路线 2。
+
+---
+
+## 5. 端到端部署验收清单（Checklist）
+
+- [ ] `uv run pytest -q` 全绿（无 VDD/Edge 的环境对应集成测试会跳过）。
+- [ ] `uv build` 成功生成 sdist/wheel。
+- [ ] `uv run isolcua-mcp doctor --probe` 输出正常（`vdd.available`/`vdd.lifecycle_mode="monitor"`/`wgc.available=true`；可选 `--vdd-attach-probe` 验证可恢复挂载/移除）。
+- [ ] 未启动监控时：`IsolationStatus.vdd.attached=false`，`Get-CimInstance Win32_DesktopMonitor` 或显示设置中不应出现被挂载的虚拟显示器（物理屏布局/分辨率不变；鼠标不能滑入虚拟桌面）。
+  - 快速查看显示拓扑（PowerShell）：
+
+    ```powershell
+    Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID |
+      Select-Object InstanceName, UserFriendlyName, Active
+    ```
+
+- [ ] 启动监控（`IsolationControl(action='start')` 或 `VirtualDesktop(action='request')` 自动拉起）后：`IsolationStatus.vdd.attached=true`，虚拟显示器自动出现为 1920×1080 非主屏（1920×1080 且非主屏/不与物理屏重叠）。
+- [ ] 路线 3 真实流程（Edge）：`VirtualDesktop(action='request', scope='interact', window_id=<Edge 窗口>)` → 监控点击“允许使用虚拟桌面”（或倒计时）→ 日志 `.runtime/logs/controller.log` 记录 `VirtualDesktop:approve ... source=user_click|auto_countdown ... stages=...` → `Screenshot(target='vdd')` 为 1920×1080 整屏 → `Snapshot(target='vdd')` 标注并点击应用内弹窗/菜单（如收藏夹 College → 上海海事大学）→ 弹窗出现在整屏画面且可点 → `VirtualDesktop(action='release')` 还原窗口到原显示器/原 rect 且 `.runtime/vdd-journal.json` 清除。
+- [ ] 托盘「退出」/`IsolationControl(action='stop')`：先还原全部共享/虚拟桌面窗口，再从显示拓扑移除 VDD（鼠标不能滑入），物理屏布局不变；重新启动监控后 VDD 再次出现。
+- [ ] 路线 2（`WMIS_VDD_MODE=off` 或 `ShareWindow(... placement='keep')`）回归：窗口级 `PrintWindow` + posted 输入正常，集成测试 `tests/integration/test_shared_window.py` 通过。
+- [ ] OpenCode 项目级配置生效：工具列表含 `VirtualDesktop`/`ShareWindow`；监控窗口中文文案与审批按钮/错误条正常显示。
+
+---
+
+## 6. 故障排查
+
+| 现象 | 排查与处理 |
+|---|---|
+| `vdd.available=false` / `reason=no_virtual_display` | 驱动未安装/未签名/设备管理器报错；或 VDD 当前被按需移除（监控未运行属正常）。确认 `vdd.supported`/`detach_supported`；必要时先按 3.1 在 Windows 显示设置中手动配置扩展屏，再运行 `doctor --vdd-attach-probe`。 |
+| 虚拟显示器数量为 0 / 列表里看不到 | 在 `VirtualDriverControl` 中把显示器数量设为 1，确认驱动在线；检查 Windows 显示设置是否处于“扩展这些显示器”。 |
+| `overlaps_other_display` / `is_primary` / `too_small` | 虚拟屏必须非主屏、与物理屏不重叠、分辨率 ≥ 640×480（推荐 1920×1080）。在 Windows 显示设置里拖动虚拟屏到物理屏右侧（如 `2560,0`）并把物理屏设为主屏。 |
+| `VDD_UNAVAILABLE` 提示 WGC 不可用 | 重新执行 `uv sync` 安装 `windows-capture`；确认 Python 3.14 项目 `.venv` 完整；仍失败时可用 `WMIS_VDD_MODE=off` 走路线 2。 |
+| `VDD_UNAVAILABLE` 提示 attach 失败 | 查看 `.runtime/vdd-topology.json` 的 `last_error` 与 `.runtime/logs/controller.log`；确认没有其他程序改动显示拓扑；确认当前是交互式桌面会话且非远程无头会话；不要用管理员强改系统显示策略。 |
+| 监控窗口没有弹出 | 检查 `WMIS_MONITOR=on`、当前会话为交互式桌面、托盘是否已有监控图标（窗口 X 只隐藏到托盘）；看 `.runtime/logs/monitor-<port>.log` 与 `PreviewServer` stderr；若 `pythonw.exe` 异常可检查 `.venv\Scripts\pythonw.exe` 是否存在。 |
+| 点击“允许使用虚拟桌面/允许共享”看起来没反应 | 监控 UI 点击后会立即禁用按钮并显示“正在共享…”/“正在准备共享…”；`/api/control` 记录 `received/finished/latency_ms`，审批记录 `source=user_click` 或 `auto_countdown`。若失败，工具栏红色错误条会保留错误信息（例如 WGC 建链失败），可按错误提示修复后让 AI 重新发起申请。 |
+| 端口/令牌错误 | 预览服务只绑定 `127.0.0.1`；`preview-url.txt` 位于 `.runtime/`，含临时 token；不要将端口暴露到公网。若端口被占用可设置 `WMIS_PREVIEW_PORT`（或让默认随机端口分配）。 |
+| 驱动未签名/测试签名/安全启动 | 本项目和 `doctor` 不会修改 Test Signing/Secure Boot 或驱动签名策略；请安装官方签名版本或改用路线 2。 |
+| 权限/杀软/防火墙 | 不需要管理员权限（除手动安装驱动外）；不需要入站防火墙规则（仅 loopback）。杀软拦截 `pythonw.exe`/子进程时请放行项目 `.venv` 与 `.runtime/`。 |
+| Windows 显示拓扑被用户/其他程序改动 | 控制器只管理 VDD target，不覆盖物理屏设置；若拓扑变化导致无法安全恢复/attach 校验失败会回滚并保留 `last_error`，请先恢复显示设置后重试。 |
+
+---
+
+## 7. 升级 / 卸载 / 安全说明
+
+- **升级代码**：`git pull` → `uv sync` → 在 OpenCode 中重启 MCP（重启会话或重新打开 OpenCode）。不全局安装。
+- **不自动提权**：除用户手动安装签名版 MttVDD 驱动外，项目所有操作以当前用户权限运行（显示拓扑 `SetDisplayConfig` 已实测非管理员可用）。
+- **不修改系统策略**：不修改 Test Signing / Secure Boot / 驱动签名强制；不安装/卸载驱动。
+- **运行时产物**：`.runtime/`（日志、拓扑快照、journal、预览 URL/token、临时截图/探针）已被 `.gitignore` 忽略，不要提交。
+- **许可证与第三方声明**：项目根目录 `LICENSE`（MIT）、`THIRD_PARTY_NOTICES.md`、`third_party/windows-mcp/`（上游 Windows-MCP 语义/改编记录与 MIT 声明）、`third_party/virtual-display/`（MttVDD 参考与 MIT 声明）。驱动本体由上游按其许可证分发。
+- **安全边界**：隔离桌面与共享/虚拟桌面模式都不是安全沙盒（同账号、同文件系统、同网络）；路线 3 仅抓取虚拟显示器，绝不抓取主屏；AI 对真实窗口仅使用 posted 消息输入，不激活用户窗口、不移动物理鼠标键盘、不碰系统剪贴板。

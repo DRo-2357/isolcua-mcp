@@ -135,6 +135,8 @@ it at any time, and AI yields automatically as soon as the user touches it.
 
 ## 快速开始
 
+> 首次部署（含 MttVDD 虚拟显示器驱动手动安装、OpenCode 项目级配置与验收清单）请直接按 [docs/deployment.md](docs/deployment.md) 操作。
+
 要求：**Windows 11**、**Python >= 3.14**、[`uv`](https://docs.astral.sh/uv/)。需要本机可用桌面会话（隐藏桌面不是服务会话）。
 
 ```powershell
@@ -270,7 +272,8 @@ OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
 | `WMIS_MONITOR_DEBUG` | `0` | 为 `1` 时监控窗口提供默认隐藏的「诊断」开关 |
 | `WMIS_CONTROL_CONSENT_SECONDS` | `10` | AI 控制申请倒计时；到期且无人拒绝、用户未操作时自动允许 AI 接管 |
 | `WMIS_SHARED_CONSENT_SECONDS` | `10` | 共享窗口申请倒计时；到期且未被拒绝时自动共享（路线 3 含窗口迁移同样适用，之后仍按用户优先规则自动让位） |
-| `WMIS_VDD_MODE` | `prefer` | 路线 3 虚拟桌面（VDD）开关：`prefer`（默认 auto：安全 VDD + WGC 可用时默认走 3，否则静默走 2）/ `off`（强制路线 2）/ `require`（不可用时报 `VDD_UNAVAILABLE`） |
+| `WMIS_VDD_MODE` | `prefer` | 路线 3 虚拟桌面（VDD）开关：`prefer`/`require` 在安全 VDD + WGC 可用时允许 `VirtualDesktop` 请求（不可用返回 `VDD_UNAVAILABLE` 并提示路线 2；不静默抓主屏/回退）；`off` 禁用路线 3，`ShareWindow` 路线 2 始终可用 |
+| `WMIS_VDD_LIFECYCLE` | `monitor` | VDD 按需挂载策略：`monitor`（监控进程存活期间挂载，退出/停止/崩溃恢复移除）/ `always`（不改拓扑，驱动常驻显示）/ `visible`（仅监控窗口可见且未最小化时挂载） |
 | `WMIS_VDD_DISPLAY_DEVICE` / `WMIS_VDD_WIDTH` / `WMIS_VDD_HEIGHT` | `""` / `1920` / `1080` | 可选：显式指定虚拟显示器设备名与推荐分辨率（空 = 自动选择通过安全校验的非主屏虚拟显示器） |
 | `WMIS_SCREENSHOT_SCALE` | `1.0` | 截图缩放（0.1–1.0） |
 | `WMIS_MAX_IMAGE_SIZE` | `1920x1080` | 截图输出上限 |
@@ -319,6 +322,7 @@ CONTRIBUTING.md / SECURITY.md
 
 | 文档 | 内容 |
 |---|---|
+| [docs/deployment.md](docs/deployment.md) | 完整部署指南：环境、`uv sync`、MttVDD 手动安装/验证/回滚、OpenCode 项目级 MCP 配置、端到端验收清单与故障排查 |
 | [docs/implementation-plan.md](docs/implementation-plan.md) | 目标与验收、架构、模块落点、协议、工具面、借用/同步、里程碑、测试验收与风险 |
 | [docs/feasibility-analysis.md](docs/feasibility-analysis.md) | 调研与可行性分析（历史依据，个人环境信息已脱敏） |
 | [AGENTS.md](AGENTS.md) | 项目硬约束与工程约定（含公开推送约束） |

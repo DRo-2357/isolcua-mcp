@@ -195,6 +195,14 @@ class IsolationSession:
                 duration_ms=float(payload.get("duration_ms") or 0.0),
                 result_summary=f"{payload.get('result_summary') or ''} stages={stages}".strip(),
             )
+        elif kind == "vdd_attach":
+            self.record_action(
+                "VirtualDesktop:attach",
+                f"session_id={payload.get('session_id')!r}, window_id={payload.get('window_id')!r}, hwnd={payload.get('hwnd')!r}",
+                ok=True,
+                duration_ms=float(payload.get("duration_ms") or 0.0),
+                result_summary=f"{payload.get('result_summary') or ''} stages={payload.get('stages') or {}}",
+            )
         elif kind == "vdd_auto_approve":
             ok = bool(payload.get("ok"))
             self.record_action(

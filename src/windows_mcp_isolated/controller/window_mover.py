@@ -114,21 +114,33 @@ def _rect_close(live: Any, expected: dict[str, Any], tolerance: int = 2) -> bool
         return False
 
 
-def _wait_for_restore(hwnd: int, monitor_device: str, rect: dict[str, Any], timeout_s: float = 0.8) -> bool:
+def _wait_for_restore(
+    hwnd: int,
+    monitor_device: str,
+    rect: dict[str, Any],
+    timeout_s: float = 0.8,
+    *,
+    expect_iconic: bool = False,
+) -> bool:
     """Wait until the window is back on its original monitor AND at its original rect.
 
-    Verifying the rect matters for per-monitor-DPI apps (e.g. Edge): after a DPI change
-    the app may apply its own WM_DPICHANGED size, so the first placement can land on the
-    right monitor with a scaled rect; callers then retry with an explicit SetWindowPos.
+    For windows that were originally minimized only the monitor + minimized state are
+    verified (their iconic rect is synthetic).  Verifying the rect matters for
+    per-monitor-DPI apps (e.g. Edge): the app may apply its own WM_DPICHANGED size, so
+    callers retry with an explicit SetWindowPos.
     """
     deadline = time.monotonic() + timeout_s
     while True:
         try:
             monitor = api.monitor_from_window(hwnd)
             on_monitor = (not monitor_device) or (monitor is not None and str(monitor.get("device", "")) == monitor_device)
-            live = api.get_window_rect(hwnd)
-            if on_monitor and (_rect_close(live, rect) or not rect):
-                return True
+            if expect_iconic:
+                if on_monitor and api.is_iconic(hwnd):
+                    return True
+            else:
+                live = api.get_window_rect(hwnd)
+                if on_monitor and (_rect_close(live, rect) or not rect):
+                    return True
         except Exception:
             pass
         if time.monotonic() >= deadline:
@@ -142,15 +154,21 @@ def move_window_to_display(
     *,
     margin: int = 0,
     timeout_s: float = 0.8,
+    restore_minimized: bool = False,
 ) -> dict[str, Any]:
     """Move ``hwnd`` onto the validated virtual display without activating it.
 
-    Returns ``{"ok": True, "saved": ..., "target_placement": ..., "result_rect": ...}``.
+    With ``restore_minimized=True`` a minimized or hidden window is restored directly
+    onto the virtual display (its saved placement keeps the original minimized/hidden
+    state so release/revoke restores it unchanged).  Returns
+    ``{"ok": True, "saved": ..., "target_placement": ..., "result_rect": ...}``.
     Raises :class:`WindowMoveError` on failure after restoring the original placement.
     """
     if not hwnd or not api.is_window(hwnd):
         raise WindowMoveError("Window no longer exists.", reason="window_lost")
-    if api.is_iconic(hwnd):
+    iconic = bool(api.is_iconic(hwnd))
+    hidden = (not bool(api.is_window_visible(hwnd))) if restore_minimized else False
+    if iconic and not restore_minimized:
         raise WindowMoveError("Minimized windows have no renderable surface and are not moved.", reason="window_minimized")
     if not display or not display.get("safe") or not display.get("rect"):
         raise WindowMoveError("No safe virtual display is available.", reason="virtual_display_unavailable")
@@ -168,6 +186,9 @@ def move_window_to_display(
 
     original_placement = dict(saved["placement"])
     original_rect = dict(saved.get("rect") or {})
+    saved_normal = dict(original_placement.get("rcNormalPosition") or {})
+    if (iconic or hidden) and int(saved_normal.get("width", 0)) > 40 and int(saved_normal.get("height", 0)) > 40:
+        original_rect = saved_normal
     orig_w = max(1, int(original_rect.get("width", 0)))
     orig_h = max(1, int(original_rect.get("height", 0)))
 
@@ -178,6 +199,10 @@ def move_window_to_display(
         "ptMaxPosition": dict(original_placement.get("ptMaxPosition") or {"x": -1, "y": -1}),
     }
     was_maximized = bool(saved.get("zoomed")) or target_placement["showCmd"] == SW_SHOWMAXIMIZED
+    if (iconic or hidden) and restore_minimized:
+        # Restore directly onto the virtual display; do not keep minimized/hidden state here.
+        was_maximized = False
+        target_placement["showCmd"] = SW_SHOWNORMAL
     if was_maximized:
         # Keep the window maximized, but make it maximize on the virtual display.
         target_placement["showCmd"] = SW_SHOWMAXIMIZED
@@ -302,8 +327,9 @@ def restore_window(hwnd: int, saved: dict[str, Any], *, timeout_s: float = 0.8) 
         ok = api.set_window_placement(hwnd, saved_placement)
         monitor_device = str(saved.get("monitor_device", ""))
         original_rect = dict(saved.get("rect") or {})
-        restored = bool(ok) and _wait_for_restore(hwnd, monitor_device, original_rect, timeout_s=timeout_s)
-        if not restored and original_rect:
+        was_iconic = bool(saved.get("iconic"))
+        restored = bool(ok) and _wait_for_restore(hwnd, monitor_device, original_rect, timeout_s=timeout_s, expect_iconic=was_iconic)
+        if not restored and original_rect and not was_iconic:
             # Fallback: direct SetWindowPos to the original rect, then re-apply placement.
             api.set_window_pos(
                 hwnd,

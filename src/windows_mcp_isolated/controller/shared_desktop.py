@@ -136,10 +136,11 @@ SHARED_INPUT_NOTE = (
 )
 
 FULL_DISPLAY_INPUT_NOTE = (
-    "Shared virtual-display mode (Route 3): the whole virtual display is captured and "
-    "observed read-only; input is posted only to allowed windows of the approved app(s) "
-    "on that virtual display (never to other processes' windows or the physical desktop). "
-    "No activation of user windows, no physical input, no system clipboard."
+    "Virtual desktop mode (Route 3): the whole virtual display is captured and observed; "
+    "after the user approves virtual desktop permission it is the authorized AI workspace: "
+    "all non-shell windows on that virtual display (any process) may receive posted input, "
+    "never the physical desktop. No physical input, no system clipboard, no UIA writes, "
+    "and user foreground focus on the physical desktop is not stolen."
 )
 
 SHELL_WINDOW_CLASSES = {
@@ -178,8 +179,8 @@ SHARED_DESKTOP_LIMITATIONS = [
 
 SHARED_VDD_LIMITATIONS = [
     "requires the user-installed signed MttVDD virtual-display driver",
-    "full virtual-display sharing: the approved window and same-app windows moved or opened on the virtual display are restored/left there on release/revoke; only the virtual display is captured (the physical primary screen is never shared)",
-    "windows of other processes on the virtual display are neither captured for input routing nor clicked; posted input into IME candidate windows is not supported (candidates are visible in the full-screen frame)",
+    "full virtual-desktop permission: the whole virtual display is the authorized workspace - all non-shell windows on it (any process) may be observed and receive posted input; migrated windows are restored on release/revoke; only the virtual display is captured (the physical primary screen is never shared)",
+    "posted input into IME candidate windows is not supported (candidates are visible in the full-screen frame); physical input, system clipboard and UIA writes are never used",
     "not isolated: AI shares the user's real session, account, files and notifications",
 ]
 

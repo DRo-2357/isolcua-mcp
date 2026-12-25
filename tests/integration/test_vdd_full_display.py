@@ -348,8 +348,9 @@ def test_real_edge_full_display_popup_foreign_window_and_restore(tmp_path: Path)
         assert "上海海事大学" in title, title
         assert not api.is_window(popup_hwnd)
 
-        # A window from another process placed on the shared virtual display must never be
-        # clicked; the click fails explicitly and the session yields with a clear reason.
+        # Whole-virtual-desktop permission: a window from another process placed on the
+        # virtual display is allowed (part of the authorized workspace), does not yield,
+        # and receives posted input just like any other window on the VDD.
         fixture_hwnd_file = tmp_path / "fixture-hwnd.txt"
         fixture_proc = _launch_fixture(tmp_path, fixture_hwnd_file)
         fixture_hwnd = int(fixture_hwnd_file.read_text(encoding="utf-8").strip())
@@ -360,29 +361,27 @@ def test_real_edge_full_display_popup_foreign_window_and_restore(tmp_path: Path)
         assert _window_on_display(fixture_hwnd, display_rect)
         label_hwnd = int(_user32.GetDlgItem(wintypes.HWND(fixture_hwnd), 100))
         button_hwnd = int(_user32.GetDlgItem(wintypes.HWND(fixture_hwnd), 102))
-        label_before = api.get_control_text(label_hwnd, timeout_ms=800) or ""
         button_rect = api.get_window_rect(button_hwnd)
         bx = (button_rect.left + button_rect.right) // 2
         by = (button_rect.top + button_rect.bottom) // 2
         reasons = manager._evaluate(session_obj(manager, share_id))
-        assert "foreign_window_on_display" in reasons
-        # The input router itself refuses to send posted messages to another process's
-        # window, even if the yield state check is bypassed.
-        with pytest.raises(WMISError) as hit_exc:
-            manager._target_at(session_obj(manager, share_id), bx, by)
-        assert hit_exc.value.code == UNSUPPORTED_INTERACTION
-        assert "another process" in str(hit_exc.value)
-        with pytest.raises(WMISError) as excinfo:
-            manager.click(share_id, bx, by)
-        assert excinfo.value.code in {UNSUPPORTED_INTERACTION, "WINDOW_YIELDED"}
-        time.sleep(0.3)
-        label_after = api.get_control_text(label_hwnd, timeout_ms=800) or ""
-        assert label_after == label_before and "Button clicked" not in label_after
+        assert "foreign_window_on_display" not in reasons and reasons == []
+        allowed = manager._allowed_display_windows(session_obj(manager, share_id))
+        assert any(w["hwnd"] == fixture_hwnd for w in allowed)
+        assert manager._target_at(session_obj(manager, share_id), bx, by) in {button_hwnd, fixture_hwnd}
+        clicked_fixture = manager.click(share_id, bx, by)
+        assert clicked_fixture["ok"] is True and not clicked_fixture["yielded_after"], clicked_fixture
+        deadline = time.monotonic() + 3.0
+        label_after = ""
+        while time.monotonic() < deadline:
+            label_after = api.get_control_text(label_hwnd, timeout_ms=800) or ""
+            if "Button clicked" in label_after:
+                break
+            time.sleep(0.08)
+        assert "Button clicked" in label_after, label_after
         restore_window(fixture_hwnd, fixture_saved)
         fixture_saved = None
         time.sleep(0.3)
-        label_after_restore = api.get_control_text(label_hwnd, timeout_ms=800) or ""
-        assert "Button clicked" not in label_after_restore
 
         released = manager.release_session(share_id)
         share_id = None

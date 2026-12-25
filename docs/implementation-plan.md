@@ -1127,3 +1127,16 @@ controller
 - `README.md`：更新 18 个工具、Route 2/Route 3 分层说明、工具列表新增 `VirtualDesktop`、快速开始加入部署文档链接、配置表新增 `WMIS_VDD_LIFECYCLE` 并修正 `WMIS_VDD_MODE` 描述、文档索引加入 `docs/deployment.md`；路线 3 章节改写为 `VirtualDesktop` 权限模型 + 按需挂载 + 多窗口还原。
 - `AGENTS.md`：同步路径分层（路线 2 窗口级 `ShareWindow` / 路线 3 `VirtualDesktop` 虚拟桌面权限与 `attach_window` 逐窗迁移审批）、当前状态（18 工具、异步审批审计、VDD 按需挂载生命周期、监控源选择器/错误条）、文档索引新增 `docs/deployment.md`。
 - 最终验证：`uv run pytest -q` 全绿（159 项，含真实 `test_vdd_full_display.py` 与 `test_vdd_lifecycle.py`）、`uv build` 通过、`git grep` 脱敏检查通过；真实冒烟 `doctor --vdd-attach-probe` 与 `.runtime/smoke_lifecycle.py`（监控启动挂载/停止移除/进程崩溃看门狗移除/物理屏保持）通过；`.plan/` 交接计划已清理。
+
+### 23. 规范放宽：虚拟桌面权限覆盖整个虚拟桌面（方案 2，2026-12-25）
+
+- **用户决定**：AI 可以替用户处理窗口（还原/显示/迁移），尽可能全部放到虚拟桌面以减小对用户物理屏的影响；采用方案 2“VDD 权限覆盖整个虚拟显示器”。同步更新 AGENTS/README/部署文档与测试。
+- **保留的边界**：初始 `VirtualDesktop(action='request', scope=...)` 仍需用户在监控窗口批准（或 10 秒倒计时自动同意，`approved_by` 审计）；只抓 VDD 虚拟显示器绝不抓物理主屏；输入仅 posted 窗口消息（client area，z-order 命中，跳过 `WS_EX_TRANSPARENT` 子窗），不发物理键鼠、不碰系统剪贴板、不做 UIA 写入、不抢物理屏前台焦点；迁移/调整/关闭窗口的原位置与状态记录 `.runtime/vdd-journal.json`，释放/收回/退出/崩溃恢复逐窗还原；不静默回退。
+- **放宽内容**：
+  1. `VirtualDesktop(action='attach_window')` 免二次确认即时生效（任意进程/窗口，不区分 PID/baseline），返回 `approved/attached/session/duration_ms/stages`，记录 `VirtualDesktop:attach` action 与 `controller.log`；`detach_window` 仍可单独迁回。`request_virtual_desktop` 在已有会话时带 `window_id` 也直接即时迁入。
+  2. `window_mover.move_window_to_display(..., restore_minimized=True)` 支持最小化/隐藏窗口：保存原 `WINDOWPLACEMENT`（保留原最小化/隐藏状态），直接 `SetWindowPlacement` 还原并移动到 VDD 目标位置，失败回滚原 placement；`restore_window` 对原最小化窗口按“回到原显示器 + 恢复最小化状态”校验。
+  3. 虚拟桌面内所有非 shell 窗口（含其他进程已有/新窗口）自动 allowed：`_is_window_allowed` 对非 shell 返回 True，`_allowed_display_windows` 动态登记 `added_by="virtual_desktop"`，`_foreign_display_windows` 返回空、不再产生 `foreign_window_on_display` 让位；`_target_at` 不再拒绝其他进程窗口，可按 z-order 向其发送 posted 输入；桌面/任务栏空白仍返回 `UNSUPPORTED_INTERACTION`。
+  4. 迁入窗口被用户/系统最小化或隐藏时，`_evaluate` 在 `_op_lock` 内通过 `move_window_to_display(..., restore_minimized=True)` 自动重新显示到 VDD（不覆盖 journal 里的原位置）；AI 通过 `minimize_window` 主动最小化的窗口在记录中标记 `ai_minimized`，不被自动恢复，直到 `restore_window`/`maximize_window`/`close_window`。
+  5. 新增 `VirtualDesktop` 窗口操作动作：`minimize_window` / `maximize_window` / `restore_window` / `close_window`（`window_mover` 之外由 `VirtualDesktopManager.window_action` 通过 posted `WM_SYSCOMMAND` `SC_MINIMIZE/SC_MAXIMIZE/SC_RESTORE` 或 `WM_CLOSE` 实现；仅 `scope='interact'` 且窗口位于 VDD/会话允许集合内；`close_window` 后若窗口已销毁则从 moved_windows/journal 清理，不再阻塞释放还原；`_restore_session_windows` 将 `window_lost` 视为无需还原）。
+- **代码改动**：`controller/virtual_desktop_manager.py`、`controller/window_mover.py`、`tools/virtual_desktop.py`、`preview/server.py`（`attach_vdd_window` 走即时 attach）、`controller/session.py`（`VirtualDesktop:attach` action）、`controller/shared_desktop.py`（`FULL_DISPLAY_INPUT_NOTE`/`SHARED_VDD_LIMITATIONS` 新语义）、`monitor/app.py`/`server.py` 文案；`AGENTS.md`、`README.md`、`docs/deployment.md` 同步。
+- **测试**：`tests/unit/test_virtual_desktop_manager.py` 更新为即时 attach、观察 scope 不可经 attach 升级、其他进程窗口 allowed 并接收 posted 输入、其他进程窗口不让位、迁移最小化窗口 `restore_minimized=True`、自动重新显示/`ai_minimized`/窗口操作/close 清理；`tests/unit/test_virtual_desktop_tools.py` 覆盖 attach_window 即时返回与 4 个窗口操作动作路由；`tests/integration/test_vdd_full_display.py` 更新为另一进程 fixture 窗口在虚拟桌面上被允许且点击按钮生效（“Button clicked”）；真实 Edge 集成测试通过。

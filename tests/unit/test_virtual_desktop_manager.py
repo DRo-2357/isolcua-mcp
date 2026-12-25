@@ -95,6 +95,7 @@ def _setup_manager(tmp_path, monkeypatch: pytest.MonkeyPatch, *, wgc_ok: bool = 
 
     def fake_move(hwnd, disp, **kw):
         moved["value"] = True
+        moved.setdefault("calls", []).append((int(hwnd), dict(kw)))
         if int(hwnd) == 556:
             moved["556"] = True
         return {"ok": True, "saved": saved_state, "target_placement": {}, "result_rect": {}}
@@ -235,43 +236,51 @@ def test_virtual_desktop_without_window_attach_detach_and_release(tmp_path, monk
     assert "Virtual desktop is empty" in shot["text"]
     assert moved["value"] is False
 
-    # Another user window requires a separate migration approval (attach_window).
-    second = manager.request_attach("win-22c", scope="interact", reason="migrate notepad")
-    assert second["status"] == "pending_user_approval"
-    attach_req = second["request"]
-    assert attach_req["kind"] == "attach_window"
-    assert attach_req["session_id"] == "vdd1"
-    assert attach_req["will_move_window"] is True
-    approved2 = _approve_and_wait(manager, attach_req["id"], source="user_click")
-    assert approved2["session"]["session_id"] == "vdd1"
-    assert approved2["session"]["allowed_pids"] == [4243]
-    assert any(item["hwnd"] == 556 and item["added_by"] == "attach_window" for item in approved2["session"]["moved_windows"])
+    # Whole-virtual-desktop permission: attach_window is immediate (no second confirmation),
+    # works for any process/window, and logs/records the migrated window.
+    attached = manager.attach_window("win-22c", scope="interact", reason="migrate notepad")
+    assert attached["status"] == "approved" and attached["attached"] is True
+    assert attached["session_id"] == "vdd1" and attached["hwnd"] == 556
+    assert attached["session"]["allowed_pids"] == [4243]
+    assert any(item["hwnd"] == 556 and item["added_by"] == "attach_window" for item in attached["session"]["moved_windows"])
     assert moved.get("556") is True
+    assert manager.status_snapshot()["pending_request"] is None
     assert len(manager.active_sessions()) == 1
     journal = tmp_path / "vdd-journal.json"
     entries = json.loads(journal.read_text(encoding="utf-8"))
     assert len(entries) == 1 and [w["hwnd"] for w in entries[0]["windows"]] == [556]
 
+    # Attaching the same window again is idempotent.
+    assert manager.attach_window("win-22c", scope="interact")["status"] == "already_allowed"
+
     # detach_window restores only that window and keeps the virtual desktop session.
     detached = manager.detach_window("win-22c")
     assert detached["status"] == "detached"
-    assert detached["session"]["allowed_windows"] == []
-    assert detached["session"]["allowed_pids"] == []
     assert detached["session"]["moved_windows"] == []
+    assert detached["session"]["allowed_pids"] == []
     assert restored_calls["count"] == 1
     assert not journal.exists()
 
-    # Requesting again with a window while a session exists falls back to attach approval.
+    # Requesting with a window while a session exists attaches it immediately.
     reattach = manager.request_virtual_desktop(scope="interact", window_id="win-22c")
-    assert reattach["request"]["kind"] == "attach_window"
-    assert manager.deny_request(reattach["request"]["id"])["status"] == "denied"
-    reattach = manager.request_attach("win-22c", scope="interact", reason="again")
-    approved3 = _approve_and_wait(manager, reattach["request"]["id"], source="user_click")
-    assert any(item["hwnd"] == 556 for item in approved3["session"]["moved_windows"])
+    assert reattach["status"] == "approved" and reattach["attached"] is True
+    assert any(item["hwnd"] == 556 for item in reattach["session"]["moved_windows"])
+    assert manager.status_snapshot()["pending_request"] is None
     released = manager.release_session("vdd1")
     assert released["restored"] is True
     assert restored_calls["count"] == 2
     assert not (tmp_path / "vdd-journal.json").exists()
+
+
+def test_attach_window_cannot_upgrade_observe_scope(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from windows_mcp_isolated.errors import SHARE_READ_ONLY, WMISError
+
+    manager, _, _, _ = _setup_manager(tmp_path, monkeypatch)
+    requested = manager.request_virtual_desktop(scope="observe", reason="observe only")
+    _approve_and_wait(manager, requested["request"]["id"])
+    with pytest.raises(WMISError) as excinfo:
+        manager.attach_window("win-22b", scope="interact")
+    assert excinfo.value.code == SHARE_READ_ONLY
 
 
 def test_observe_scope_is_read_only_and_preflight_errors(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -340,7 +349,7 @@ def test_auto_countdown_virtual_desktop_marks_auto_source(tmp_path, monkeypatch:
     manager.release_all()
 
 
-def test_virtual_desktop_input_hits_popup_and_rejects_foreign_blank_and_owner(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_virtual_desktop_input_hits_any_window_on_display_and_rejects_blank_and_outside(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     from windows_mcp_isolated.errors import UNSUPPORTED_INTERACTION, WMISError
 
     manager, _, _, _ = _setup_manager(tmp_path, monkeypatch)
@@ -365,35 +374,25 @@ def test_virtual_desktop_input_hits_popup_and_rejects_foreign_blank_and_owner(tm
     monkeypatch.setattr(vdm.api, "get_client_rect", lambda hwnd: _Rect(0, 0, windows["rects"][hwnd].width(), windows["rects"][hwnd].height()))
     monkeypatch.setattr(vdm.api, "client_to_screen", lambda hwnd, x, y: (windows["rects"][hwnd].left + x, windows["rects"][hwnd].top + y))
     monkeypatch.setattr(vdm.api, "enum_child_windows", lambda hwnd: [])
-    # Z-order hit: the popup owned by the approved PID receives the click.
+    # Whole-virtual-desktop permission: z-order topmost window receives the click, even another process.
     target = manager._target_at(session, display_left + 180, 130)
     assert target == 6000
-    # A window of another process covering the point rejects the click explicitly.
     windows["order"] = [7000, 6000, 555]
-    with pytest.raises(WMISError) as excinfo:
-        manager._target_at(session, display_left + 180, 130)
-    assert excinfo.value.code == UNSUPPORTED_INTERACTION
-    assert "another process" in str(excinfo.value)
-    # Points outside the shared virtual display are rejected.
-    with pytest.raises(WMISError) as excinfo:
-        manager._target_at(session, 100, 100)
-    assert excinfo.value.code == UNSUPPORTED_INTERACTION
-    assert "outside" in str(excinfo.value)
-    # Blank area (no allowed window under the point) is rejected.
+    assert manager._target_at(session, display_left + 180, 130) == 7000
+    # Shell/blank area is still not clickable.
     windows["order"] = []
     with pytest.raises(WMISError) as excinfo:
         manager._target_at(session, display_left + 1800, 900)
     assert excinfo.value.code == UNSUPPORTED_INTERACTION
     assert "No allowed window" in str(excinfo.value)
-    # Owner chain from an allowed PID is allowed even when the popup process differs.
-    windows["order"] = [7000, 555]
-    windows["owners"] = {7000: 555}
-    assert manager._target_at(session, display_left + 180, 130) == 7000
+    # Points outside the shared virtual display are rejected.
+    with pytest.raises(WMISError) as excinfo:
+        manager._target_at(session, 100, 100)
+    assert excinfo.value.code == UNSUPPORTED_INTERACTION
+    assert "outside" in str(excinfo.value)
 
 
-def test_virtual_desktop_click_does_not_post_to_foreign_window(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from windows_mcp_isolated.errors import UNSUPPORTED_INTERACTION, WMISError
-
+def test_virtual_desktop_click_posts_to_other_process_window_on_display(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     manager, _, _, _ = _setup_manager(tmp_path, monkeypatch)
     requested = manager.request_virtual_desktop(scope="interact", window_id="win-22b")
     approved = _approve_and_wait(manager, requested["request"]["id"])
@@ -407,12 +406,16 @@ def test_virtual_desktop_click_does_not_post_to_foreign_window(tmp_path, monkeyp
     monkeypatch.setattr(vdm.api, "is_iconic", lambda hwnd: False)
     monkeypatch.setattr(vdm.api, "get_window_pid", lambda hwnd: 9999 if hwnd == 7000 else 4242)
     monkeypatch.setattr(vdm.api, "get_window_rect", lambda hwnd: foreign_rect if hwnd == 7000 else main_rect)
+    monkeypatch.setattr(vdm.api, "get_client_rect", lambda hwnd: _Rect(0, 0, (foreign_rect if hwnd == 7000 else main_rect).width(), (foreign_rect if hwnd == 7000 else main_rect).height()))
+    monkeypatch.setattr(vdm.api, "client_to_screen", lambda hwnd, x, y: (2000 + x, 100 + y) if hwnd == 7000 else (1920 + x, y))
+    monkeypatch.setattr(vdm.api, "screen_to_client", lambda hwnd, x, y: (10, 10))
+    monkeypatch.setattr(vdm.api, "enum_child_windows", lambda hwnd: [])
     monkeypatch.setattr(vdm.api, "post_message", lambda *a: posted.append(a) or True)
     monkeypatch.setattr(manager, "_evaluate", lambda s: [])
-    with pytest.raises(WMISError) as excinfo:
-        manager.click(sid, 2100, 150)
-    assert excinfo.value.code == UNSUPPORTED_INTERACTION
-    assert posted == []
+    result = manager.click(sid, 2100, 150)
+    assert result["ok"] is True
+    assert posted and all(call[0] == 7000 for call in posted)
+    assert any(call[1] == vdm.api.WM_LBUTTONDOWN for call in posted)
 
 
 def test_virtual_desktop_adopts_new_same_pid_window_and_popup_on_display_does_not_yield(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -458,7 +461,7 @@ def test_virtual_desktop_adopts_new_same_pid_window_and_popup_on_display_does_no
     assert not (tmp_path / "vdd-journal.json").exists()
 
 
-def test_virtual_desktop_foreign_window_yields_without_clicking(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_virtual_desktop_other_process_window_on_display_is_allowed(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     manager, _, _, _ = _setup_manager(tmp_path, monkeypatch)
     requested = manager.request_virtual_desktop(scope="interact", window_id="win-22b")
     approved = _approve_and_wait(manager, requested["request"]["id"])
@@ -474,8 +477,12 @@ def test_virtual_desktop_foreign_window_yields_without_clicking(tmp_path, monkey
     monkeypatch.setattr(vdm.api, "get_window_text", lambda hwnd: "Foreign" if hwnd == 7000 else "Shared Test")
     monkeypatch.setattr(vdm.api, "get_window_rect", lambda hwnd: foreign_rect if hwnd == 7000 else main_rect)
     reasons = manager._evaluate(session)
-    assert "foreign_window_on_display" in reasons
-    assert session.state == "yielded"
+    assert reasons == []
+    assert session.state == "active"
+    allowed = manager._allowed_display_windows(session)
+    assert any(w["hwnd"] == 7000 and w["pid"] == 9999 for w in allowed)
+    meta = session.allowed_windows[7000]
+    assert meta["added_by"] == "virtual_desktop" and meta["moved"] is False
 
 
 def test_virtual_desktop_wgc_closed_restarts_or_fails_without_physical_capture(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -561,18 +568,76 @@ def test_virtual_desktop_multi_window_journal_reconcile(tmp_path, monkeypatch: p
     assert windows[656]["phase"] == "restore_failed" and windows[656]["restore_failure"] == "verify_failed"
 
 
-def test_virtual_desktop_hidden_migrated_window_returns_not_renderable(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from windows_mcp_isolated.errors import WINDOW_NOT_RENDERABLE, WMISError
-
-    manager, _, _, _ = _setup_manager(tmp_path, monkeypatch)
+def test_virtual_desktop_minimized_window_attach_restore_and_window_actions(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, moved, restored_calls, _ = _setup_manager(tmp_path, monkeypatch)
+    state = {"iconic": True}
+    monkeypatch.setattr(vdm.api, "is_iconic", lambda hwnd: state["iconic"])
+    # Attaching a minimized window restores it directly onto the VDD (restore_minimized=True).
     requested = manager.request_virtual_desktop(scope="interact", window_id="win-22b")
     approved = _approve_and_wait(manager, requested["request"]["id"])
     session = manager._get_session(approved["session"]["session_id"])
-    # migrated record has placed_rect 1920,0..3840,1080; mark window iconic
-    monkeypatch.setattr(vdm.api, "is_iconic", lambda hwnd: True)
-    with pytest.raises(WMISError) as excinfo:
-        manager._target_at(session, 2500, 400)
-    assert excinfo.value.code == WINDOW_NOT_RENDERABLE
+    assert any(kw.get("restore_minimized") is True for _, kw in moved["calls"])
+    assert session.moved_windows
+    state["iconic"] = False
+
+    restore_calls: list[tuple] = []
+    orig_move = vdm.move_window_to_display
+
+    def tracking_move(hwnd, disp, **kw):
+        restore_calls.append((int(hwnd), dict(kw)))
+        state["iconic"] = False
+        return {"ok": True, "saved": {"hwnd": hwnd}, "target_placement": {}, "result_rect": {}}
+
+    monkeypatch.setattr(vdm, "move_window_to_display", tracking_move)
+    posted: list[tuple] = []
+
+    def fake_post(hwnd, msg, wparam=0, lparam=0):
+        posted.append((int(hwnd), int(msg), int(wparam)))
+        if msg == vdm.api.WM_SYSCOMMAND and wparam == 0xF020:
+            state["iconic"] = True
+        if msg == vdm.api.WM_SYSCOMMAND and wparam in {0xF120, 0xF030}:
+            state["iconic"] = False
+        return True
+
+    monkeypatch.setattr(vdm.api, "post_message", fake_post)
+    # A migrated window minimized outside AI control is automatically re-shown on the VDD.
+    state["iconic"] = True
+    reasons = manager._evaluate(session)
+    assert reasons == []
+    assert restore_calls and restore_calls[-1][1].get("restore_minimized") is True
+    assert state["iconic"] is False
+
+    # AI minimize_window keeps the window minimized (not auto-restored), restore_window brings it back.
+    result = manager.window_action("vdd1", "minimize_window", "win-22b")
+    assert result["ok"] is True and state["iconic"] is True
+    assert session.moved_windows[0].get("ai_minimized") is True
+    count_before = len(restore_calls)
+    manager._evaluate(session)
+    assert len(restore_calls) == count_before  # AI-intentional minimize is respected
+    restored = manager.window_action("vdd1", "restore_window", "win-22b")
+    assert restored["ok"] is True and state["iconic"] is False
+    assert not session.moved_windows[0].get("ai_minimized")
+    maximized = manager.window_action("vdd1", "maximize_window", "win-22b")
+    assert maximized["ok"] is True
+    assert any(msg == vdm.api.WM_SYSCOMMAND and wparam == 0xF030 for _, msg, wparam in posted)
+
+    # close_window: if the window closes, its journal/record entry is dropped cleanly.
+    alive = {"value": True}
+    monkeypatch.setattr(vdm.api, "is_window", lambda hwnd: alive["value"] if int(hwnd) == 555 else True)
+
+    def closing_post(hwnd, msg, wparam=0, lparam=0):
+        posted.append((int(hwnd), int(msg), int(wparam)))
+        if msg == 0x0010:  # WM_CLOSE
+            alive["value"] = False
+        return True
+
+    monkeypatch.setattr(vdm.api, "post_message", closing_post)
+    closed = manager.window_action("vdd1", "close_window", "win-22b")
+    assert closed["ok"] is True
+    assert session.moved_windows == []
+    assert not (tmp_path / "vdd-journal.json").exists()
+    released = manager.release_session("vdd1")
+    assert released["restored"] is True
 
 
 def test_parse_vdd_target_helper() -> None:

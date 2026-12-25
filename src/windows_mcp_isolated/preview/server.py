@@ -265,7 +265,7 @@ class PreviewServer:
                 )
             ),
             "attach_vdd_window": _share_action(
-                lambda: self.session.virtual_desktop.request_attach(
+                lambda: self.session.virtual_desktop.attach_window(
                     str(payload.get("window_id") or ""),
                     scope=str(payload.get("scope") or "observe"),
                     reason=str(payload.get("reason") or ""),

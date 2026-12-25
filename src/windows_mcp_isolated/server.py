@@ -54,11 +54,14 @@ INSTRUCTIONS = dedent(
     - Route 3 (virtual desktop, VDD): request permission for the WHOLE virtual display with
       VirtualDesktop(action='request', scope='observe'|'interact', window_id optional). The
       virtual display exists only while the IsolCUA monitor runs; the request surfaces the monitor
-      and attaches the display. Use VirtualDesktop(action='attach_window', window_id=...) for a
-      separate user migration approval of another existing window, and VirtualDesktop(action='release')
-      to give it up (all migrated windows are restored). After approval use target='vdd' with
-      Screenshot/Snapshot/Click/Type/Scroll/Move; input goes only to allowed windows/popups of the
-      approved app(s) on that display, and other processes' windows are never clicked (AI yields).
+      and attaches the display. After the initial approval, the entire virtual desktop is the
+      authorized AI workspace: all non-shell windows on it (any process) may be observed and
+      receive posted input. VirtualDesktop(action='attach_window', window_id=...) immediately
+      migrates any user window (including minimized/hidden windows restored onto the VDD) with no
+      second confirmation; minimize_window/maximize_window/restore_window/close_window operate on
+      VDD windows. VirtualDesktop(action='release') gives the desktop up and restores every
+      migrated window. After approval use target='vdd' with Screenshot/Snapshot/Click/Type/Scroll/Move;
+      input is posted only to windows on the virtual display (never to the physical desktop).
       The physical primary screen is never captured. Shared sources are shown read-only in the
       single main monitor window (source selector) with the same AI pointer overlay and 30/10/5 FPS,
       1080p/720p/480p presets.

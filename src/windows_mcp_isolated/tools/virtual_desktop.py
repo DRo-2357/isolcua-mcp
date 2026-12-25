@@ -23,20 +23,27 @@ def register(mcp: Any) -> None:
         name="VirtualDesktop",
         description=(
             "Route 3 (VDD) virtual-desktop permission. Unlike ShareWindow (Route 2, window-level PrintWindow sharing), "
-            "this requests permission to use the whole virtual display: the signed MttVDD virtual monitor is captured "
-            "full-screen with WGC (including same-app popups/menus/dialogs on that display); the physical primary "
-            "screen is never captured. Input is posted only to allowed windows of approved app(s) on that virtual "
-            "display (approved window + same-PID windows + owner/owned chains), routed by z-order; other processes' "
-            "windows are never clicked and make AI yield (foreign_window_on_display). Same-app windows newly opened on "
-            "the physical desktop are auto-migrated to the virtual desktop; windows are restored on release/revoke. "
+            "this requests permission to use the WHOLE virtual display as the AI workspace: the signed MttVDD virtual "
+            "monitor is captured full-screen with WGC; the physical primary screen is never captured. After the user "
+            "approves virtual-desktop permission (scope='observe' or 'interact'), all non-shell windows on that virtual "
+            "display (any process) are part of the authorized workspace and may be observed and receive posted input "
+            "(z-order routed, client area only); physical input, system clipboard and UIA writes are never used and "
+            "user foreground focus on the physical desktop is not stolen. AI may migrate any user window onto the "
+            "virtual desktop immediately (attach_window requires no second confirmation), including minimized/hidden "
+            "windows, which are restored directly onto the virtual display while their original placement is recorded "
+            "in the journal and restored on release/revoke. Migrated windows that are minimized/hidden are re-shown on "
+            "the virtual display automatically unless AI explicitly minimized them via minimize_window. Same-app windows "
+            "newly opened on the physical desktop are auto-migrated to the virtual desktop. "
             "The display only exists while the IsolCUA monitor is running (WMIS_VDD_LIFECYCLE=monitor); a request "
             "surfaces the monitor window and attaches the virtual display. "
             "Actions: request (ask the user for virtual-desktop permission; scope='observe' default or 'interact' for "
             "posted input; reason optional; window_id optional to also migrate that window, otherwise an empty virtual "
             "desktop is shared; approved automatically after the consent countdown unless the USER denies), "
-            "attach_window (ask the user to approve migrating an existing window onto the already authorized virtual "
-            "desktop; separate migration confirmation, never auto-allowed silently), "
+            "attach_window (immediately migrate/authorize any user window inside the already approved virtual "
+            "desktop; no second confirmation; minimized/hidden windows are restored onto the VDD), "
             "detach_window (restore one attached window back to its original physical placement), "
+            "minimize_window / maximize_window / restore_window / close_window (window-level operations on a window on "
+            "the virtual desktop via posted WM_SYSCOMMAND / WM_CLOSE; requires window_id), "
             "list (window candidates + status; read-only), status (pending request, approval audit, active virtual "
             "desktop sessions with display/allowed windows/moved windows/limitations), release (AI gives up the "
             "virtual desktop and restores every migrated window). "
@@ -52,7 +59,18 @@ def register(mcp: Any) -> None:
         ),
     )
     def virtual_desktop_tool(
-        action: Literal["request", "attach_window", "detach_window", "list", "status", "release"],
+        action: Literal[
+            "request",
+            "attach_window",
+            "detach_window",
+            "minimize_window",
+            "maximize_window",
+            "restore_window",
+            "close_window",
+            "list",
+            "status",
+            "release",
+        ],
         scope: Literal["observe", "interact"] = "observe",
         reason: str | None = None,
         window_id: str | None = None,
@@ -84,7 +102,11 @@ def register(mcp: Any) -> None:
                 if action == "attach_window":
                     if not window_id:
                         raise ValueError("window_id is required for VirtualDesktop(action='attach_window')")
-                    return manager.request_attach(window_id, scope=scope, reason=reason or "")
+                    return manager.attach_window(window_id, scope=scope, reason=reason or "")
+                if action in {"minimize_window", "maximize_window", "restore_window", "close_window"}:
+                    if not window_id:
+                        raise ValueError(f"window_id is required for VirtualDesktop(action={action!r})")
+                    return manager.window_action(session_id or None, action, window_id)
                 if action == "detach_window":
                     if not window_id:
                         raise ValueError("window_id is required for VirtualDesktop(action='detach_window')")

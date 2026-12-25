@@ -1,13 +1,17 @@
 """Virtual desktop (Route 3, VDD) permission manager.
 
 Route 3 is a *virtual desktop* permission, not a window share: after the user
-approves, AI observes/operates the whole non-primary virtual display through
-whole-screen WGC capture and z-order routed posted input restricted to allowed
-windows.  An optional window may be migrated onto the display at request time;
-additional user windows require a separate ``attach_window`` approval.  Same-app
-windows newly opened on the physical desktop are auto-migrated; other processes'
-windows on the virtual display make AI yield and are never clicked.  Release /
-revoke / crash recovery restore every migrated window and clear the journal.
+approves the initial permission, the whole non-primary virtual display is the
+authorized AI workspace.  It is captured full-screen with WGC; all non-shell
+windows on that display (any process) may be observed and receive z-order routed
+posted input (client area only, never physical input/clipboard/UIA writes).
+An optional window may be migrated at request time; ``attach_window`` then
+migrates/authorizes any user window immediately (no second confirmation),
+including minimized/hidden windows restored directly onto the virtual display.
+AI may also minimize/maximize/restore/close windows on the virtual desktop via
+posted WM_SYSCOMMAND/WM_CLOSE.  Same-PID windows newly opened on the physical
+desktop are auto-migrated; release/revoke/crash recovery restore every migrated
+window and clear the journal.
 """
 
 from __future__ import annotations
@@ -388,7 +392,7 @@ class VirtualDesktopManager:
             existing = next(iter(self._sessions.values()), None)
         if existing is not None:
             if window_id:
-                return self._request_attach(window_id, scope=scope, reason=reason)
+                return self.attach_window(window_id, scope=scope, reason=reason)
             return {"status": "already_active", "session": existing.public()}
         probe, display, monitor_index = self._preflight_display()
         cand = self._candidate(window_id) if window_id else None
@@ -441,75 +445,88 @@ class VirtualDesktopManager:
             ),
         }
 
-    def _request_attach(self, window_id: str, *, scope: str = "observe", reason: str = "") -> dict[str, Any]:
+    def attach_window(self, window_id: str, *, scope: str = "observe", reason: str = "") -> dict[str, Any]:
+        """Immediately migrate/authorize a user window inside the already approved VDD session.
+
+        Whole-virtual-desktop permission means no per-window confirmation is needed after
+        the initial VirtualDesktop approval: any window (any PID) can be migrated now.
+        Minimized/hidden windows are restored directly onto the virtual display; the
+        original minimized/hidden placement is kept in the journal for restore on release.
+        """
         scope = (scope or "observe").strip().lower()
         if scope not in {"observe", "interact"}:
             raise ValueError("scope must be 'observe' or 'interact'")
-        with self._lock:
-            session = next(iter(self._sessions.values()), None)
+        with self._op_lock:
+            with self._lock:
+                session = next(iter(self._sessions.values()), None)
             if session is None:
                 raise WMISError(
                     WINDOW_NOT_SHARED,
                     "No active virtual desktop session; request virtual desktop permission first.",
                     hint="Call VirtualDesktop(action='request', scope=...) and wait for approval.",
                 )
-            session_id = session.session_id
-        cand = self._candidate(window_id)
-        with self._lock:
-            if int(cand["hwnd"]) in session.allowed_windows or any(
-                int(item.get("hwnd", 0) or 0) == int(cand["hwnd"]) for item in session.moved_windows
-            ):
+            if scope == "interact" and session.scope != "interact":
+                raise WMISError(
+                    SHARE_READ_ONLY,
+                    "This virtual desktop was authorized for observation only; attaching does not upgrade the scope.",
+                    hint="Ask the user to approve VirtualDesktop(action='request', scope='interact').",
+                )
+            cand = self._candidate(window_id)
+            hwnd = int(cand["hwnd"])
+            if hwnd in session.allowed_windows or any(int(item.get("hwnd", 0) or 0) == hwnd for item in session.moved_windows):
                 return {"status": "already_allowed", "session": session.public()}
-            probe, display, monitor_index = self._preflight_display()
-            countdown = max(0.0, float(self.settings.shared_consent_countdown_seconds))
-            self._request_counter += 1
-            now_mono = time.monotonic()
-            now_wall = time.time()
-            request: dict[str, Any] = {
-                "id": self._request_counter,
-                "kind": "attach_window",
-                "session_id": session_id,
-                "scope": scope,
-                "window_id": cand["window_id"],
-                "hwnd": int(cand["hwnd"]),
-                "pid": int(cand["pid"]),
-                "exe": cand["exe"],
-                "title": cand["title"],
-                "class_name": cand["class_name"],
-                "route": ROUTE_SHARED_VDD,
-                "route_name": _route_name(ROUTE_SHARED_VDD),
-                "share_mode": "virtual-display",
-                "display_device": str(display.get("device", "")),
-                "display_rect": dict(display.get("rect") or {}),
-                "monitor_index": int(monitor_index),
-                "will_move_window": True,
-                "will_share_full_display": True,
-                "limitations": list(SHARED_VDD_LIMITATIONS),
-                "fallback_reason": "",
-                "reason": str(reason or ""),
-                "created_at": now_wall,
-                "expires_mono": now_mono + countdown,
-                "expires_at": now_wall + countdown,
+            stages: dict[str, float] = {}
+            t0 = time.perf_counter()
+            self._attach_window_to_session(
+                session,
+                {
+                    "hwnd": hwnd,
+                    "window_id": cand["window_id"],
+                    "pid": int(cand["pid"]),
+                    "class_name": str(cand.get("class_name") or ""),
+                    "title": str(cand.get("title") or ""),
+                    "scope": session.scope,
+                },
+                added_by="attach_window",
+                stages=stages,
+            )
+            with self._lock:
+                session.labels.clear()
+                session.state = "active"
+                session.state_reason = ""
+                public = session.public()
+            duration_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            logger.info(
+                "VirtualDesktop:attach session=%s window_id=%s hwnd=%s pid=%s duration_ms=%.1f stages=%s",
+                session.session_id,
+                window_id,
+                hwnd,
+                cand["pid"],
+                duration_ms,
+                stages,
+            )
+            self._emit_event(
+                "vdd_attach",
+                {
+                    "session_id": session.session_id,
+                    "window_id": window_id,
+                    "hwnd": hwnd,
+                    "pid": int(cand["pid"]),
+                    "duration_ms": duration_ms,
+                    "stages": stages,
+                    "result_summary": f"window {window_id} migrated into virtual desktop {session.session_id}",
+                },
+            )
+            return {
+                "status": "approved",
+                "attached": True,
+                "session_id": session.session_id,
+                "session": public,
+                "window_id": window_id,
+                "hwnd": hwnd,
+                "duration_ms": duration_ms,
+                "stages": stages,
             }
-            self._cancel_pending_timer_locked()
-            self._pending = request
-            if countdown > 0:
-                timer = threading.Timer(countdown, self._on_pending_timer, args=(int(request["id"]),))
-                timer.daemon = True
-                self._pending_timer = timer
-                timer.start()
-            public_request = self._public_pending_locked(request)
-        return {
-            "status": "pending_user_approval",
-            "request": public_request,
-            "note": (
-                "Waiting for the user to approve migrating this window into the already authorized virtual desktop; "
-                "its original placement is recorded and restored on release/revoke/detach."
-            ),
-        }
-
-    def request_attach(self, window_id: str, *, scope: str = "observe", reason: str = "") -> dict[str, Any]:
-        return self._request_attach(window_id, scope=scope, reason=reason)
 
     def _cancel_pending_timer_locked(self) -> None:
         timer, self._pending_timer = self._pending_timer, None
@@ -852,8 +869,6 @@ class VirtualDesktopManager:
         pid = int(pending.get("pid") or 0)
         if not api.is_window(hwnd):
             raise WMISError(WINDOW_NOT_FOUND, "The window to migrate no longer exists.")
-        if api.is_iconic(hwnd):
-            raise WMISError(WINDOW_NOT_RENDERABLE, "The window is minimized and cannot be moved to the virtual desktop.")
         if api.is_window_cloaked(hwnd):
             raise WMISError(
                 VDD_UNAVAILABLE,
@@ -898,7 +913,9 @@ class VirtualDesktopManager:
 
         try:
             t0 = time.perf_counter()
-            moved = move_window_to_display(hwnd, display)
+            # Restore minimized/hidden windows directly onto the virtual display (option 2:
+            # whole virtual desktop is the AI workspace; original placement stays in `saved`).
+            moved = move_window_to_display(hwnd, display, restore_minimized=True)
             _add_stage(stages, "move_window", (time.perf_counter() - t0) * 1000)
         except WindowMoveError as exc:
             _drop_record()
@@ -1049,8 +1066,12 @@ class VirtualDesktopManager:
             return {"restored": True, "reason": "not_moved", "expected": False, "windows": []}
         records = [dict(item) for item in session.moved_windows]
         results = restore_window_records(records, restore_fn=restore_window)
-        restored = all(bool(item.get("restored")) for item in results)
-        first_failure = next((item for item in results if not item.get("restored")), None)
+        # A window that was closed (by the app/user/AI close_window) no longer needs restoring.
+        def _ok(item: dict[str, Any]) -> bool:
+            return bool(item.get("restored")) or str(item.get("reason") or "") == "window_lost"
+
+        restored = all(_ok(item) for item in results)
+        first_failure = next((item for item in results if not _ok(item)), None)
         reason = str(first_failure.get("reason", "restore_failed")) if first_failure else ""
         session.vdd_restore_status = "restored" if restored else f"failed:{reason or 'restore_failed'}"
         journal = self._journal()
@@ -1257,34 +1278,11 @@ class VirtualDesktopManager:
             return False
 
     def _is_window_allowed(self, session: VirtualDesktopSession, hwnd: int) -> bool:
-        pids = session.allowed_pids
-        if not pids:
-            return False
+        """Whole-virtual-desktop permission: every non-shell window on the VDD is allowed."""
         try:
-            if int(api.get_window_pid(hwnd)) in pids:
-                return True
+            return api.get_class_name(hwnd) not in SHELL_WINDOW_CLASSES
         except Exception:
             return False
-        try:
-            owner = int(api.get_window_owner(hwnd) or 0)
-            seen: set[int] = set()
-            for _ in range(8):
-                if not owner or owner in seen:
-                    break
-                seen.add(owner)
-                root = int(api.get_ancestor(owner, api.GA_ROOT) or owner)
-                if root != owner:
-                    seen.add(root)
-                for candidate in (owner, root):
-                    try:
-                        if int(api.get_window_pid(candidate)) in pids:
-                            return True
-                    except Exception:
-                        continue
-                owner = int(api.get_window_owner(root) or 0)
-        except Exception:
-            pass
-        return False
 
     def _allowed_display_windows(self, session: VirtualDesktopSession) -> list[dict[str, Any]]:
         display_rect = self._display_rect_tuple(session)
@@ -1305,8 +1303,6 @@ class VirtualDesktopManager:
                     continue
                 if not self._window_intersects_display(rect, display_rect):
                     continue
-                if not self._is_window_allowed(session, hwnd):
-                    continue
                 if int(hwnd) not in session.allowed_windows:
                     pid = int(api.get_window_pid(hwnd))
                     title = api.get_window_text(hwnd)
@@ -1318,7 +1314,7 @@ class VirtualDesktopManager:
                             "class_name": cls,
                             "title": title,
                             "scope": session.scope,
-                            "added_by": "observed",
+                            "added_by": "virtual_desktop",
                             "moved": any(int(m.get("hwnd", 0) or 0) == int(hwnd) for m in session.moved_windows),
                         }
                         session.root_windows.add(int(hwnd))
@@ -1336,35 +1332,8 @@ class VirtualDesktopManager:
         return allowed
 
     def _foreign_display_windows(self, session: VirtualDesktopSession) -> list[int]:
-        display_rect = self._display_rect_tuple(session)
-        if display_rect is None:
-            return []
-        try:
-            own_pid = int(api.kernel32.GetCurrentProcessId())
-        except Exception:
-            own_pid = 0
-        foreign: list[int] = []
-        for hwnd in api.enum_windows():
-            try:
-                if not api.is_window(hwnd) or not api.is_window_visible(hwnd):
-                    continue
-                if api.is_iconic(hwnd) or api.is_window_cloaked(hwnd):
-                    continue
-                cls = api.get_class_name(hwnd)
-                if cls in SHELL_WINDOW_CLASSES:
-                    continue
-                pid = int(api.get_window_pid(hwnd))
-                if pid == own_pid:
-                    continue
-                rect = api.get_window_rect(hwnd)
-                if not self._window_intersects_display(rect, display_rect):
-                    continue
-                if self._is_window_allowed(session, hwnd):
-                    continue
-                foreign.append(int(hwnd))
-            except Exception:
-                continue
-        return foreign
+        """Whole-desktop permission: other processes' windows on the VDD are allowed, not foreign."""
+        return []
 
     def _untracked_pid_windows_outside_display(self, session: VirtualDesktopSession) -> list[int]:
         display_rect = self._display_rect_tuple(session)
@@ -1462,14 +1431,40 @@ class VirtualDesktopManager:
                 failed.append(hwnd_int)
         return failed
 
+    def _ensure_migrated_windows_visible(self, session: VirtualDesktopSession) -> None:
+        """Restore minimized/hidden migrated windows directly onto the VDD.
+
+        Windows the AI itself explicitly minimized through ``window_action`` are left
+        minimized until the AI restores/maximizes/closes them (avoids fighting minimize).
+        """
+        display = session.display or {}
+        if not display:
+            return
+        for record in list(session.moved_windows):
+            if record.get("ai_minimized"):
+                continue
+            hwnd = int(record.get("hwnd", 0) or 0)
+            if not hwnd or not api.is_window(hwnd):
+                continue
+            try:
+                iconic = bool(api.is_iconic(hwnd))
+                hidden = not bool(api.is_window_visible(hwnd))
+            except Exception:
+                continue
+            if not (iconic or hidden):
+                continue
+            try:
+                move_window_to_display(hwnd, display, restore_minimized=True)
+                record["placed_rect"] = _rect_dict(hwnd)
+                with self._lock:
+                    meta = session.allowed_windows.get(hwnd)
+                    if isinstance(meta, dict):
+                        meta["title"] = api.get_window_text(hwnd)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("could not re-show migrated window %s on virtual desktop: %s", hwnd, exc)
+
     def _yield_reasons(self, session: VirtualDesktopSession) -> list[str]:
         reasons: list[str] = []
-        try:
-            foreign = self._foreign_display_windows(session)
-            if foreign:
-                reasons.append("foreign_window_on_display")
-        except Exception:
-            pass
         try:
             outside = self._untracked_pid_windows_outside_display(session)
             if outside:
@@ -1481,6 +1476,7 @@ class VirtualDesktopManager:
     def _evaluate(self, session: VirtualDesktopSession) -> list[str]:
         try:
             with self._op_lock:
+                self._ensure_migrated_windows_visible(session)
                 self._adopt_new_pid_windows(session)
         except Exception:
             pass
@@ -1983,6 +1979,98 @@ class VirtualDesktopManager:
     # ------------------------------------------------------------------
     # Input (posted messages only, z-order routed on the virtual display)
     # ------------------------------------------------------------------
+    def _resolve_window_on_desktop(self, session: VirtualDesktopSession, window_id: str) -> int:
+        raw = str(window_id or "").strip()
+        if not raw:
+            raise ValueError("window_id is required")
+        hwnd = 0
+        if raw.startswith("win-"):
+            try:
+                hwnd = int(raw.split("-", 1)[1], 16)
+            except Exception as exc:
+                raise ValueError(f"Invalid window_id: {window_id!r}") from exc
+        if not hwnd:
+            for h, meta in session.allowed_windows.items():
+                if str(meta.get("window_id") or "") == raw:
+                    hwnd = int(h)
+                    break
+        if not hwnd or not api.is_window(hwnd):
+            raise WMISError(WINDOW_NOT_FOUND, f"Window {window_id!r} was not found on the virtual desktop.")
+        if hwnd not in session.allowed_windows and not any(int(item.get("hwnd", 0) or 0) == hwnd for item in session.moved_windows):
+            # Allow a visible non-shell window currently sitting on the virtual display.
+            display_rect = self._display_rect_tuple(session)
+            try:
+                cls = api.get_class_name(hwnd)
+                rect = api.get_window_rect(hwnd)
+                on_display = bool(display_rect and self._window_intersects_display(rect, display_rect) and cls not in SHELL_WINDOW_CLASSES)
+            except Exception:
+                on_display = False
+            if not on_display:
+                raise WMISError(WINDOW_NOT_FOUND, f"Window {window_id!r} is not on the virtual desktop.")
+        return int(hwnd)
+
+    def window_action(self, session_id: str | None, action: str, window_id: str) -> dict[str, Any]:
+        """Window-level operations for windows on the authorized virtual desktop.
+
+        Actions: minimize_window, maximize_window, restore_window, close_window.
+        Implemented with posted WM_SYSCOMMAND / WM_CLOSE (no physical input, no activation).
+        """
+        if action not in {"minimize_window", "maximize_window", "restore_window", "close_window"}:
+            raise ValueError(f"Unsupported window action: {action!r}")
+        with self._op_lock:
+            sid = self.resolve_session_id(session_id)
+            session = self._get_session(sid)
+            self._require_active(session, mutating=True)
+            hwnd = self._resolve_window_on_desktop(session, window_id)
+            record = next((item for item in session.moved_windows if int(item.get("hwnd", 0) or 0) == hwnd), None)
+            if action == "minimize_window":
+                ok = api.post_message(hwnd, api.WM_SYSCOMMAND, 0xF020, 0)  # SC_MINIMIZE
+                if record is not None:
+                    record["ai_minimized"] = True
+                note = "Posted WM_SYSCOMMAND SC_MINIMIZE to the window on the virtual desktop."
+            elif action == "maximize_window":
+                if record is not None:
+                    record.pop("ai_minimized", None)
+                ok = api.post_message(hwnd, api.WM_SYSCOMMAND, 0xF030, 0)  # SC_MAXIMIZE
+                note = "Posted WM_SYSCOMMAND SC_MAXIMIZE to the window on the virtual desktop."
+            elif action == "restore_window":
+                if record is not None:
+                    record.pop("ai_minimized", None)
+                ok = api.post_message(hwnd, api.WM_SYSCOMMAND, 0xF120, 0)  # SC_RESTORE
+                note = "Posted WM_SYSCOMMAND SC_RESTORE to the window on the virtual desktop."
+            else:
+                ok = api.post_message(hwnd, api.WM_CLOSE, 0, 0)
+                note = "Posted WM_CLOSE to the window on the virtual desktop; the app may prompt or ignore it."
+            time.sleep(0.25 if action == "close_window" else 0.12)
+            if action == "close_window" and not api.is_window(hwnd):
+                # The window closed: nothing to restore later, drop it from this session's records.
+                with self._lock:
+                    session.moved_windows = [item for item in session.moved_windows if int(item.get("hwnd", 0) or 0) != hwnd]
+                    session.allowed_windows.pop(hwnd, None)
+                    session.root_windows.discard(hwnd)
+                    pid = None
+                    if not any(int(m.get("hwnd", 0) or 0) == hwnd for m in session.moved_windows):
+                        remaining_pids = {int(meta.get("pid") or 0) for meta in session.allowed_windows.values()}
+                        session.allowed_pids &= remaining_pids
+                    if session.moved_windows:
+                        self._sync_session_journal(session, phase="placed")
+                    else:
+                        self._journal().remove(session.session_id)
+            after = self._after_action(session)
+            with self._lock:
+                public = session.public()
+            return {
+                "ok": bool(ok),
+                "method": "win32_post_message",
+                "action": action,
+                "window_id": window_id,
+                "hwnd": hwnd,
+                "note": note,
+                "session_id": session.session_id,
+                "session": public,
+                **after,
+            }
+
     def resolve_label(self, session_id: str, label: int) -> dict[str, Any]:
         session = self._get_session(session_id)
         with self._lock:
@@ -2001,26 +2089,6 @@ class VirtualDesktopManager:
                 "The point is outside the shared virtual display.",
                 details={"display_rect": display_rect, "point": [int(x), int(y)]},
             )
-        # A migrated window that the user hid/minimized is not clickable; report it clearly.
-        for record in list(session.moved_windows):
-            placed = record.get("placed_rect") or {}
-            try:
-                if not placed:
-                    continue
-                pr = (int(placed.get("left", 0)), int(placed.get("top", 0)), int(placed.get("right", 0)), int(placed.get("bottom", 0)))
-                if not _point_in_rect(int(x), int(y), pr):
-                    continue
-                rh = int(record.get("hwnd", 0) or 0)
-                if rh and api.is_window(rh) and (not api.is_window_visible(rh) or api.is_iconic(rh)):
-                    raise WMISError(
-                        WINDOW_NOT_RENDERABLE,
-                        "The migrated window is hidden or minimized; AI will not restore or show the user's window.",
-                        details={"hwnd": rh, "point": [int(x), int(y)]},
-                    )
-            except WMISError:
-                raise
-            except Exception:
-                continue
         hit = 0
         for candidate in api.enum_windows():
             try:
@@ -2046,22 +2114,6 @@ class VirtualDesktopManager:
                 UNSUPPORTED_INTERACTION,
                 "No allowed window is under the point on the shared virtual display (blank area or taskbar).",
                 details={"point": [int(x), int(y)]},
-            )
-        if not self._is_window_allowed(session, hit):
-            try:
-                foreign_pid = int(api.get_window_pid(hit))
-                foreign_class = api.get_class_name(hit)
-            except Exception:
-                foreign_pid, foreign_class = 0, ""
-            raise WMISError(
-                UNSUPPORTED_INTERACTION,
-                "The point is covered by a window from another process that is not part of this share; posted input was not sent.",
-                details={
-                    "point": [int(x), int(y)],
-                    "covering_hwnd": hit,
-                    "covering_pid": foreign_pid,
-                    "covering_class": foreign_class,
-                },
             )
         if require_client:
             client = _client_screen_rect(hit)

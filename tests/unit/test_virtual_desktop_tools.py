@@ -23,9 +23,13 @@ class _FakeVdd:
         self.calls.append(("request", kwargs))
         return {"status": "pending_user_approval", "request": {"id": 1, **kwargs}}
 
-    def request_attach(self, window_id, **kwargs):
+    def attach_window(self, window_id, **kwargs):
         self.calls.append(("attach", window_id, kwargs))
-        return {"status": "pending_user_approval", "request": {"id": 2, "kind": "attach_window"}}
+        return {"status": "approved", "attached": True, "session_id": "vdd1", "window_id": window_id}
+
+    def window_action(self, session_id, action, window_id):
+        self.calls.append(("window_action", session_id, action, window_id))
+        return {"ok": True, "action": action, "window_id": window_id}
 
     def detach_window(self, window_id, session_id=None):
         self.calls.append(("detach", window_id, session_id))
@@ -105,8 +109,17 @@ def test_virtual_desktop_and_vdd_target_tools_routing(monkeypatch: pytest.Monkey
             data = res.structured_content or {}
             assert data["status"] == "pending_user_approval"
             assert fake.calls[-1] == ("request", {"scope": "interact", "reason": "r", "window_id": "win-1"})
-            await client.call_tool("VirtualDesktop", {"action": "attach_window", "window_id": "win-2", "scope": "interact"})
+            attach_res = await client.call_tool("VirtualDesktop", {"action": "attach_window", "window_id": "win-2", "scope": "interact"})
+            assert (attach_res.structured_content or {}).get("attached") is True
             assert fake.calls[-1][0] == "attach"
+            await client.call_tool("VirtualDesktop", {"action": "minimize_window", "window_id": "win-2"})
+            assert fake.calls[-1] == ("window_action", None, "minimize_window", "win-2")
+            await client.call_tool("VirtualDesktop", {"action": "maximize_window", "window_id": "win-2", "session_id": "vdd2"})
+            assert fake.calls[-1] == ("window_action", "vdd2", "maximize_window", "win-2")
+            await client.call_tool("VirtualDesktop", {"action": "restore_window", "window_id": "win-2"})
+            assert fake.calls[-1] == ("window_action", None, "restore_window", "win-2")
+            await client.call_tool("VirtualDesktop", {"action": "close_window", "window_id": "win-2"})
+            assert fake.calls[-1] == ("window_action", None, "close_window", "win-2")
             await client.call_tool("VirtualDesktop", {"action": "detach_window", "window_id": "win-2"})
             assert fake.calls[-1][0] == "detach"
             await client.call_tool("VirtualDesktop", {"action": "status"})

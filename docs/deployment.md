@@ -194,7 +194,7 @@ uv run isolcua-mcp doctor --probe
 - 首次路径选择：
   - 路线 1 隔离桌面：`IsolationControl(action='start')` + 桌面工具（`Screenshot/Snapshot/Click/...`）。
   - 路线 2 窗口共享：`ShareWindow(action='list')` → `ShareWindow(action='start', window_id=..., scope='observe'|'interact', placement='keep')` → `target="shared:<share_id>"`。`placement='auto'|'virtual'` 会明确报错并提示改用 `VirtualDesktop`。
-  - 路线 3 虚拟桌面：`VirtualDesktop(action='request', scope='observe'|'interact', window_id=可选)` → 监控窗口“允许使用虚拟桌面 / 拒绝虚拟桌面”（10 秒倒计时默认同意，点击后立即显示“正在共享…”，失败显示错误条）→ `target="vdd"`。其他已有窗口用 `VirtualDesktop(action='attach_window', window_id=...)` 单独确认迁移；`VirtualDesktop(action='release')` 释放并还原。
+  - 路线 3 虚拟桌面：`VirtualDesktop(action='request', scope='observe'|'interact', window_id=可选)` → 监控窗口“允许使用虚拟桌面 / 拒绝虚拟桌面”（初始权限需用户批准/10 秒倒计时，点击后立即显示“正在共享…”，失败显示错误条）→ `target="vdd"`。批准后整个虚拟桌面是授权 AI 工作区：VDD 上所有非 shell 窗口（含其他进程）均可观察和接收 posted 输入；`VirtualDesktop(action='attach_window', window_id=...)` 免二次确认即时迁入任意用户窗口（最小化/隐藏窗口直接还原到 VDD，原位置/状态记录 journal 并在释放/收回时还原）；`minimize_window`/`maximize_window`/`restore_window`/`close_window` 操作 VDD 窗口；`VirtualDesktop(action='release')` 释放并还原所有迁移窗口。
   - 若 `WMIS_VDD_MODE=prefer` 且 VDD 不可用：`VirtualDesktop` 返回 `VDD_UNAVAILABLE`（不抓主屏）；`WMIS_VDD_MODE=off` 时只使用路线 2。
 
 ---

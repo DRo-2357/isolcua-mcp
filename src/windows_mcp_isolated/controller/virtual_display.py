@@ -178,6 +178,32 @@ def select_virtual_display(settings: Settings | None = None) -> dict[str, Any] |
     return probe_virtual_display(settings).get("selected")
 
 
+def monitor_index_for_display(display: dict[str, Any] | None) -> int:
+    """Map a probed display to the 1-based ``windows-capture`` monitor index.
+
+    ``WindowsCapture(monitor_index=N)`` uses 1-based indexes in
+    ``EnumDisplayMonitors`` order (confirmed in Phase 0: index 1 = first enumerated
+    monitor).  Never assume a fixed order: look the device up by name and verify
+    the selected rect matches the live monitor rect.
+    """
+    if not display or not display.get("device"):
+        raise ValueError("display is missing a device name")
+    device = str(display.get("device", "")).lower()
+    monitors = api.get_display_monitors()
+    for position, monitor in enumerate(monitors):
+        if str(monitor.get("device", "")).lower() != device:
+            continue
+        live = monitor.get("rect") or {}
+        expected = display.get("rect") or {}
+        if expected and any(
+            int(live.get(key, 0)) != int(expected.get(key, 0))
+            for key in ("left", "top", "right", "bottom")
+        ):
+            raise ValueError(f"display rect changed for {device}: live={live} expected={expected}")
+        return position + 1
+    raise ValueError(f"display {device} was not found in EnumDisplayMonitors")
+
+
 def snapshot_topology(settings: Settings | None = None) -> list[dict[str, Any]]:
     """Snapshot the current display topology for rollback verification."""
     try:
@@ -261,6 +287,31 @@ class VddJournal:
                     self.path.unlink()
                 except FileNotFoundError:
                     pass
+
+    @staticmethod
+    def window_records(entry: dict[str, Any]) -> list[dict[str, Any]]:
+        """Return the per-window move records of one share entry.
+
+        New entries store ``windows: [{hwnd, saved, ...}, ...]`` so a single
+        full-display share can track several migrated windows; legacy single-window
+        entries stored ``hwnd``/``saved`` directly and are upgraded on read.
+        """
+        windows = entry.get("windows")
+        if isinstance(windows, list) and windows:
+            return [dict(item) for item in windows if isinstance(item, dict)]
+        if entry.get("hwnd") and entry.get("saved"):
+            return [
+                {
+                    "hwnd": entry.get("hwnd"),
+                    "pid": entry.get("pid"),
+                    "class_name": entry.get("class_name"),
+                    "saved": entry.get("saved"),
+                    "phase": entry.get("phase", "placed"),
+                    "placed_rect": entry.get("placed_rect"),
+                    "restore_failure": entry.get("restore_failure") or entry.get("reconcile_failure"),
+                }
+            ]
+        return []
 
     def clear(self) -> None:
         with self._lock:

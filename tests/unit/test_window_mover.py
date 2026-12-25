@@ -134,6 +134,27 @@ def test_move_maximized_uses_window_pos_then_placement(monkeypatch) -> None:
     assert state["monitor"] == "\\\\.\\DISPLAY2"
 
 
+def test_restore_window_records_restores_each_window_even_on_partial_failure() -> None:
+    records = [
+        {"hwnd": 10, "saved": {"pid": 1, "placement": {"showCmd": 1}, "rect": {"left": 1, "top": 2, "width": 30, "height": 40}}},
+        {"hwnd": 20, "saved": {"pid": 2, "placement": {"showCmd": 1}, "rect": {"left": 5, "top": 6, "width": 50, "height": 60}}},
+        {"hwnd": 30, "saved": None},
+    ]
+    calls: list[int] = []
+
+    def fake_restore(hwnd: int, saved: dict, *, timeout_s: float = 0.8) -> dict:
+        calls.append(int(hwnd))
+        return {"restored": int(hwnd) == 20, "reason": "" if int(hwnd) == 20 else "verify_failed", "result_rect": {}}
+
+    results = window_mover.restore_window_records(records, restore_fn=fake_restore)
+    assert calls == [10, 20]
+    assert [(r["hwnd"], r["restored"], r["reason"]) for r in results] == [
+        (10, False, "verify_failed"),
+        (20, True, ""),
+        (30, False, "record_invalid"),
+    ]
+
+
 def test_move_failure_restores_original_placement(monkeypatch) -> None:
     original = {
         "flags": 0,

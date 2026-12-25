@@ -99,6 +99,43 @@ def _wait_for_monitor(hwnd: int, monitor_device: str, rect: dict[str, Any], time
         time.sleep(0.03)
 
 
+def _rect_close(live: Any, expected: dict[str, Any], tolerance: int = 2) -> bool:
+    """True when a live RECT matches the saved original rect (within a small tolerance)."""
+    try:
+        if not expected:
+            return True
+        return (
+            abs(int(live.left) - int(expected.get("left", live.left))) <= tolerance
+            and abs(int(live.top) - int(expected.get("top", live.top))) <= tolerance
+            and abs(int(live.width()) - int(expected.get("width", live.width()))) <= tolerance
+            and abs(int(live.height()) - int(expected.get("height", live.height()))) <= tolerance
+        )
+    except Exception:
+        return False
+
+
+def _wait_for_restore(hwnd: int, monitor_device: str, rect: dict[str, Any], timeout_s: float = 0.8) -> bool:
+    """Wait until the window is back on its original monitor AND at its original rect.
+
+    Verifying the rect matters for per-monitor-DPI apps (e.g. Edge): after a DPI change
+    the app may apply its own WM_DPICHANGED size, so the first placement can land on the
+    right monitor with a scaled rect; callers then retry with an explicit SetWindowPos.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            monitor = api.monitor_from_window(hwnd)
+            on_monitor = (not monitor_device) or (monitor is not None and str(monitor.get("device", "")) == monitor_device)
+            live = api.get_window_rect(hwnd)
+            if on_monitor and (_rect_close(live, rect) or not rect):
+                return True
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.03)
+
+
 def move_window_to_display(
     hwnd: int,
     display: dict[str, Any],
@@ -219,6 +256,39 @@ def move_window_to_display(
     )
 
 
+def restore_window_records(
+    records: list[dict[str, Any]],
+    *,
+    timeout_s: float = 0.8,
+    restore_fn: Any = None,
+) -> list[dict[str, Any]]:
+    """Restore several saved window records (one full-display share may move several).
+
+    Every record is attempted even if an earlier one fails; callers decide whether a
+    partial failure keeps the journal entry for crash recovery.  ``restore_fn`` lets a
+    caller inject its own (possibly wrapped/mocked) single-window restore function.
+    """
+    restore = restore_fn or restore_window
+    results: list[dict[str, Any]] = []
+    for record in records:
+        hwnd = int(record.get("hwnd") or 0)
+        saved = record.get("saved")
+        if not hwnd or not saved:
+            results.append({"hwnd": hwnd, "restored": False, "reason": "record_invalid", "saved": saved})
+            continue
+        result = restore(hwnd, saved, timeout_s=timeout_s)
+        results.append(
+            {
+                "hwnd": hwnd,
+                "restored": bool(result.get("restored")),
+                "reason": result.get("reason", ""),
+                "result_rect": result.get("result_rect", {}),
+                "saved": saved,
+            }
+        )
+    return results
+
+
 def restore_window(hwnd: int, saved: dict[str, Any], *, timeout_s: float = 0.8) -> dict[str, Any]:
     """Restore a saved window placement and verify it returned to the original display."""
     if not hwnd or not api.is_window(hwnd):
@@ -232,7 +302,7 @@ def restore_window(hwnd: int, saved: dict[str, Any], *, timeout_s: float = 0.8) 
         ok = api.set_window_placement(hwnd, saved_placement)
         monitor_device = str(saved.get("monitor_device", ""))
         original_rect = dict(saved.get("rect") or {})
-        restored = bool(ok) and _wait_for_monitor(hwnd, monitor_device, original_rect, timeout_s=timeout_s)
+        restored = bool(ok) and _wait_for_restore(hwnd, monitor_device, original_rect, timeout_s=timeout_s)
         if not restored and original_rect:
             # Fallback: direct SetWindowPos to the original rect, then re-apply placement.
             api.set_window_pos(
@@ -245,7 +315,20 @@ def restore_window(hwnd: int, saved: dict[str, Any], *, timeout_s: float = 0.8) 
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )
             api.set_window_placement(hwnd, saved_placement)
-            restored = _wait_for_monitor(hwnd, monitor_device, original_rect, timeout_s=timeout_s)
+            restored = _wait_for_restore(hwnd, monitor_device, original_rect, timeout_s=timeout_s)
+            if not restored:
+                # Some per-monitor-DPI apps re-apply their own scaled rect on WM_DPICHANGED;
+                # a final explicit SetWindowPos after the placement has settled pins the rect.
+                api.set_window_pos(
+                    hwnd,
+                    0,
+                    int(original_rect.get("left", 0)),
+                    int(original_rect.get("top", 0)),
+                    max(1, int(original_rect.get("width", 0))),
+                    max(1, int(original_rect.get("height", 0))),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+                restored = _wait_for_restore(hwnd, monitor_device, original_rect, timeout_s=min(0.4, timeout_s))
         return {
             "restored": bool(restored),
             "reason": "" if restored else "verify_failed",

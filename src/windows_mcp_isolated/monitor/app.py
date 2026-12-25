@@ -1024,7 +1024,7 @@ class MonitorWindow(QMainWindow):
             countdown = self._remaining_text(self._shared_pending_deadline)
             placement = str(req.get("placement") or "keep")
             virtual = placement == "virtual"
-            text = f"AI 申请共享窗口：{short}（{scope_text}{'，移到虚拟屏' if virtual else ''}）"
+            text = f"AI 申请共享窗口：{short}（{scope_text}{'，共享虚拟桌面整屏' if virtual else ''}）"
             if countdown:
                 text += f" · {countdown} 后自动允许"
             tooltip = f"AI 申请在后台借用真实桌面窗口：{title}（{req.get('exe')}，PID {req.get('pid')}，{scope_text}）"
@@ -1034,7 +1034,10 @@ class MonitorWindow(QMainWindow):
             if virtual:
                 tooltip += (
                     "\n路线 3 虚拟桌面（虚拟显示器 VDD，非 Windows 任务视图虚拟桌面）：允许后会把该窗口临时移到虚拟显示器"
-                    "（离开你的物理屏），释放/收回时自动还原；虚拟显示器不是输入隔离，窗口上的输入仍由 AI 后台通道发送。"
+                    "（离开你的物理屏），并共享整个虚拟显示器画面（整屏采集，含同一应用的弹窗/菜单/对话框）；"
+                    "该应用新开的窗口也会被移到虚拟桌面，释放/收回时全部窗口自动还原。"
+                    "只共享虚拟显示器，绝不抓取主屏；其他应用的窗口不出现在共享画面里，也不会被点击。"
+                    "虚拟显示器不是输入隔离，输入仍由 AI 后台通道发送。"
                 )
             else:
                 fallback = str(req.get("fallback_reason") or "").strip()
@@ -1137,8 +1140,10 @@ class MonitorWindow(QMainWindow):
         extra = ""
         route = str(session.get("route") or "")
         backend = str(session.get("capture_backend") or "")
+        share_mode = str(session.get("share_mode") or "")
         if route == "shared-vdd":
-            extra += f" · 路线 3 虚拟桌面(VDD){('·' + backend) if backend else ''}"
+            mode_text = "整屏共享" if share_mode == "virtual-display" else "窗口"
+            extra += f" · 路线 3 虚拟桌面(VDD)·{mode_text}{('·' + backend) if backend else ''}"
         elif route == "shared-desktop":
             extra += f" · 路线 2 共享桌面{('·' + backend) if backend else ''}"
         elif str(session.get("placement")) == "virtual":

@@ -1044,3 +1044,39 @@ controller
 - **路线 3 虚拟桌面（VDD）**：共享窗口经批准临时移到虚拟显示器，WGC 抓帧走真实 DWM/GPU 渲染；依赖用户手动安装的签名版 MttVDD 驱动，推荐在具备条件时使用。
 - `WMIS_VDD_MODE` 默认由 `off` 改为 `prefer`（auto）：安全 VDD + WGC 可用时 `ShareWindow(placement='auto')` 默认走路线 3，否则静默回退路线 2 并返回 `fallback_reason`；`off` 强制 2，`require` / `placement='virtual'` 不可用时报 `VDD_UNAVAILABLE`。WGC 建链失败时还原窗口并回退路线 2（`fallback_reason=wgc_unavailable`）。申请沿用监控窗口自动唤起 + 10 秒倒计时默认同意，文案明确迁移/还原。
 - 共享会话与状态暴露 `route`（`shared-desktop` / `shared-vdd`）、`route_name`、`limitations`、`fallback_reason`；`opencode.json` 移除硬编码 `DISPLAY9` 与尺寸，依赖自动选择。
+
+## 17. 路线 3 整屏共享改造与监控退出修复（2026-12-25）
+
+### 17.1 任务 A：监控窗口退出统一走托盘
+
+- 删除工具栏 `close_btn`（「关闭虚拟桌面」）、`#danger` 样式及 `_update_controls` / `_on_action_result` 中对它的依赖；窗口 X 仍只隐藏到托盘。
+- 托盘「退出」是唯一退出入口：隐藏桌面 `state in {running, paused}`，**或**仍有共享会话 / 待处理共享申请时，弹出始终 parentless + `WindowStaysOnTopHint` 的置顶确认框（窗口隐藏到托盘也可见），确认后 `post_control("stop")`（`IsolationSession.stop()` 的 idle 分支同样会 `shared.release_all()`，回收共享并还原窗口）再整体退出；没有任何活动时直接 `_finish_quit()`。本地 `_exit_in_progress` 防重入，停止失败时复位。
+- `tests/unit/test_monitor.py` 更新并新增 idle 无共享直接退出、idle 有共享会话/待处理申请弹确认并 stop、可见窗口确认框仍置顶等用例。
+
+### 17.2 任务 B Phase 0：PoC 结论（已实测）
+
+1. **整屏采集**：`.venv` 的 `windows_capture.WindowsCapture(monitor_index=N)` 的 `monitor_index` 是 **1-based 的 EnumDisplayMonitors 顺序**（本机 index 1 = 主屏 2560×1600，index 2 = `\\.\DISPLAY5` 1920×1080）；`probe_virtual_display` 选中的 `\\.\DISPLAY5` 映射为 index 2，抓到的帧尺寸 1920×1080，画面为虚拟显示器桌面（壁纸/任务栏/应用窗口）。`monitor_index_for_display` 按设备名映射、校验 rect；`WgcMonitorSession` 再校验帧尺寸等于显示器 rect，绝不硬编码顺序或尺寸。
+2. **弹窗采集与输入**：在 `\\.\DISPLAY5` 上用临时 Edge 配置打开收藏夹栏，posted 点击「College」后，Chromium 弹出独立顶层 popup（`Chrome_WidgetWin_1`、无标题、owner=主窗口、同 PID、170×76）；该 popup 完整出现在整屏 WGC 帧中，并向该 popup HWND 发送 posted `WM_MOUSEMOVE / WM_LBUTTONDOWN / WM_LBUTTONUP` 成功点击「上海海事大学」触发主窗口跳转，popup 随即销毁。标准 Win32 文件对话框/经典控件沿用既有 posted 消息与 `WM_SETTEXT` 实测路径；Chromium 菜单通常无可用 UIA 节点，此时按整屏截图坐标点击；**IME 候选窗**可能出现在整屏帧中，但项目不支持向其发送 posted 输入，文档与 `limitations` 如实标注，不静默声称成功。
+3. **只共享 VDD**：仅采集虚拟显示器；主屏窗口即使 DWM 不可见边框略微越过虚拟屏左缘（实测宿主终端 rect 右缘越过 11 px），按窗口中心是否在共享屏内判定，避免误判为共享屏窗口或 foreign 窗口。
+
+### 17.3 任务 B Phase 1/2：实现摘要
+
+- `runtime/wgc_capture.py`：新增 `WgcMonitorSession`（`monitor_index` 1-based、`cursor_capture=False`、事件驱动保存最新 owned BGR 帧、`health()` 暴露 `monitor_index`）。
+- `controller/virtual_display.py`：新增 `monitor_index_for_display(display)`（按设备名映射 + rect 校验）；`VddJournal.window_records(entry)` 兼容新 `windows: [...]` 多窗口记录与旧单窗口记录。
+- `controller/window_mover.py`：新增 `restore_window_records(records, restore_fn=...)` 逐窗恢复；`restore_window` 同时校验“回到原显示器 + 原 rect”（容差 2 px），对 Edge 等 per-monitor-DPI 应用在 `WM_DPICHANGED` 覆盖尺寸时用显式 `SetWindowPos` 复原原物理矩形（实测恢复后 rect 与分享前完全一致）。
+- `controller/shared_desktop.py`：
+  - `SharedSession` 新增 `share_mode`（`virtual-display` / `window`）、`allowed_pids`、`root_windows`、`moved_windows`、`adopt_failed`、`baseline_pid_windows`、`vdd_monitor_index`、`vdd_topology_before`；`route()` 仅在 virtual 且 capture_backend 为 `wgc` / `wgc-monitor` 时返回 `shared-vdd`；`public()` 暴露 `share_mode`、`display_device`、`display_rect`、`allowed_pids`、`root_windows`、`moved_windows` 摘要。
+  - 路线 3 批准后把锚点窗口迁到 VDD，`_start_monitor_wgc` 启动整屏 WGC 并校验帧尺寸；失败先回退既有窗口级 WGC（`share_mode="window"`, `capture_backend="wgc"`），仍失败才还原并回退路线 2（`fallback_reason="wgc_monitor_unavailable"`）。同一虚拟显示器只保留一个整屏会话，后续批准窗口经 `_join_full_display_session` 迁入同一会话并加入 allowed 集合；多窗口记录同一 journal 条目。
+  - 采集：整屏 WGC 帧作为 Screenshot/Snapshot/预览同源帧，meta 为 `width/height=1920×1080`、`origin=(2560,0)`、`route="shared-vdd"`、`route_name="虚拟桌面 (Route 3, VDD 整屏共享)"`、`share_mode="virtual-display"`、`capture_backend="wgc-monitor"`、`display_device`、`monitor_index`、`allowed_windows`；文字输出列出路线/模式/共享显示器/允许窗口。monitor WGC 会话关闭时降级为锚点窗口 PrintWindow（`fallback_reason="wgc_monitor_closed"`）。
+  - 输入：`_target_at` 在共享虚拟显示器 rect 内按 EnumWindows z-order 命中顶层窗口，只允许批准 PID 及其 owner/owned 链，再下钻自身子窗口树（跳过 `WS_EX_TRANSPARENT`）；非允许进程窗口覆盖、空白/任务栏、标题栏非客户区、越界都返回明确 `UNSUPPORTED_INTERACTION`，不向非允许窗口发送消息。
+  - Snapshot：对共享屏内所有可见允许顶层窗口（含同 PID popup/菜单/对话框）逐一调用只读 UIA 遍历并合并、按屏幕坐标统一标注；节点预算 400 共享，node_id 带窗口前缀避免冲突；文本列出允许窗口列表。
+  - 让位：整屏共享不因物理键鼠/主屏前台让位；已有同 PID popup 在共享屏内直接允许并纳入 root_windows；同 PID 新窗口出现在主屏时 `_adopt_new_pid_windows` 自动迁到共享虚拟屏并记入 `moved_windows`（审批前已存在的同 PID 窗口记入 baseline 不迁移）；迁移失败或新窗口仍在主屏时以 `app_window_opened` 让位；其他进程窗口出现在共享屏时 `foreign_window_on_display` 让位且永不点击；锚点 `geometry_changed`/`window_hidden`/`window_lost` 规则保留。
+  - 释放/收回/`release_all`/失败回退/启动 `_reconcile_vdd_journal` 逐窗还原所有迁移窗口；部分失败保留 journal 中 `phase="restore_failed"` 与 `restore_failure` 供下次恢复重试。
+- 监控窗口/工具描述：共享申请文案改为“共享虚拟桌面整屏（含同应用弹窗/菜单/对话框），新窗口自动迁入，释放/收回全部还原，只共享虚拟显示器绝不抓主屏”；画面源 tooltip 路线 3 标注「整屏共享」；`tools/share.py`、`tools/snapshot.py`、`tools/input.py` 描述同步。
+
+### 17.4 Phase 3：测试与验收
+
+- 单元测试：`tests/unit/test_shared_capture.py` 新增整屏元数据、z-order 弹窗命中/其他进程拒绝/越界/空白/owner 链、foreign click 不发消息、同 PID 新窗口自动迁移与弹窗不让位、foreign 让位、第二窗口加入同一会话 + 多窗口 journal + 双窗口还原、monitor WGC 失败回退窗口级 WGC、monitor WGC 关闭降级 PrintWindow、多窗口 journal 崩溃恢复（全成功/部分失败保留）；`test_virtual_display.py` 新增 `monitor_index_for_display` 映射/校验与多窗口 journal 记录；`test_window_mover.py` 新增多记录逐窗恢复（含部分失败）；`tests/integration/test_wgc_capture.py` 新增真实 `WgcMonitorSession` 抓虚拟显示器帧与尺寸校验。
+- 集成测试：新增 `tests/integration/test_vdd_full_display.py`（无安全 VDD / Edge 时自动跳过）：真实 Edge 临时配置分享后为整屏 1920×1080，Snapshot 定位并点击 College → 同 PID 独立 popup 出现在整屏 Screenshot 像素与 allowed 列表且不让位 → 点击「上海海事大学」主窗口跳转、popup 销毁；另一进程 fixture 窗口移到共享虚拟屏后 `foreign_window_on_display` 让位、输入路由拒绝且 fixture 按钮未被点击；release 后恢复原显示器与原 rect、journal 清除。
+- 真实冒烟：在 `\\.\DISPLAY5` 上跑完整 Edge 临时配置流程并查看整屏截图确认 popup 与跳转页面；媒体/截图证据本地 `.runtime/` 不入库。现有路线 2（`vdd_mode="off"`）集成测试全部保持通过。
+- 全套 `uv run pytest -q` 通过（137 项）；`uv build` 通过；提交前完成脱敏检查。任务 A 与任务 B 分开 commit。

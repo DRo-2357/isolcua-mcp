@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from windows_mcp_isolated.config import Settings
 from windows_mcp_isolated.controller import virtual_display as vd
 
@@ -109,6 +111,47 @@ def test_vdd_journal_roundtrip_and_clear(tmp_path: Path) -> None:
     journal.remove("s2")
     assert journal.load() == []
     assert not journal.path.exists()
+
+
+def test_monitor_index_for_display_maps_by_device_and_validates_rect(monkeypatch) -> None:
+    monitors = [
+        _monitor("\\\\.\\DISPLAY1", 0, 0, 2560, 1600, primary=True),
+        _monitor("\\\\.\\DISPLAY5", 2560, 0, 4480, 1080),
+    ]
+    monkeypatch.setattr(vd.api, "get_display_monitors", lambda: monitors)
+    display = {"device": "\\\\.\\DISPLAY5", "rect": monitors[1]["rect"]}
+    # 1-based EnumDisplayMonitors order (confirmed by Phase 0 WGC probe).
+    assert vd.monitor_index_for_display(display) == 2
+    assert vd.monitor_index_for_display({"device": "\\\\.\\DISPLAY1", "rect": monitors[0]["rect"]}) == 1
+    with pytest.raises(ValueError):
+        vd.monitor_index_for_display({"device": "\\\\.\\DISPLAY5", "rect": {"left": 0, "top": 0, "right": 1920, "bottom": 1080}})
+    with pytest.raises(ValueError):
+        vd.monitor_index_for_display({"device": "\\\\.\\DISPLAY9", "rect": {}})
+    with pytest.raises(ValueError):
+        vd.monitor_index_for_display(None)
+
+
+def test_vdd_journal_multi_window_records(tmp_path: Path) -> None:
+    journal = vd.VddJournal(tmp_path / "vdd-journal.json")
+    journal.upsert(
+        {
+            "share_id": "s1",
+            "phase": "placed",
+            "windows": [
+                {"hwnd": 10, "saved": {"pid": 1}, "phase": "placed"},
+                {"hwnd": 20, "saved": {"pid": 2}, "phase": "placed"},
+            ],
+        }
+    )
+    entries = journal.load()
+    assert len(entries) == 1
+    records = vd.VddJournal.window_records(entries[0])
+    assert [r["hwnd"] for r in records] == [10, 20]
+    # Legacy single-window entries are still read as one record.
+    legacy = {"share_id": "s0", "hwnd": 30, "saved": {"pid": 3}, "phase": "placed"}
+    assert [r["hwnd"] for r in vd.VddJournal.window_records(legacy)] == [30]
+    journal.remove("s1")
+    assert journal.load() == []
 
 
 def test_topology_matches_detects_changes(monkeypatch) -> None:

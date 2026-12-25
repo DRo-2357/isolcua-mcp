@@ -23,9 +23,10 @@ def register(mcp: Any) -> None:
             "Uses UI Automation patterns first (invoke/toggle/select), then posted window messages. "
             "button: 'left' | 'right' | 'middle'; clicks: 0=hover, 1=single, 2=double. "
             "The user's real cursor and keyboard are never touched. Unsupported controls return an explicit error. "
-            "target='shared:<share_id>' clicks a user-shared real-desktop window with posted window messages only "
-            "(client area only; other windows may cover the target without blocking the click; no activation; "
-            "yields when the shared window or its app is in the foreground or the user is active)."
+            "target='shared:<share_id>' clicks a user-shared target with posted window messages only "
+            "(Route 3: whole shared virtual display, z-order hit test to allowed app windows/popups, foreign-process windows are rejected; "
+            "Route 2: shared window client area, other windows may cover the target without blocking the click; "
+            "no activation; Route 2 yields when the shared window or its app is in the foreground or the user is active)."
         ),
         annotations=ToolAnnotations(
             title="Click",
@@ -84,9 +85,10 @@ def register(mcp: Any) -> None:
             "Set clear=True to clear existing text first, caret_position='start'|'idle'|'end', "
             "press_enter=True to send Enter after typing. Uses UIA ValuePattern / WM_SETTEXT / "
             "WM_CHAR and verifies the value when the control exposes it; never touches the system clipboard. "
-            "Provide either loc or label. target='shared:<share_id>' types into a user-shared real-desktop window "
-            "with posted window messages only (standard Edit controls via WM_SETTEXT/read-back; custom-drawn UI is "
-            "unverified); works even when other windows cover the target; no activation and no system clipboard."
+            "Provide either loc or label. target='shared:<share_id>' types into the shared target with posted window "
+            "messages only (Route 3: targets the allowed window/popup under the point on the shared virtual display; "
+            "Route 2: shared window; standard Edit controls via WM_SETTEXT/read-back, custom-drawn UI is unverified); "
+            "no activation and no system clipboard."
         ),
         annotations=ToolAnnotations(
             title="Type",
@@ -175,8 +177,9 @@ def register(mcp: Any) -> None:
             "Scrolls at coordinates [x, y], a Snapshot label, or the last focused hidden-desktop control if loc=None. "
             "type: 'vertical' | 'horizontal'; direction: up/down/left/right (matching axis); wheel_times controls amount. "
             "Uses UIA ScrollPattern first, then WM_MOUSEWHEEL/WM_MOUSEHWHEEL posted messages. "
-            "target='shared:<share_id>' scrolls a user-shared real-desktop window with posted wheel messages only "
-            "(requires loc or label; works even when other windows cover the target; no activation, no physical cursor)."
+            "target='shared:<share_id>' scrolls the shared target with posted wheel messages only "
+            "(requires loc or label; Route 3 routes by z-order to allowed windows on the shared virtual display; "
+            "Route 2 scrolls the shared window; no activation, no physical cursor)."
         ),
         annotations=ToolAnnotations(
             title="Scroll",

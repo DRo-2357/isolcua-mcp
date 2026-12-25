@@ -26,7 +26,7 @@ def register(mcp: Any) -> None:
             "Skips UI tree extraction for speed. Set display=[0] to select a display index; "
             "region=[left, top, right, bottom] crops the capture in hidden-desktop screen coordinates; "
             "save_path saves the PNG (existing files are never overwritten). "
-            "target='shared:<share_id>' captures a user-owned real-desktop window that the user shared via ShareWindow "
+            "target='shared:<share_id>' captures the user-shared target (Route 3: the whole shared virtual display full-screen including same-app popups/menus; Route 2: the shared real-desktop window) that the user shared via ShareWindow "
             "(background observation only; works even when other windows cover it and never activates it; "
             "region/display/annotation do not apply). "
             "Use Snapshot when you need labelled interactive elements."
@@ -113,7 +113,7 @@ def register(mcp: Any) -> None:
             "(existing files are never overwritten). Use label ids from the output with Click/Type/Scroll. "
             "Set use_dom=True for a worker-launched browser with CDP attached to list page DOM elements instead of "
             "UIA. Hidden-desktop limitations: GPU/Canvas, some WPF and Store/UWP apps may not render or expose UIA. "
-            "target='shared:<share_id>' snapshots a user-owned real-desktop window (PrintWindow + read-only UIA, "
+            "target='shared:<share_id>' snapshots the shared target (Route 3: full virtual-display frame + merged read-only UIA of all allowed windows on that display; Route 2: real-desktop window PrintWindow + read-only UIA, "
             "client-area elements; works even when other windows cover it; labels are used with Click/Type/Scroll "
             "using the same target)."
         ),

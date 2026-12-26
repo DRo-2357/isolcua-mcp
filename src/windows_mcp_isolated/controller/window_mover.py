@@ -351,7 +351,14 @@ def place_new_window_on_display(
     if not ok:
         raise WindowMoveError("SetWindowPlacement was rejected for the new window.", reason="place_failed")
     if not _wait_for_display(hwnd, display, timeout_s=timeout_s, require_visible=not keep_hidden, api_mod=a):
-        raise WindowMoveError("The new window did not land on the virtual display.", reason="place_failed")
+        # Some WinUI/packaged windows ignore a hidden SetWindowPlacement; try an
+        # explicit no-activate move/resize before giving up (still never activates).
+        try:
+            a.set_window_pos(hwnd, 0, left, top, width, height, SWP_NOZORDER | SWP_NOACTIVATE)
+        except Exception:
+            pass
+        if not _wait_for_display(hwnd, display, timeout_s=timeout_s, require_visible=not keep_hidden, api_mod=a):
+            raise WindowMoveError("The new window did not land on the virtual display.", reason="place_failed")
     try:
         live = a.get_window_rect(hwnd).to_dict()
     except Exception:

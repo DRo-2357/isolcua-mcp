@@ -72,6 +72,20 @@ def test_type_insert_unicode_surrogate_pair_and_newline_normalization(tmp_path, 
     assert result["length_after"] == 4
 
 
+def test_richedit_selection_positions_count_paragraph_break_as_one_unit(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, _sid, _fake = make_world(tmp_path, monkeypatch)
+    # RichEditD2DPT: WM_GETTEXT reports "line1\r\n" (7 units) while EM_GETSEL after
+    # the paragraph break reports 6 (the internal unit count).  The normalized
+    # variant must match the real read-back so insert-at-caret stays verified.
+    variants = manager._expected_after_insert_variants("line1\r\n", (6, 6), "line2")
+    texts = [variant[0] for variant in variants]
+    assert "line1\nline2" in texts
+    # Real Notepad RichEditD2DPT read-back (exact three lines, Chinese) matches the
+    # normalized variant constructed from the internal selection indices.
+    variants2 = manager._expected_after_insert_variants("你好，我是isolcua\r\n", (13, 13), "这里是直接键入测试")
+    assert "你好，我是isolcua\n这里是直接键入测试" in [variant[0] for variant in variants2]
+
+
 def test_type_readback_mismatch_is_explicit_failure(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     manager, sid, fake = make_world(tmp_path, monkeypatch)
     fake.fail_replace = True

@@ -57,6 +57,7 @@ class FakeWin32:
         self.closed_handles: list[int] = []
         self.posts: list[tuple] = []
         self.shows: list[tuple] = []
+        self.process_paths: dict[int, str] = {}
         # existing baseline window on the physical desktop
         self.windows[111] = {"pid": 999, "class": "Baseline", "title": "Baseline", "visible": True, "iconic": False, "owner": 0, "exstyle": 0, "rect": _Rect(0, 0, 100, 100), "placement": {"showCmd": 1}}
 
@@ -117,6 +118,15 @@ class FakeWin32:
 
     def get_process_tree_pids(self, pid):
         return {int(pid)}
+
+    def get_process_path(self, pid):
+        return self.process_paths.get(int(pid), "")
+
+    def set_window_pos(self, hwnd, insert_after=0, x=0, y=0, cx=0, cy=0, flags=0):
+        self.events.append(("set_window_pos", int(hwnd), x, y, cx, cy, flags))
+        if int(hwnd) in self.windows:
+            self.windows[int(hwnd)]["rect"] = _Rect(int(x), int(y), int(x) + int(cx), int(y) + int(cy))
+        return True
 
     def enum_windows(self):
         return list(self.windows.keys())
@@ -294,6 +304,7 @@ def test_launch_multiple_top_level_windows_all_placed(tmp_path, monkeypatch: pyt
             {"class": "Notepad", "title": "Main"},
             {"class": "Notepad", "title": "Panel"},
             {"class": "Shell_TrayWnd", "title": "Taskbar"},
+            {"class": "GDI+ Hook Window Class", "title": "GDI+ Window (dummy.exe)"},
         ],
     )
     monkeypatch.setattr(launcher, "POLL_INTERVAL_S", 0.001)
@@ -302,7 +313,27 @@ def test_launch_multiple_top_level_windows_all_placed(tmp_path, monkeypatch: pyt
     assert sorted(w["hwnd"] for w in result["windows"]) == [7000, 7001]
     assert all(fake.windows[h]["visible"] for h in (7000, 7001))
     assert all(fake._monitor(fake.windows[h]["rect"])["device"] == display["device"] for h in (7000, 7001))
-    assert all(w["hwnd"] != 7002 for w in result["windows"])
+    assert all(w["hwnd"] not in {7002, 7003} for w in result["windows"])
+
+
+def test_launch_adopts_new_same_name_window_after_activation_stub_exits_zero(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    display = _display()
+    # Windows 11 inbox notepad.exe may exit 0 after handing off to the packaged app.
+    fake = FakeWin32(display, windows=[{"pid": 6100, "class": "Notepad", "title": "Untitled - Notepad"}])
+    fake.exited = True
+    fake.exit_code = 0
+    fake.process_paths[6100] = r"C:\Program Files\WindowsApps\FakeNotepad\Notepad.exe"
+    monkeypatch.setattr(launcher, "POLL_INTERVAL_S", 0.001)
+    monkeypatch.setattr(launcher, "STABLE_WINDOW_S", 0.01)
+    exe = tmp_path / "Notepad.exe"
+    exe.write_bytes(b"MZ")
+    target = launcher.resolve_launch_target(executable=str(exe))
+    result = launcher.launch_on_virtual_desktop(target, display, wait_timeout=0.5, api_mod=fake)
+    assert result["ok"] is True
+    assert [w["pid"] for w in result["windows"]] == [6100]
+    assert set(result["launched_pids"]) == {6000, 6100}
+    assert fake.windows[7000]["visible"] is True
+    assert fake._monitor(fake.windows[7000]["rect"])["device"] == display["device"]
 
 
 def test_launch_flash_observed_when_app_shows_before_placement(tmp_path) -> None:

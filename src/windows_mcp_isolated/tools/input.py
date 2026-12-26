@@ -513,7 +513,9 @@ def register(mcp: Any) -> None:
             "held keys across calls (pressed_keys), repeat (N main-key presses) or hold_ms (auto-repeat for a duration, "
             "mutually exclusive with repeat>1). Standard Win32/Edit/browser shortcuts may work; DirectInput/Raw Input/"
             "game/anti-cheat apps are explicitly unsupported/unreliable and physical input is never used. Returned "
-            "results are unverified (posted input_model)."
+            "results are unverified (posted input_model). Posted messages do not update the target thread's "
+            "GetKeyState modifier state, so Ctrl/Shift/Alt shortcuts may be ignored or treated as plain keys by apps "
+            "that check GetKeyState (plain keys/arrows/Backspace/Enter work in standard controls)."
         ),
         annotations=ToolAnnotations(
             title="Shortcut",

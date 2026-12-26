@@ -2912,14 +2912,37 @@ class VirtualDesktopManager:
         return data[s * 2 : e * 2].decode("utf-16-le", errors="surrogatepass")
 
     @classmethod
-    def _expected_after_insert(cls, current: str, sel: tuple[int, int], inserted: str) -> tuple[str, tuple[int, int]]:
+    def _expected_after_insert_variants(cls, current: str, sel: tuple[int, int], inserted: str) -> list[tuple[str, tuple[int, int]]]:
+        """Expected normalized read-back variants.
+
+        Standard EDIT selection indices count the display text (CRLF as two UTF-16
+        units) while RichEditD2DPT counts a paragraph break as one internal unit
+        (WM_GETTEXT expands it to CRLF).  Accept either mapping so verification is
+        exact for both control families.
+        """
         s, e = int(sel[0]), int(sel[1])
         if e < s:
             s, e = e, s
-        before = cls._utf16_slice(current, 0, s)
-        after = cls._utf16_slice(current, e, None)
-        expected = before + str(inserted).replace("\r\n", "\n").replace("\r", "\n") + after
-        return cls._normalize_text(expected), (s + cls._utf16_len(inserted), s + cls._utf16_len(inserted))
+        inserted_norm = str(inserted).replace("\r\n", "\n").replace("\r", "\n")
+        bases = [str(current or "")]
+        normalized_current = cls._normalize_text(current or "")
+        if normalized_current != bases[0]:
+            bases.append(normalized_current)
+        variants: list[tuple[str, tuple[int, int]]] = []
+        seen: set[str] = set()
+        for base in bases:
+            before = cls._utf16_slice(base, 0, s)
+            after = cls._utf16_slice(base, e, None)
+            expected = cls._normalize_text(before + inserted_norm + after)
+            caret = (s + cls._utf16_len(inserted), s + cls._utf16_len(inserted))
+            if expected not in seen:
+                seen.add(expected)
+                variants.append((expected, caret))
+        return variants
+
+    @classmethod
+    def _expected_after_insert(cls, current: str, sel: tuple[int, int], inserted: str) -> tuple[str, tuple[int, int]]:
+        return cls._expected_after_insert_variants(current, sel, inserted)[0]
 
     def _resolve_focus_target_locked(self, session: VirtualDesktopSession, *, x: int | None = None, y: int | None = None) -> int:
         if x is not None and y is not None:
@@ -3066,7 +3089,8 @@ class VirtualDesktopManager:
                         end_units = self._utf16_len(current)
                         sel = (end_units, end_units)
                         notes.append("EM_GETSEL was unavailable; assumed the caret was at the end for verification.")
-            expected_text, expected_caret = self._expected_after_insert(current_for_expected, sel, inserted_edit)
+            expected_variants = self._expected_after_insert_variants(current_for_expected, sel, inserted_edit)
+            expected_text, expected_caret = expected_variants[0]
             if mode == "insert":
                 method = "em_replacesel"
                 result = api.send_message_string(target, api.EM_REPLACESEL, 0, inserted_edit, timeout_ms=1000)
@@ -3083,16 +3107,20 @@ class VirtualDesktopManager:
                         time.sleep(int(interval_ms) / 1000.0)
             if press_enter:
                 self._send_shortcut_locked(session, target, vdd_input.parse_shortcut("enter"), action="press")
-                expected_text = expected_text + "\n"
-                expected_caret = (expected_caret[0] + 2, expected_caret[1] + 2)
+                expected_variants = [
+                    (expected + "\n", (caret[0] + 2, caret[1] + 2))
+                    for expected, caret in expected_variants
+                ]
+                expected_text, expected_caret = expected_variants[0]
+            expected_set = {expected for expected, _caret in expected_variants}
             deadline = time.monotonic() + (0.5 if (method == "post_wm_char" or press_enter) else 0.0)
             readback = api.get_control_text(target, timeout_ms=800)
             readback_norm = self._normalize_text(readback or "")
-            while readback_norm != expected_text and time.monotonic() < deadline:
+            while readback_norm not in expected_set and time.monotonic() < deadline:
                 time.sleep(0.02)
                 readback = api.get_control_text(target, timeout_ms=800)
                 readback_norm = self._normalize_text(readback or "")
-            if readback is None or readback_norm != expected_text:
+            if readback is None or readback_norm not in expected_set:
                 raise WMISError(
                     INPUT_NOT_VERIFIED,
                     "Read-back after direct text insertion did not match the expected text.",
@@ -3258,7 +3286,9 @@ class VirtualDesktopManager:
             cls = str(api.get_class_name(target) or "")
             note = (
                 f"Posted WM_KEYDOWN/WM_KEYUP sequence for {shortcut!r} ({action}) with VK/scan-code/extended lParams to "
-                f"the focused window on the virtual desktop; modifiers depend on the target's own message loop. "
+                f"the focused window on the virtual desktop. Plain keys/arrows/Backspace/Enter work in standard controls, "
+                "but posted messages do not update the target thread's GetKeyState modifier state (verified: modifier "
+                "GetKeyState stays false), so Ctrl/Shift/Alt shortcuts may be ignored or treated as plain keys. "
                 "DirectInput/Raw Input/games/anti-cheat programs may ignore posted key messages and are not supported."
             )
             if action == "up":
@@ -3466,18 +3496,20 @@ class VirtualDesktopManager:
                             sel = (length_units, length_units)
                         else:
                             sel = (int(sel_before[0]), int(sel_before[1])) if sel_before is not None else (self._utf16_len(current), self._utf16_len(current))
-                    expected_text, expected_caret = self._expected_after_insert(current_for_expected, sel, text)
+                    expected_variants = self._expected_after_insert_variants(current_for_expected, sel, text)
+                    expected_text, expected_caret = expected_variants[0]
+                    expected_set = {expected for expected, _caret in expected_variants}
                     pasted = api.send_message_timeout(target, 0x0302, 0, 0, timeout_ms=1000)  # WM_PASTE
                     if pasted is None:
                         raise WMISError(UNSUPPORTED_INTERACTION, "WM_PASTE was rejected or timed out.")
                     deadline = time.monotonic() + 0.6
                     readback = api.get_control_text(target, timeout_ms=800)
                     readback_norm = self._normalize_text(readback or "")
-                    while readback_norm != expected_text and time.monotonic() < deadline:
+                    while readback_norm not in expected_set and time.monotonic() < deadline:
                         time.sleep(0.02)
                         readback = api.get_control_text(target, timeout_ms=800)
                         readback_norm = self._normalize_text(readback or "")
-                    if readback is None or readback_norm != expected_text:
+                    if readback is None or readback_norm not in expected_set:
                         raise WMISError(
                             INPUT_NOT_VERIFIED,
                             "Read-back after WM_PASTE did not match the expected text.",

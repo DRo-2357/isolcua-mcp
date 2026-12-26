@@ -52,6 +52,10 @@ EXCLUDED_WINDOW_CLASSES = {
     "ApplicationManager_ImmersiveShellWindow",
     "Windows.UI.Core.CoreWindow",
     "EdgeUiInputTopWndClass",
+    # Framework helper/message windows that are not the app's real top-level UI:
+    "GDI+ Hook Window Class",
+    "OleMainThreadWndClass",
+    "InputSiteWindowClass",
 }
 EXPLORER_WINDOW_CLASSES = {"CabinetWClass", "ExploreWClass"}
 
@@ -171,7 +175,14 @@ def _add_stage(stages: dict[str, float], name: str, started: float) -> None:
     stages[name] = round((time.perf_counter() - started) * 1000.0, 1)
 
 
-def _is_launch_candidate(a: Any, hwnd: int, *, tree_pids: set[int], owned: bool) -> bool:
+def _is_launch_candidate(
+    a: Any,
+    hwnd: int,
+    *,
+    tree_pids: set[int],
+    owned: bool,
+    fallback_exe_name: str = "",
+) -> bool:
     try:
         if not a.is_window(hwnd):
             return False
@@ -180,7 +191,18 @@ def _is_launch_candidate(a: Any, hwnd: int, *, tree_pids: set[int], owned: bool)
             return False
         if owned:
             pid = int(a.get_window_pid(hwnd))
-            if pid not in tree_pids:
+            matched = pid in tree_pids
+            if not matched and fallback_exe_name:
+                # Windows 11 inbox notepad.exe is an app-activation stub that may hand
+                # off to the packaged app and exit with code 0.  Adopt a brand-new
+                # top-level window of a process with the same executable name.
+                try:
+                    exe_path = str(a.get_process_path(pid) or "")
+                    exe_name = exe_path.replace("/", "\\").split("\\")[-1].lower()
+                    matched = bool(exe_name) and exe_name == fallback_exe_name
+                except Exception:
+                    matched = False
+            if not matched:
                 return False
         else:
             if cls not in EXPLORER_WINDOW_CLASSES:
@@ -194,7 +216,8 @@ def _is_launch_candidate(a: Any, hwnd: int, *, tree_pids: set[int], owned: bool)
         except Exception:
             pass
         rect = a.get_window_rect(hwnd)
-        if int(rect.width()) <= 0 or int(rect.height()) <= 0:
+        # Real app windows are larger than a 1x1 helper surface (e.g. GDI+ hook windows).
+        if int(rect.width()) <= 1 or int(rect.height()) <= 1:
             return False
         return True
     except Exception:
@@ -292,21 +315,41 @@ def launch_on_virtual_desktop(
 
         deadline = time.monotonic() + timeout
         last_new_at: float | None = None
+        target_exe_name = target.executable.name.lower()
+        root_exit_code: int | None = None
+        root_exited_zero = False
         while True:
             now = time.monotonic()
             if now >= deadline:
                 break
+            if owned:
+                try:
+                    if a.wait_process(proc_handle, 0) == int(getattr(a, "WAIT_OBJECT_0", 0)):
+                        root_exit_code = a.get_process_exit_code(proc_handle)
+                        if root_exit_code == 0:
+                            root_exited_zero = True
+                        elif not windows_out:
+                            raise WMISError(
+                                APPLICATION_LAUNCH_FAILED,
+                                f"Application exited before creating a top-level window (pid={pid}, exit_code={root_exit_code}).",
+                                details={"pid": pid, "exit_code": root_exit_code},
+                            )
+                except WMISError:
+                    raise
+                except Exception:
+                    pass
             tree_pids: set[int] = {int(pid)}
             if owned:
                 try:
                     tree_pids = {int(p) for p in a.get_process_tree_pids(pid)}
                 except Exception:
                     tree_pids = {int(pid)}
+            fallback_name = target_exe_name if root_exited_zero else ""
             for hwnd in a.enum_windows():
                 hwnd_i = int(hwnd)
                 if hwnd_i in baseline or hwnd_i in created_hwnds:
                     continue
-                if not _is_launch_candidate(a, hwnd_i, tree_pids=tree_pids, owned=owned):
+                if not _is_launch_candidate(a, hwnd_i, tree_pids=tree_pids, owned=owned, fallback_exe_name=fallback_name):
                     continue
                 created_hwnds.append(hwnd_i)
                 last_new_at = time.monotonic()
@@ -319,15 +362,25 @@ def launch_on_virtual_desktop(
                 except Exception:
                     pass
                 t_place = clock()
-                try:
-                    placed = place_new_window_on_display(hwnd_i, display, keep_hidden=True, api_mod=a)
-                except WindowMoveError as exc:
+                placed = None
+                place_error: WindowMoveError | None = None
+                for attempt in range(3):
+                    try:
+                        placed = place_new_window_on_display(hwnd_i, display, keep_hidden=True, api_mod=a)
+                        break
+                    except WindowMoveError as exc:
+                        place_error = exc
+                        if exc.reason != "place_failed" or attempt >= 2:
+                            break
+                        sleep(0.08)
+                if placed is None:
                     _cleanup_failed_launch(a, owned=owned, job=job, proc_handle=proc_handle, hwnds=created_hwnds)
+                    assert place_error is not None
                     raise WMISError(
                         VDD_UNAVAILABLE,
-                        f"The launched window could not be placed on the virtual display: {exc}",
-                        details={"reason": exc.reason, "hwnd": hwnd_i, "result": exc.result},
-                    ) from exc
+                        f"The launched window could not be placed on the virtual display: {place_error}",
+                        details={"reason": place_error.reason, "hwnd": hwnd_i, "result": place_error.result},
+                    ) from place_error
                 _add_stage(stages, "place", t_place)
                 t_show = clock()
                 try:
@@ -384,29 +437,16 @@ def launch_on_virtual_desktop(
                 )
             if windows_out and last_new_at is not None and (time.monotonic() - last_new_at) >= STABLE_WINDOW_S:
                 break
-            if owned and not windows_out:
-                try:
-                    if a.wait_process(proc_handle, 0) == int(getattr(a, "WAIT_OBJECT_0", 0)):
-                        code = a.get_process_exit_code(proc_handle)
-                        raise WMISError(
-                            APPLICATION_LAUNCH_FAILED,
-                            f"Application exited before creating a top-level window (pid={pid}, exit_code={code}).",
-                            details={"pid": pid, "exit_code": code},
-                        )
-                except WMISError:
-                    raise
-                except Exception:
-                    pass
             sleep(POLL_INTERVAL_S)
 
         if not windows_out:
             if owned:
                 try:
-                    exited = a.wait_process(proc_handle, 0) == int(getattr(a, "WAIT_OBJECT_0", 0))
+                    exited = root_exited_zero or a.wait_process(proc_handle, 0) == int(getattr(a, "WAIT_OBJECT_0", 0))
                 except Exception:
-                    exited = False
+                    exited = root_exited_zero
                 if exited:
-                    code = a.get_process_exit_code(proc_handle)
+                    code = root_exit_code if root_exit_code is not None else a.get_process_exit_code(proc_handle)
                     raise WMISError(
                         APPLICATION_LAUNCH_FAILED,
                         f"Application exited before creating a top-level window (pid={pid}, exit_code={code}).",

@@ -289,9 +289,9 @@ OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
 - `App(mode="launch")` 只解析经典 exe（PATH / App Paths），不使用 ShellExecute/Start Menu；Store/UWP/执行别名/`explorer.exe` 明确拒绝。
 - 应用自身的 Ctrl+C/Ctrl+V 菜单操作仍可能触及系统剪贴板；本项目的 `Type`/`Clipboard` 默认走私有剪贴板（Route 1 与 VDD 会话私有）。唯一例外是调用方显式传 `Clipboard(target="vdd", mode="paste", use_system_clipboard=True)` 时临时保存/写入/恢复系统剪贴板**文本**（非文本格式不保留；恢复失败返回 `restored=false` 与告警，不静默声称成功）。
 - **路线 3 输入能力矩阵与限制**（全部通过 posted/sent 窗口消息，绝不使用物理键鼠/系统剪贴板/UIA 写入）：
-  - 标准 Win32 EDIT/RichEdit/Notepad：`Type` 默认 `mode="insert"` 用 `EM_REPLACESEL` 在当前 caret/选区插入并回读校验（不再用 `WM_SETTEXT` 整篇重写）；`mode="char"` 逐 UTF-16 `WM_CHAR`；`Shortcut` posted `WM_KEYDOWN/WM_KEYUP`（VK/scan-code/lParam/修饰键顺序均可配置），标准快捷键实测为准；`Clipboard` 私有粘贴走同样的插入通道并回读；
+  - 标准 Win32 EDIT/RichEdit/Notepad：`Type` 默认 `mode="insert"` 用 `EM_REPLACESEL` 在当前 caret/选区插入并回读校验（不再用 `WM_SETTEXT` 整篇重写）；`mode="char"` 逐 UTF-16 `WM_CHAR`；`Shortcut` posted `WM_KEYDOWN/WM_KEYUP`（VK/scan-code/lParam/修饰键顺序均可配置）——真实冒烟确认：普通字符、左右方向键、Backspace、Enter 在标准 EDIT/RichEditD2DPT（Notepad）中生效；但 **posted 消息不会更新目标线程的 `GetKeyState` 修饰键状态**（fixture 实测 `control/shift/alt` 均为 false），真实 Notepad/EDIT 中 posted `Ctrl+A` 被当作普通字符 `a` 插入而不是全选；因此 Ctrl/Shift/Alt 组合快捷键不保证生效（工具结果带明确限制说明，需用应用菜单/鼠标或 `Clipboard` 私有通道完成对应操作）；`Clipboard` 私有粘贴走同样的插入通道并回读；
   - Edge/Chromium 普通网页控件：点击/右键/中键/滚轮沿用 posted 消息；`Type`/`Shortcut` 走 posted 消息结果标 `unverified`，页面是否响应由应用决定，需用 `Snapshot` 复核；Chromium 独立菜单按整屏坐标点击；私有 `Clipboard` 粘贴是文本插入语义，不触发页面内部 Ctrl+V 逻辑；
-  - **Win11 Explorer 桌面弹出菜单**（`Microsoft.UI.Content.PopupWindowSiteBridge`）：posted 鼠标消息不可用，结果附 `limitations=["win11_desktop_popup_posted_mouse_unsupported"]` 与说明；桌面菜单功能请改用键盘快捷键（如 `Shift+F10`）或其他工具；**Edge/浏览器右键菜单/书签菜单保持支持**；
+  - **Win11 Explorer 桌面弹出菜单**（`Microsoft.UI.Content.PopupWindowSiteBridge`）：posted 鼠标消息不可用，结果附 `limitations=["win11_desktop_popup_posted_mouse_unsupported"]` 与说明；桌面菜单功能请改用键盘快捷键（如 `Shift+F10`，修饰键仍受 posted `GetKeyState` 限制）或其他工具；**Edge/浏览器右键菜单/书签菜单保持支持**；
   - **Explorer OLE 文件拖放**：通用拖动引擎仍会发送同顶层窗口的 down→分段 move→up 序列，但 OLE 拖放可能忽略 posted 消息，返回 `limitations=["explorer_ole_file_drag_may_be_ignored"]`，不作为验收目标（可用剪切/粘贴快捷键替代，绝不回退物理输入）;
   - **DirectInput/Raw Input/游戏/反作弊**：posted 键鼠消息不保证能被读取，明确不支持/不可靠，绝不回退物理输入；Qt/自定义自绘控件只能观察/未验证。
 - 隐藏桌面 UIA 在部分应用较慢，已带节点预算、超时与重试上限。

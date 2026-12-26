@@ -245,6 +245,8 @@ class VddPrivateClipboard:
 # ---------------------------------------------------------------------------
 POSTED_KEY_LIMITATIONS = [
     "posted key messages may be ignored by DirectInput/Raw Input/games/anti-cheat apps",
+    "posted key messages do not update the target thread's async key state (GetKeyState); "
+    "Ctrl/Shift/Alt shortcuts may be ignored or treated as plain keys by apps that check GetKeyState",
 ]
 POSTED_MOUSE_LIMITATIONS = [
     "posted mouse messages are delivered asynchronously; verify with a fresh Snapshot",
@@ -253,7 +255,8 @@ WIN11_DESKTOP_POPUP_CLASS = "Microsoft.UI.Content.PopupWindowSiteBridge"
 WIN11_DESKTOP_POPUP_LIMITATION = "win11_desktop_popup_posted_mouse_unsupported"
 WIN11_DESKTOP_POPUP_NOTE = (
     "Windows 11 Explorer desktop popup menus (Microsoft.UI.Content.PopupWindowSiteBridge) cannot be "
-    "driven with posted messages; use keyboard shortcuts (e.g. Shift+F10) or another tool instead. "
+    "driven with posted messages; try keyboard shortcuts (e.g. Shift+F10, subject to posted GetKeyState "
+    "modifier limitations) or another tool instead. "
     "Browser/Edge right-click menus remain supported."
 )
 EXPLORER_FILE_DRAG_LIMITATION = "explorer_ole_file_drag_may_be_ignored"

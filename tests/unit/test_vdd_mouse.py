@@ -59,8 +59,12 @@ def test_hold_keeps_pointer_down_until_release(tmp_path, monkeypatch: pytest.Mon
     assert seen_down_during_sleep[: len(seen_down_during_sleep) - 1] and all(seen_down_during_sleep[:-1])
     assert seen_down_during_sleep[-1] is False  # after-action settle sleep happens after release
     msgs = [m for _, m, _, _ in fake.posts]
-    assert msgs[0] == fake.WM_MOUSEMOVE and msgs[1] == fake.WM_LBUTTONDOWN and msgs[-1] == fake.WM_LBUTTONUP
+    # Hold presses directly: a zero-button hover move would make Chromium call
+    # TrackMouseEvent(TME_LEAVE) and Windows post WM_MOUSELEAVE (physical cursor not
+    # on the VDD), which cancels page long-press timers (e.g. Bilibili triple like).
+    assert msgs[0] == fake.WM_LBUTTONDOWN and msgs[-1] == fake.WM_LBUTTONUP
     assert all(m in {fake.WM_MOUSEMOVE, fake.WM_LBUTTONDOWN, fake.WM_LBUTTONUP} for m in msgs)
+    assert not any(m == fake.WM_MOUSEMOVE and w == 0 for _, m, w, _ in fake.posts)
     # Keep-alive moves during hold carry MK_LBUTTON.
     assert any(m == fake.WM_MOUSEMOVE and w == 0x0001 for _, m, w, _ in fake.posts)
     assert session.pointer["down"] is False and session.pointer["press_seq"] >= 1
@@ -101,6 +105,20 @@ def test_drag_generic_buttons_moves_and_pointer(tmp_path, monkeypatch: pytest.Mo
     assert session.pointer["seq"] >= 7
     step_sleeps = [item for item in sleep_calls if item < 0.1]
     assert len(step_sleeps) == 4 and all(abs(item - 0.02) < 1e-6 for item in step_sleeps)
+
+
+def test_drag_with_hold_presses_before_any_move(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, sid, fake = make_world(tmp_path, monkeypatch)
+    sleeps: list[float] = []
+    monkeypatch.setattr(vdm.time, "sleep", lambda s: sleeps.append(float(s)))
+    fake.posts.clear()
+    result = manager.drag(sid, (1950, 50), (1950, 50), button="left", steps=1, hold_ms=150, duration_ms=0)
+    assert result["hold_ms"] == 150
+    assert sleeps and sleeps[0] == 0.15  # press hold happens before the after-action settle sleep
+    msgs = [(m, w) for _, m, w, _ in fake.posts]
+    assert msgs[0] == (fake.WM_LBUTTONDOWN, 0x0001)
+    assert not any(m == fake.WM_MOUSEMOVE and w == 0 for m, w in msgs)
+    assert msgs[-1] == (fake.WM_LBUTTONUP, 0)
 
 
 def test_drag_default_steps_and_duration(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:

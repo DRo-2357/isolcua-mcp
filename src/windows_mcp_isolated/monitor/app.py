@@ -1793,7 +1793,10 @@ class MonitorWindow(QMainWindow):
         self._refresh_status_text()
         self._update_fps_label()
         state = str(status.get("state") or "")
-        if state in {"stopped", "failed"}:
+        # A stopped/failed hidden desktop does not end the monitor while Route 2/3 work
+        # (a pending VDD request, an active share/VDD session or an in-flight approval)
+        # still needs this window. Auto-quit only when no shared work remains.
+        if state in {"stopped", "failed"} and not self._has_shared_work():
             QTimer.singleShot(250, self._finish_quit)
 
     def _resolve_approval_states(self) -> None:
@@ -2267,15 +2270,24 @@ class MonitorWindow(QMainWindow):
         self._update_controls()
         self.client.post_control("set_preview_fps", fps=float(value), timeout=8.0)
 
-    def _has_live_work(self) -> bool:
-        state = str(self._status.get("state") or "idle")
+    @staticmethod
+    def _approval_is_approving(approval: Any) -> bool:
+        return isinstance(approval, dict) and str(approval.get("state") or "") == "approving"
+
+    def _has_shared_work(self) -> bool:
+        """Route 2/3 work that still needs the monitor even if the hidden desktop is stopped."""
         return (
-            state in {"running", "paused"}
-            or bool(self._shared_sessions)
+            bool(self._shared_sessions)
             or self._shared_pending is not None
+            or self._approval_is_approving(self._shared_approval)
             or bool(self._vdd_sessions)
             or self._vdd_pending is not None
+            or self._approval_is_approving(self._vdd_approval)
         )
+
+    def _has_live_work(self) -> bool:
+        state = str(self._status.get("state") or "idle")
+        return state in {"running", "paused"} or self._has_shared_work()
 
     def _on_tray_exit(self, *_: Any) -> None:
         """Tray Exit is the single exit entry point: it closes the session and all shares."""

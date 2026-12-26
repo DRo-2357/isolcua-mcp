@@ -822,6 +822,71 @@ def test_preview_server_spawns_monitor_once_per_session(monkeypatch, tmp_path) -
     assert len(launched) == 3
 
 
+def test_preview_server_launches_monitor_for_vdd_request_while_stopped(monkeypatch, tmp_path) -> None:
+    launched: list[list[str]] = []
+
+    class FakeProc:
+        pid = 4343
+
+        def poll(self):
+            return None
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+    def fake_popen(cmd, **kwargs):
+        launched.append(list(cmd))
+        return FakeProc()
+
+    monkeypatch.setattr("windows_mcp_isolated.preview.server.subprocess.Popen", fake_popen)
+    settings = Settings(preview=True, monitor=True, runtime_dir=tmp_path / "runtime", preview_max_width=0)
+    session = IsolationSession(settings)
+
+    class FakeLifecycle:
+        managed = True
+        lifecycle_mode = "monitor"
+
+        def __init__(self) -> None:
+            self._last_error = ""
+            self.calls: list[tuple] = []
+
+        def ensure_state(self, running, visible=None, *, force=False):
+            self.calls.append(("ensure", bool(running), visible))
+            return {"ok": True, "attached": bool(running), "lifecycle_mode": "monitor"}
+
+        def reconcile_startup(self):
+            return {"attached": False}
+
+        def status(self):
+            attached = bool(self.calls and self.calls[-1][0] == "ensure" and self.calls[-1][1])
+            return {"attached": attached, "lifecycle_mode": "monitor", "last_error": ""}
+
+    fake_lifecycle = FakeLifecycle()
+    session.display_lifecycle = fake_lifecycle  # type: ignore[assignment]
+    released: list[bool] = []
+    monkeypatch.setattr(session, "on_monitor_exited", lambda: released.append(True))
+    preview = PreviewServer(session, settings)
+    stopped_status = {
+        "state": "stopped",
+        "session_id": None,
+        "shared": {},
+        "virtual_desktop": {"pending_request": {"id": 1, "kind": "virtual_desktop"}, "approval": None, "sessions": []},
+    }
+    preview._ensure_monitor(stopped_status)
+    assert len(launched) == 1, "a stopped hidden desktop must still launch the monitor for a pending VDD request"
+    assert preview._monitor_sid == "shared"
+    assert preview._vdd_monitor_running is True
+    assert ("ensure", True, True) in fake_lifecycle.calls
+    assert released == []
+    # Repeated state broadcast for the same pending request must not spawn another monitor.
+    preview._ensure_monitor(stopped_status)
+    assert len(launched) == 1
+    # Once the pending request is gone, the stopped state terminates the monitor and detaches VDD.
+    preview._ensure_monitor({"state": "stopped", "session_id": None, "shared": {}, "virtual_desktop": {"pending_request": None, "approval": None, "sessions": []}})
+    assert preview._vdd_monitor_running is False
+    assert released == [True]
+
+
 def test_preview_client_unwraps_frame_meta_before_emitting(monkeypatch) -> None:
     _app()
     import json
@@ -1083,6 +1148,75 @@ def test_vdd_permission_request_buttons_loading_and_source(monkeypatch) -> None:
         assert "还原" in window.status_label.toolTip()
     finally:
         window._finish_quit()
+
+
+def test_stopped_desktop_does_not_quit_monitor_while_shared_or_vdd_work_remains(monkeypatch) -> None:
+    """Regression: a VDD request made while the hidden desktop is stopped must not
+    be cancelled because the freshly launched monitor auto-quit on state=stopped."""
+    window = _make_window(debug=False)
+    try:
+        finishes: list[str] = []
+        monkeypatch.setattr(window, "_finish_quit", lambda: finishes.append("quit"))
+
+        def pump(seconds: float = 0.4) -> None:
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                _app().processEvents()
+                time.sleep(0.01)
+
+        pending = {
+            "id": 7,
+            "kind": "virtual_desktop",
+            "scope": "interact",
+            "reason": "整屏观察",
+            "remaining_seconds": 8.0,
+        }
+        stopped_pending = _status("user", state="stopped")
+        stopped_pending["virtual_desktop"] = {"pending_request": pending, "approval": None, "sessions": []}
+        window._on_state(stopped_pending)
+        pump()
+        assert finishes == [], "monitor quit while a VDD permission request was pending"
+        assert window._vdd_pending is not None
+
+        # In-flight approval and an active VDD session also keep the stopped-desktop monitor alive.
+        approving = _status("user", state="stopped")
+        approving["virtual_desktop"] = {
+            "pending_request": None,
+            "approval": {"approval_id": "av1", "request_id": 7, "source": "user_click", "state": "approving"},
+            "sessions": [],
+        }
+        window._on_state(approving)
+        pump()
+        assert finishes == []
+
+        active = _status("user", state="stopped")
+        active["virtual_desktop"] = {
+            "pending_request": None,
+            "approval": {"approval_id": "av1", "request_id": 7, "source": "user_click", "state": "approved"},
+            "sessions": [_vdd_session()],
+        }
+        window._on_state(active)
+        pump()
+        assert finishes == []
+
+        shared = _status("user", state="stopped")
+        shared["shared"] = {
+            "pending_request": {"id": 3, "title": "Edge", "exe": "msedge.exe", "pid": 1, "scope": "interact", "remaining_seconds": 6.0},
+            "sessions": [],
+        }
+        window._on_state(shared)
+        pump()
+        assert finishes == []
+
+        # Only after all shared/VDD work ends may the stopped monitor auto-quit.
+        done = _status("user", state="stopped")
+        done["virtual_desktop"] = {"pending_request": None, "approval": None, "sessions": []}
+        done["shared"] = {"pending_request": None, "approval": None, "sessions": []}
+        window._on_state(done)
+        pump()
+        assert finishes == ["quit"]
+    finally:
+        MonitorWindow._finish_quit(window)
 
 
 def _vdd_session(session_id: str = "vdd1", **overrides) -> dict:

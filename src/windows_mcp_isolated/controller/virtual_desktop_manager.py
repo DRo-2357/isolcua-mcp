@@ -2665,7 +2665,15 @@ class VirtualDesktopManager:
             else:
                 spec = vdd_input.BUTTON_SPECS[button]
                 down, up, dbl, mk = spec
-                api.post_message(target, vdd_input.WM_MOUSEMOVE, 0, lp)
+                # A long press must not post a zero-button hover WM_MOUSEMOVE first:
+                # Chromium calls TrackMouseEvent(TME_LEAVE) on an uncaptured mouse move
+                # and, since the physical cursor is not on the virtual display, Windows
+                # posts WM_MOUSELEAVE almost immediately. Pages cancel long-press timers
+                # on mouseleave (observed on Bilibili's 3s one-click triple like button).
+                # Pressing directly lets the page's timer survive; keep-alive moves after
+                # the press carry MK_* while the pointer is tracked.
+                if hold <= 0:
+                    api.post_message(target, vdd_input.WM_MOUSEMOVE, 0, lp)
                 if clicks == 1:
                     api.post_message(target, down, mk, lp)
                     self._update_pointer(session, int(x), int(y), action="click", down=True, press=True)
@@ -2822,7 +2830,11 @@ class VirtualDesktopManager:
                 if hit_class in {"DirectUIHWND", "SysListView32", "SHELLDLL_DefView"}:
                     limitations.append(vdd_input.EXPLORER_FILE_DRAG_LIMITATION)
                     notes.append(vdd_input.EXPLORER_FILE_DRAG_NOTE)
-            api.post_message(current_target, vdd_input.WM_MOUSEMOVE, 0, start_lp)
+            # Hold drags use the same press-first sequence as click(hold_ms): a hover
+            # WM_MOUSEMOVE before the press makes Chromium post an immediate
+            # WM_MOUSELEAVE (physical cursor elsewhere), cancelling page long-press timers.
+            if hold <= 0:
+                api.post_message(current_target, vdd_input.WM_MOUSEMOVE, 0, start_lp)
             api.post_message(current_target, down, mk, start_lp)
             self._update_pointer(session, start[0], start[1], action="drag", down=True, press=True)
             if hold > 0:

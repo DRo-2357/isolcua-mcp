@@ -95,10 +95,12 @@ it at any time, and AI yields automatically as soon as the user touches it.
   VDD request/approval/active session remains (AI-launched windows/processes are
   left running and Windows moves them to the physical desktop; restore failures
   keep a retryable `restore_failed` session). The whole virtual monitor supports
-  the full posted input engine: `Click(hold_ms)` (long press, corrected
+  the full posted input engine: `Click(hold_ms)` (long press; presses directly
+  without a prior hover move so Chromium's immediate `WM_MOUSELEAVE` cannot cancel
+  page long-press timers such as Bilibili's one-click triple like; corrected
   `DOWN->UP->DBLCLK->UP` double-click), `Move(target='vdd', drag=True, ...)`
   generic left/middle/right-button drag with MK_* flags and per-step logical
-  pointer updates, `Type(target='vdd', mode='insert'|'char')` (EM_REPLACESEL with
+  pointer updates (a drag with `hold_ms > 0` also presses before its first move), `Type(target='vdd', mode='insert'|'char')` (EM_REPLACESEL with
   read-back for EDIT/RichEdit, never WM_SETTEXT; per-UTF-16 WM_CHAR streaming),
   `Shortcut(target='vdd')` (VK/scan-code key down/up, modifiers, repeat/hold,
   pressed keys across calls) and `Clipboard(target='vdd')` (per-session private

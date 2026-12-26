@@ -129,17 +129,57 @@ uv run isolcua-mcp doctor --probe
 
 **为什么需要**：MttVDD 驱动只要 PnP 设备 `ROOT\DISPLAY\0000`（`Virtual Display Driver`）处于启用状态，就会至少枚举 1 个虚拟显示器（驱动加载设置时把 count<1 强制回 1，命名管道也没有 unplug 命令）。仅用 `SetDisplayConfig` 把虚拟屏从当前活动拓扑移除，无法阻止用户按 `Win+P → 扩展` 或重启后 Windows 把仍然存在的虚拟屏重新加入拓扑。IsolCUA 的 device gate 在空闲时**禁用该 PnP 设备**，Route 3 需要时再启用，彻底消除 `Win+P` 复活与重启恢复。
 
-**一次性安装（用户手动，管理员 PowerShell；仅这一步需要 UAC）**：
+**前置条件**：
+- Windows 11 交互式用户会话（能操作桌面/计划任务），已按 §3.1 安装并配置好签名版 MttVDD 驱动（`ROOT\DISPLAY\0000` / `Virtual Display Driver` 正常在线，且为非主屏扩展虚拟屏）；
+- 项目目录已执行 `uv sync`；PowerShell 5.1（`powershell.exe`）可用；当前用户属于本地 `Administrators` 组（安装时通过 UAC 提权，日常运行与 IsolCUA 服务不需要管理员）；
+- 建议关闭正在运行的 IsolCUA VDD 会话后安装/升级 helper。helper 相关文件：
+  - `scripts\install-vdd-device-helper.ps1`：一次性管理员安装/升级脚本；
+  - `scripts\vdd-helper.ps1`：运行在受保护目录中的受限管道服务（安装脚本会复制到 `C:\Program Files\IsolCUA\vdd-helper\`）；
+  - `scripts\uninstall-vdd-device-helper.ps1`：只读 `-Status` 检查与卸载脚本。
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\install-vdd-device-helper.ps1
-```
+**一次性安装步骤（用户手动，管理员 PowerShell；仅安装这一步需要 UAC）**：
 
-安装脚本会：
-1. 在 `Get-PnpDevice -Class Display` 中确认唯一的 `Virtual Display Driver`（`ROOT\DISPLAY\*`，也支持 `-InstanceId` 显式指定并再次校验 Class/FriendlyName/HardwareID）；
-2. 复制 `scripts\vdd-helper.ps1` 到 `C:\Program Files\IsolCUA\vdd-helper\`，写入只读白名单 `allowed-devices.json`（仅该 InstanceId），并将目录 ACL 设为禁用继承：`Administrators`/`SYSTEM` 完全控制、`Users` 只读执行（普通用户不可改写 helper/白名单，避免提权后门）；不写 PATH；
-3. 注册计划任务 `IsolCUA VDD Device Helper`（当前用户、交互登录、最高权限 `RunLevel Highest`、登录自启、失败重启 3 次/每分钟、不设执行时限），动作只运行受保护目录中的 `vdd-helper.ps1`（`-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden`）；不注册系统服务；
-4. 启动 helper 并自检输出 JSON：`task_registered/task_state`、`ping/pong`、`device_status`、白名单与 ACL；助手就绪条件是 `\\.\pipe\wmis-vdd-device-helper` 返回 `ping.ok=true`。
+1. 确认 VDD 设备唯一且身份正确（只读检查）：
+
+   ```powershell
+   Get-PnpDevice -Class Display -PresentOnly |
+     Where-Object { $_.InstanceId -like 'ROOT\DISPLAY\*' -or $_.FriendlyName -eq 'Virtual Display Driver' } |
+     Select-Object InstanceId, FriendlyName, Status, Class, Problem
+   ```
+
+   正常应只返回一条 `ROOT\DISPLAY\0000` / `Virtual Display Driver`。如果系统里有多个类似显示设备，安装时用 `-InstanceId 'ROOT\DISPLAY\0000'` 显式指定（脚本仍会再次校验身份）。
+
+2. 以**管理员身份**打开 PowerShell（右键“终端/PowerShell → 以管理员身份运行”），在项目根目录执行（`<repo>` 替换为你的项目路径）：
+
+   ```powershell
+   Set-Location <repo>
+   powershell -ExecutionPolicy Bypass -File scripts\install-vdd-device-helper.ps1
+   # 可选参数：-InstanceId 'ROOT\DISPLAY\0000' 显式选择设备；-NoStart 只安装不立即启动
+   ```
+
+3. 安装脚本会：
+   - 在 `Get-PnpDevice -Class Display` 中确认唯一的 `Virtual Display Driver`（`ROOT\DISPLAY\*`，并校验 Display 类 GUID、设备描述与 `Root\MttVDD` 硬件 ID）；
+   - 复制 `scripts\vdd-helper.ps1` 到 `C:\Program Files\IsolCUA\vdd-helper\`，写入只读白名单 `allowed-devices.json`（仅该 InstanceId），并设置 ACL（禁用继承）：目录 `Administrators`/`SYSTEM` 完全控制、`Users` 只读执行；两个文件为 Admin/SYSTEM 完全控制 + Users 只读（普通用户不能改写 helper 或白名单，避免提权后门；升级时若发现旧文件 ACL 损坏会先 `takeown`/`icacls /reset` 修复并自检当前用户可读）；不写 PATH；
+   - 注册计划任务 `IsolCUA VDD Device Helper`（当前用户、交互登录、最高权限 `RunLevel Highest`、登录自启、失败重启 3 次/每分钟、不设执行时限），动作只运行受保护目录中的 `vdd-helper.ps1`（`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ...`）；不注册系统服务；
+   - 启动 helper 并自检，输出 JSON：`installed`、`task_registered`/`task_state`、`ping`、`device_status`、`whitelist` 与 `acl`。成功标准：退出码 0、`task_state="Running"`、`ping.ok=true`、`device_status.ok=true` 且 `identity_ok=true`。
+
+4. **让 MCP 接管设备**：若安装时 MCP/OpenCode 已在运行，请重启 MCP 会话（或下一次 `uv run isolcua-mcp serve` 启动时），其启动 `reconcile_startup()` 会执行一次 `VirtualDevice:disable`，使空闲 VDD 设备进入 `Disabled`。安装脚本本身不会假设 MCP 已重启。
+
+5. 安装后验证（无需管理员）：
+
+   ```powershell
+   # 只读检查任务 / 管道 / 白名单 / 设备状态
+   powershell -ExecutionPolicy Bypass -File scripts\uninstall-vdd-device-helper.ps1 -Status
+
+   # doctor 应显示 gate_mode=helper、helper_online=true、helper_installed=true
+   uv run isolcua-mcp doctor
+   ```
+
+   重点确认 `vdd.device_gate`：`gate_mode="helper"`、`helper_online=true`、`disabled=true`、`problem=22`、`last_action="disable:ok"`、`last_error=""`；`vdd.attached=false`。
+
+6. 空闲回归验收：确保无 VDD 会话，按 `Win+P` 切到“扩展”/“复制”（或运行 `DisplaySwitch.exe /extend`）→ 显示设置、`Win32_DesktopMonitor`/`DisplayInventory` 仍只有 1 块物理屏，鼠标不能滑出主屏右缘，`ROOT\DISPLAY\0000` 保持 Disabled（`Problem=CM_PROB_DISABLED`/22）。再执行一次 `uv run isolcua-mcp doctor --vdd-attach-probe`：输出中 `was_attached=false`、`attach_ok=true`、`detach_ok=true`、`was_device_enabled=false`、`restored_device_enabled=false`、`device_restore_ok=true`，探测结束后设备仍为 Disabled、仅 1 块物理屏。
+
+7. Route 3 正流程验收：`VirtualDesktop(action='request', scope='interact')` → 用户批准 → `doctor`/`IsolationStatus.vdd.device_gate` 显示 `enabled=true`、`status="OK"`，虚拟屏出现（注意：每次重新启用设备后 Windows 可能分配新的显示编号，如 `\\.\DISPLAY6`/`DISPLAY7`，IsolCUA 会自动重建 `vdd_config/target`，不要在其他脚本里写死 `DISPLAY5`）→ `Screenshot(target='vdd')` 成功 → `release` 或监控「收回虚拟桌面」→ 窗口还原、拓扑 detach、设备重新 `disabled=true`；再次 `Win+P → 扩展` 仍只单屏。重启 Windows 后重复第 5、6 步：helper 计划任务应随登录自动 `Running`，设备保持 Disabled，Route 3 仍可再次启用并 attach。
 
 **helper 权限与协议**：
 - 命名管道 DACL 仅当前用户 SID（ReadWrite）+ `SYSTEM`/`Administrators`（FullControl），无 Everyone/Anonymous 授权；服务端用 `GetNamedPipeClientProcessId` + 进程令牌 SID 校验客户端必须是同一当前用户的本机进程，拒绝远程/未知客户端；
@@ -164,6 +204,16 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall-vdd-device-helper.ps1
 ```
 
 卸载脚本默认先通过 helper（或管理员会话中再次校验身份后的 `Enable-PnpDevice`）把设备恢复启用，避免卸载驱动前留下不可用设备；卸载后 `WMIS_VDD_DEVICE_GATE=auto` 会自动回到 `topology-fallback`。
+
+**升级与排障速查**：
+- **升级 helper**：重新以管理员 PowerShell 运行一次 `scripts\install-vdd-device-helper.ps1` 即可；脚本会先停止旧任务/旧 helper 进程，重新写入白名单与受保护脚本，并重新注册计划任务（已有合法配置会保留/重建）。升级后同样重启一次 MCP 让 `reconcile_startup` 重新接管设备。
+- **安装失败 `Access denied` / 旧文件无法覆盖 / 文件不可读**：确认使用的是包含 ACL 修复的最新安装脚本；重新以管理员 PowerShell 运行安装脚本（会先将旧文件 `takeown` 并 `icacls /reset` 后重新精确授权并自检文件可读）。也可用管理员 `icacls "C:\Program Files\IsolCUA\vdd-helper"` 检查目录/文件 ACL 应仅包含 Administrators/SYSTEM 完全控制与 Users 只读执行。
+- **任务运行但管道无响应 / `ping.ok=false` / 任务结果 1**：先运行 `uninstall-vdd-device-helper.ps1 -Status` 查看 `task_state` 与 `helper_process_count`；查看受保护日志 `C:\Program Files\IsolCUA\vdd-helper\logs\helper.log`（无日志时通常是旧版脚本在 PowerShell 5.1 下参数默认路径问题，重新运行最新安装脚本覆盖即可）；必要时管理员执行 `Stop-ScheduledTask`/`Start-ScheduledTask "IsolCUA VDD Device Helper"`。helper 必须从受保护目录运行，不要把 `vdd-helper.ps1` 复制到用户可写目录手工启动。
+- **`device_not_found` / `device_identity_mismatch` / `identity_ok=false`**：设备未安装、被卸载/重装后 InstanceId 变化，或驱动不是 `Virtual Display Driver`（`Root\MttVDD`）。重新运行安装脚本探测白名单，或用 `-InstanceId` 显式指定；脚本/helper 运行时会再次校验 `ROOT\DISPLAY\*`、Display 类 GUID、设备描述与硬件 ID，不会误操作其他显示设备。
+- **`device_gate.gate_mode="topology-fallback"` / `hint` 提示安装**：helper 未安装、任务未启动或管道不可达，`WMIS_VDD_DEVICE_GATE=auto` 退回旧的仅拓扑生命周期（`VirtualDesktop` 仍可用，但空闲时 `Win+P` 仍可能复活 VDD）。安装/启动 helper 后重启 MCP；需要强制要求 helper 时可设 `WMIS_VDD_DEVICE_GATE=helper`（缺失时 `VirtualDesktop(request)` 返回 `VDD_UNAVAILABLE` + 安装提示）。
+- **`disabled=false`（空闲时设备仍启用）**：确认 `gate_mode="helper"`、`helper_online=true`，并且 MCP 已在安装后重启（启动 `reconcile_startup` 会禁用空闲设备）；然后确认当前没有活动/待审批的 VDD 会话（最后一个会话释放后应出现 `VirtualDevice:disable`）。若仍启用，检查是否有其他程序/用户手动 `Enable-PnpDevice` 启用了设备。
+- **`restore_failed` / 窗口无法还原**：按设计 VDD 保持挂载、设备保持启用且 `.runtime/vdd-journal.json` 保留（启动 reconcile 与 monitor 退出兜底都不会 detach/禁用）；先关闭阻塞窗口/恢复应用响应，再在监控或 `VirtualDesktop(action='release')` 中重试，成功后才恢复 `disabled=true`。
+- **`WMIS_VDD_DEVICE_GATE=topology` / `WMIS_VDD_LIFECYCLE=always`**：不探测/不操作设备，空闲时设备可能仍启用；这是旧行为兼容开关，不是故障。
 
 ### 3.4 卸载 / 回滚
 

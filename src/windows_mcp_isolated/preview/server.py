@@ -919,12 +919,20 @@ class PreviewServer:
             or shared_approving
             or vdd_approving
         )
+        if state == "idle" and not has_shared_activity:
+            # VDD-only sessions run while the hidden desktop never started (idle).
+            # Revoking/releasing the last VDD session must detach the virtual display
+            # but keep the monitor window/tray alive for future requests (user exit
+            # goes through tray Exit / stop, not an automatic kill).
+            if self._vdd_monitor_running:
+                self._sync_vdd_display_lifecycle(False)
+            return
         if state in {"idle", "stopped", "failed", "stopping"}:
             if not has_shared_activity:
                 with self._monitor_lock:
                     self._monitor_sid = None
                 # The session is gone and no share/vdd work remains: remove the virtual
-                # display and let the monitor exit (tray Exit / stop / idle).
+                # display and let the monitor exit (tray Exit / stop).
                 if self._vdd_monitor_running:
                     self._set_monitor_lifecycle(False)
                     self._terminate_monitor()

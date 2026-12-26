@@ -887,6 +887,73 @@ def test_preview_server_launches_monitor_for_vdd_request_while_stopped(monkeypat
     assert released == [True]
 
 
+def test_preview_server_keeps_monitor_alive_after_vdd_revoke_in_idle_state(monkeypatch, tmp_path) -> None:
+    launched: list[object] = []
+
+    class FakeProc:
+        def __init__(self) -> None:
+            self.pid = 4545
+            self.terminated = False
+
+        def poll(self):
+            return 1 if self.terminated else None
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+    monkeypatch.setattr("windows_mcp_isolated.preview.server.subprocess.Popen", lambda cmd, **kw: launched.append(FakeProc()) or launched[-1])
+    settings = Settings(preview=True, monitor=True, runtime_dir=tmp_path / "runtime", preview_max_width=0)
+    session = IsolationSession(settings)
+
+    class FakeLifecycle:
+        managed = True
+        lifecycle_mode = "monitor"
+
+        def __init__(self) -> None:
+            self._last_error = ""
+            self.calls: list[tuple] = []
+
+        def ensure_state(self, running, visible=None, *, force=False):
+            self.calls.append(("ensure", bool(running), visible))
+            return {"ok": True, "attached": bool(running), "lifecycle_mode": "monitor"}
+
+        def reconcile_startup(self):
+            return {"attached": False}
+
+        def status(self):
+            attached = bool(self.calls and self.calls[-1][0] == "ensure" and self.calls[-1][1])
+            return {"attached": attached, "lifecycle_mode": "monitor", "last_error": ""}
+
+    fake_lifecycle = FakeLifecycle()
+    session.display_lifecycle = fake_lifecycle  # type: ignore[assignment]
+    exited: list[bool] = []
+    monkeypatch.setattr(session, "on_monitor_exited", lambda: exited.append(True))
+    preview = PreviewServer(session, settings)
+    pending = {"state": "idle", "session_id": None, "shared": {}, "virtual_desktop": {"pending_request": {"id": 1}, "approval": None, "sessions": []}}
+    preview._ensure_monitor(pending)
+    assert len(launched) == 1
+    assert preview._vdd_monitor_running is True
+    assert ("ensure", True, True) in fake_lifecycle.calls
+    fake_lifecycle.calls.clear()
+    # User clicks revoke in the monitor while the hidden desktop never started (idle):
+    # the VDD display detaches, but the monitor window/tray stays available.
+    revoked = {"state": "idle", "session_id": None, "shared": {}, "virtual_desktop": {"pending_request": None, "approval": {"state": "approved"}, "sessions": []}}
+    preview._ensure_monitor(revoked)
+    assert launched[0].terminated is False
+    assert preview._vdd_monitor_running is True
+    assert exited == []
+    assert ("ensure", False, True) in fake_lifecycle.calls
+    # A new VDD request in idle re-attaches the display without spawning a second monitor.
+    fake_lifecycle.calls.clear()
+    preview._ensure_monitor(pending)
+    assert len(launched) == 1
+    assert ("ensure", True, True) in fake_lifecycle.calls
+    # Explicit stop still terminates the monitor (CLI shutdown / external stop).
+    preview._ensure_monitor({"state": "stopped", "session_id": None, "shared": {}, "virtual_desktop": {"pending_request": None, "approval": None, "sessions": []}})
+    assert launched[0].terminated is True
+    assert exited == [True]
+
+
 def test_preview_client_unwraps_frame_meta_before_emitting(monkeypatch) -> None:
     _app()
     import json

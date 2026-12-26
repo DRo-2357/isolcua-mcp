@@ -9,12 +9,13 @@ Screenshot / Snapshot / Click / Type / Scroll / Move.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
 from mcp.types import ToolAnnotations
 
 from windows_mcp_isolated.controller.session import get_session
-from windows_mcp_isolated.errors import INVALID_ARGUMENT, WMISError
+from windows_mcp_isolated.errors import INVALID_ARGUMENT, VDD_RESTORE_FAILED, WMISError
 from windows_mcp_isolated.tools._helpers import run_action
 
 
@@ -45,11 +46,24 @@ def register(mcp: Any) -> None:
             "detach_window (restore one attached window back to its original physical placement), "
             "minimize_window / maximize_window / restore_window / close_window (window-level operations on a window on "
             "the virtual desktop via posted WM_SYSCOMMAND / WM_CLOSE; requires window_id), "
+            "launch (in an approved scope='interact' active session, start an app directly on the virtual display: "
+            "provide executable (absolute .exe) or name, optional args/cwd, or folder_path for Explorer; the process "
+            "starts hidden, its new top-level windows are placed on the VDD and shown with SW_SHOWNOACTIVATE without "
+            "stealing physical foreground focus; returns windows/launched_pids/stages/flash_observed; flash_observed=true "
+            "is reported honestly if the app became visible on the physical screen first; timeout/placement failure "
+            "cleans up the newly spawned process tree via a non-kill-on-close job; Explorer is never killed; launched "
+            "windows are tracked as launched_windows and left running on release, not closed), "
             "list (window candidates + status; read-only), status (pending request, approval audit, active virtual "
-            "desktop sessions with display/allowed windows/moved windows/limitations), release (AI gives up the "
-            "virtual desktop and restores every migrated window). "
-            "After approval use target='vdd' with Screenshot/Snapshot/Click/Type/Scroll/Move. "
-            "Only posted window messages are used for input (no UIA writes, no physical cursor/keyboard, no system clipboard)."
+            "desktop sessions with display/allowed windows/moved windows/launched_windows/limitations), release (AI gives up the "
+            "virtual desktop and restores every migrated window; on restore failure returns VDD_RESTORE_FAILED and "
+            "keeps a restore_failed session that can be retried). "
+            "Release/revoke semantics: the virtual display is detached immediately once no VDD request/approval/active "
+            "session remains; migrated windows are restored to their original placement/rect; AI-launched windows and "
+            "processes are NOT closed and are left for Windows to move to the physical desktop. "
+            "After approval use target='vdd' with Screenshot/Snapshot/Click/Type/Scroll/Move/Shortcut/Clipboard. "
+            "Only posted/sent window messages are used for input (no UIA writes, no physical cursor/keyboard); the VDD "
+            "clipboard is session-private by default and only Clipboard(..., use_system_clipboard=True) explicitly opts "
+            "into a temporary saved/restored system clipboard text."
         ),
         annotations=ToolAnnotations(
             title="VirtualDesktop",
@@ -68,6 +82,7 @@ def register(mcp: Any) -> None:
             "maximize_window",
             "restore_window",
             "close_window",
+            "launch",
             "list",
             "status",
             "release",
@@ -76,6 +91,12 @@ def register(mcp: Any) -> None:
         reason: str | None = None,
         window_id: str | None = None,
         session_id: str | None = None,
+        executable: str | None = None,
+        name: str | None = None,
+        args: list[str] | str | None = None,
+        cwd: str | None = None,
+        folder_path: str | None = None,
+        wait_timeout: float = 10.0,
     ) -> dict[str, Any]:
         session = get_session()
 
@@ -112,6 +133,30 @@ def register(mcp: Any) -> None:
                     if not window_id:
                         raise ValueError("window_id is required for VirtualDesktop(action='detach_window')")
                     return manager.detach_window(window_id, session_id=session_id or None)
+                if action == "launch":
+                    parsed_args: list[str] | None
+                    if args is None:
+                        parsed_args = None
+                    elif isinstance(args, list):
+                        if not all(isinstance(item, str) for item in args):
+                            raise ValueError("args must be a list of strings")
+                        parsed_args = args
+                    elif isinstance(args, str):
+                        parsed = json.loads(args)
+                        if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+                            raise ValueError("args must be a list of strings")
+                        parsed_args = parsed
+                    else:
+                        raise ValueError("args must be a list of strings")
+                    return manager.launch(
+                        executable=executable,
+                        name=name,
+                        args=parsed_args,
+                        cwd=cwd,
+                        folder_path=folder_path,
+                        wait_timeout=wait_timeout,
+                        session_id=session_id or None,
+                    )
                 if action == "list":
                     candidates = session.shared.list_candidates()
                     state = manager.status_snapshot()
@@ -130,13 +175,23 @@ def register(mcp: Any) -> None:
                 if action == "status":
                     return {"status": "ok", **manager.status_snapshot()}
                 if action == "release":
-                    return manager.release_session(session_id or None)
+                    result = manager.release_session(session_id or None)
+                    if isinstance(result, dict) and result.get("ok") is False:
+                        raise WMISError(
+                            VDD_RESTORE_FAILED,
+                            "Could not restore every migrated window; the session was kept as restore_failed and can be retried.",
+                            details=result,
+                            retryable=True,
+                            hint="Check VirtualDesktop(action='status') and call release again to retry.",
+                        )
+                    return result
                 raise WMISError(INVALID_ARGUMENT, f"Unknown VirtualDesktop action: {action!r}")
             finally:
                 session.notify_state()
 
         summary = (
             f"action={action}, scope={scope}, window_id={window_id}, session_id={session_id}, "
+            f"executable={executable}, name={name}, folder_path={folder_path}, "
             f"reason={str(reason or '')[:60]!r}"
         )
         return run_action("VirtualDesktop", summary, _do, session=session)

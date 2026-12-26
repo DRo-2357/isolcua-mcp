@@ -51,6 +51,7 @@ class IsolationSession:
         self.display_lifecycle = VddTopologyController(self.settings)
         self._monitor_running = False
         self._monitor_visible = True
+        self._last_vdd_release: dict[str, Any] | None = None
         self._manager = WorkerManager(self.settings)
         self._worker: WorkerHandle | None = None
         self._lifecycle_lock = threading.RLock()
@@ -488,6 +489,8 @@ class IsolationSession:
         except Exception as exc:  # noqa: BLE001
             lifecycle = {"attached": False, "lifecycle_mode": self.settings.vdd_lifecycle, "last_error": str(exc)}
         vd_status["lifecycle"] = lifecycle
+        if self._last_vdd_release is not None:
+            vd_status["last_release"] = self._last_vdd_release
         if isinstance(vd_status.get("vdd"), dict):
             vd_status["vdd"] = {
                 **vd_status["vdd"],
@@ -563,15 +566,34 @@ class IsolationSession:
     # ------------------------------------------------------------------
     # VDD on-demand lifecycle (only mounted while the monitor runs)
     # ------------------------------------------------------------------
-    def set_monitor_running(self, running: bool, visible: bool | None = None) -> dict[str, Any]:
+    def set_monitor_running(self, running: bool, visible: bool | None = None, *, attach_display: bool = True) -> dict[str, Any]:
         self._monitor_running = bool(running)
         if visible is not None:
             self._monitor_visible = bool(visible)
+        if not attach_display:
+            return self.sync_virtual_desktop_display(False)
         try:
             return self.display_lifecycle.ensure_state(self._monitor_running, self._monitor_visible)
         except Exception as exc:  # noqa: BLE001
             self.display_lifecycle._last_error = str(exc)
             return self.display_lifecycle.status()
+
+    def sync_virtual_desktop_display(self, needed: bool) -> dict[str, Any]:
+        """Attach/detach the VDD according to whether any VDD work needs the display.
+
+        Detaching the virtual display is decoupled from the monitor process lifetime:
+        the monitor stays available for Route 1/Route 2 while the VDD is detached as
+        soon as no VDD request/approval/active session remains.
+        """
+        lifecycle = self.display_lifecycle
+        if not lifecycle.managed:
+            return lifecycle.status()
+        try:
+            want = bool(needed) and bool(self._monitor_running)
+            return lifecycle.ensure_state(want, self._monitor_visible)
+        except Exception as exc:  # noqa: BLE001
+            lifecycle._last_error = str(exc)
+            return lifecycle.status()
 
     def set_monitor_visible(self, visible: bool) -> dict[str, Any]:
         self._monitor_visible = bool(visible)
@@ -585,10 +607,13 @@ class IsolationSession:
 
     def on_monitor_exited(self) -> dict[str, Any]:
         """Monitor process exited unexpectedly/stopped: restore migrated windows, then detach VDD."""
+        report: dict[str, Any] | None = None
         try:
-            self.virtual_desktop.release_all()
-        except Exception:
-            pass
+            report = self.virtual_desktop.release_all()
+        except Exception as exc:  # noqa: BLE001
+            report = {"ok": False, "failed_sessions": [], "error": str(exc)}
+        if isinstance(report, dict):
+            self._last_vdd_release = report
         self._monitor_running = False
         return self.set_monitor_running(False)
 
@@ -739,16 +764,26 @@ class IsolationSession:
     def stop(self) -> dict[str, Any]:
         with self._lifecycle_lock:
             state = self.gate.state
+            if state is SessionState.STOPPING:
+                raise WMISError(ISOLATION_BUSY, "The isolated desktop session is already stopping.")
             if state in (SessionState.IDLE, SessionState.STOPPED):
                 self.gate.set(SessionState.STOPPED)
                 self._reset_control_locked()
-                self.shared.release_all()
-                self.virtual_desktop.release_all()
-                return self.status()
-            if state is SessionState.STOPPING:
-                raise WMISError(ISOLATION_BUSY, "The isolated desktop session is already stopping.")
-            self._reset_control_locked()
-            self.gate.set(SessionState.STOPPING)
+                was_active = False
+            else:
+                self._reset_control_locked()
+                self.gate.set(SessionState.STOPPING)
+                was_active = True
+        if not was_active:
+            self.shared.release_all()
+            try:
+                report = self.virtual_desktop.release_all()
+                if isinstance(report, dict):
+                    self._last_vdd_release = report
+            except Exception as exc:  # noqa: BLE001
+                self._last_vdd_release = {"ok": False, "failed_sessions": [], "error": str(exc)}
+            self._emit_state()
+            return self.status()
         self._emit_state()
         with self._lifecycle_lock:
             worker, self._worker = self._worker, None
@@ -757,12 +792,19 @@ class IsolationSession:
                 worker.stop()
             except Exception as exc:
                 self._last_error = {"code": WORKER_CRASHED, "message": f"Error during stop: {exc}"}
+        # Release VDD sessions outside _lifecycle_lock: release may wait for an in-flight
+        # approval whose event emission needs this lock.  Never swallow restore failures.
+        try:
+            report = self.virtual_desktop.release_all()
+            if isinstance(report, dict):
+                self._last_vdd_release = report
+        except Exception as exc:  # noqa: BLE001
+            self._last_vdd_release = {"ok": False, "failed_sessions": [], "error": str(exc)}
         with self._lifecycle_lock:
             self.snapshot_cache.clear()
             self._latest_frame = None
             self._reset_control_locked()
             self.shared.release_all()
-            self.virtual_desktop.release_all()
             self._preview_runtime["rendering"] = False
             self._preview_runtime["has_frame"] = False
             self.gate.set(SessionState.STOPPED)

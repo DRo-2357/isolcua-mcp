@@ -27,6 +27,7 @@ DESKTOP_ALL_ACCESS = 0x000F01FF
 CREATE_NO_WINDOW = 0x08000000
 CREATE_UNICODE_ENVIRONMENT = 0x00000400
 CREATE_SUSPENDED = 0x00000004
+CREATE_NEW_PROCESS_GROUP = 0x00000200
 STARTF_USESHOWWINDOW = 0x00000001
 
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
@@ -81,6 +82,7 @@ WM_KEYUP = 0x0101
 WM_CHAR = 0x0102
 WM_COMMAND = 0x0111
 WM_SYSCOMMAND = 0x0112
+WM_PASTE = 0x0302
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
@@ -116,8 +118,12 @@ SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
 SW_HIDE = 0
+SW_SHOWNORMAL = 1
+SW_SHOWNOACTIVATE = 4
 SW_SHOW = 5
 SW_RESTORE = 9
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
 SW_MAXIMIZE = 3
 SW_MINIMIZE = 6
 HWND_TOP = 0
@@ -631,12 +637,12 @@ def close_desktop(handle: int) -> None:
         user32.CloseDesktop(wintypes.HANDLE(handle))
 
 
-def create_job_object() -> int:
+def create_job_object(*, kill_on_close: bool = True) -> int:
     handle = kernel32.CreateJobObjectW(None, None)
     if not handle:
         raise win_error("CreateJobObjectW")
     info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE if kill_on_close else 0
     ok = kernel32.SetInformationJobObject(
         handle,
         JobObjectExtendedLimitInformation,
@@ -1148,6 +1154,58 @@ def set_control_text(hwnd: int, text: str, timeout_ms: int = 1000) -> bool:
     ptr = ctypes.cast(buf, ctypes.c_void_p).value or 0
     result = send_message_timeout(hwnd, WM_SETTEXT, 0, ptr, timeout_ms)
     return result is not None
+
+
+def send_message_string(hwnd: int, msg: int, wparam: int, text: str, timeout_ms: int = 1000) -> int | None:
+    """SendMessageTimeoutW with a wide-string lParam (e.g. EM_REPLACESEL)."""
+    buf = ctypes.create_unicode_buffer(str(text))
+    ptr = ctypes.cast(buf, ctypes.c_void_p).value or 0
+    return send_message_timeout(hwnd, msg, wparam, ptr, timeout_ms)
+
+
+def get_edit_selection(hwnd: int, timeout_ms: int = 800) -> tuple[int, int] | None:
+    """Return (start, end) selection of a standard EDIT/RichEdit control via EM_GETSEL."""
+    start = wintypes.DWORD(0)
+    end = wintypes.DWORD(0)
+    result = ctypes.c_size_t(0)
+    start_ptr = ctypes.cast(ctypes.byref(start), ctypes.c_void_p).value or 0
+    end_ptr = ctypes.cast(ctypes.byref(end), ctypes.c_void_p).value or 0
+    try:
+        ok = user32.SendMessageTimeoutW(
+            wintypes.HWND(hwnd),
+            EM_GETSEL,
+            wintypes.WPARAM(start_ptr),
+            wintypes.LPARAM(end_ptr),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            int(timeout_ms),
+            ctypes.byref(result),
+        )
+    except Exception:
+        return None
+    if not ok:
+        return None
+    start_value, end_value = int(start.value), int(end.value)
+    packed = int(result.value)
+    if start_value == 0 and end_value == 0 and packed not in (0, 0xFFFFFFFF):
+        start_value = packed & 0xFFFF
+        end_value = (packed >> 16) & 0xFFFF
+    return (start_value, end_value)
+
+
+def map_virtual_key(vk: int, map_type: int = 0) -> int:
+    try:
+        return int(user32.MapVirtualKeyW(int(vk), int(map_type))) & 0xFFFF
+    except Exception:
+        return 0
+
+
+def show_window(hwnd: int, cmd: int) -> bool:
+    return bool(user32.ShowWindow(wintypes.HWND(hwnd), int(cmd)))
+
+
+def show_window_no_activate(hwnd: int) -> bool:
+    """SW_SHOWNOACTIVATE wrapper: never calls SetForegroundWindow/BringWindowToTop."""
+    return show_window(hwnd, SW_SHOWNOACTIVATE)
 
 
 def set_window_pos(

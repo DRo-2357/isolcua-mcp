@@ -21,11 +21,14 @@ def register(mcp: Any) -> None:
         description=(
             "Performs mouse clicks in the Route 1 隔离桌面 (hidden isolated desktop) at coordinates [x, y] or a Snapshot label. "
             "Uses UI Automation patterns first (invoke/toggle/select), then posted window messages. "
-            "button: 'left' | 'right' | 'middle'; clicks: 0=hover, 1=single, 2=double. "
-            "The user's real cursor and keyboard are never touched. Unsupported controls return an explicit error. "
+            "button: 'left' | 'right' | 'middle'; clicks: 0=hover, 1=single, 2=double (double-click posts the standard "
+            "DOWN->UP->DBLCLK->UP sequence). hold_ms (target='vdd' only, 0-60000) keeps the button held before release "
+            "(long press). The user's real cursor and keyboard are never touched. Unsupported controls return an explicit error. "
             "target='vdd' clicks the approved Route 3 虚拟桌面VDD with posted window messages only "
-            "(z-order hit test to allowed app windows/popups on the virtual display; foreign-process windows are rejected; "
-            "no activation). target='shared:<share_id>' clicks a Route 2 共享桌面 user-shared window client area "
+            "(z-order hit test to allowed app windows/popups on the virtual display; every non-shell window on the VDD is "
+            "allowed; no activation; physical input is never used). Windows 11 Explorer desktop popup menus "
+            "(Microsoft.UI.Content.PopupWindowSiteBridge) cannot be driven by posted mouse messages and are reported via "
+            "limitations/note; Edge/browser right-click menus remain supported. target='shared:<share_id>' clicks a Route 2 共享桌面 user-shared window client area "
             "(other windows may cover the target without blocking the click; no activation; yields when the shared window "
             "or its app is in the foreground or the user is active)."
         ),
@@ -43,6 +46,7 @@ def register(mcp: Any) -> None:
         button: Literal["left", "right", "middle"] = "left",
         clicks: int = 1,
         target: str | None = None,
+        hold_ms: int | None = None,
     ) -> str:
         session = get_session()
 
@@ -52,6 +56,14 @@ def register(mcp: Any) -> None:
             clicks_int = int(clicks)
             if clicks_int < 0:
                 raise ValueError("clicks must be 0 or more")
+            hold_value = 0
+            if hold_ms is not None:
+                try:
+                    hold_value = int(hold_ms)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("hold_ms must be an integer between 0 and 60000") from exc
+                if hold_value < 0 or hold_value > 60000:
+                    raise ValueError("hold_ms must be between 0 and 60000")
             vdd_target = parse_vdd_target(target)
             if vdd_target is not None:
                 sid = session.virtual_desktop.resolve_session_id(vdd_target or None)
@@ -62,9 +74,18 @@ def register(mcp: Any) -> None:
                     point = as_loc(loc)
                     if point is None:
                         raise ValueError("Either loc or label must be provided.")
-                result = session.virtual_desktop.click(sid, point[0], point[1], button=button, clicks=clicks_int)
+                result = session.virtual_desktop.click(
+                    sid,
+                    point[0],
+                    point[1],
+                    button=button,
+                    clicks=clicks_int,
+                    hold_ms=hold_value,
+                )
                 session.notify_state()
                 return session.virtual_desktop.describe_click_result(result)
+            if hold_value > 0:
+                raise ValueError("hold_ms is only supported for target='vdd'.")
             share_id = parse_shared_target(target)
             if share_id is not None:
                 if label is not None:
@@ -90,19 +111,27 @@ def register(mcp: Any) -> None:
             num = {0: "Hover", 1: "Single", 2: "Double", 3: "Triple"}.get(clicks_int, f"{clicks_int}x")
             return f"{num} {button} clicked at ({point[0]},{point[1]})."
 
-        return run_action("Click", f"loc={loc}, label={label}, button={button}, clicks={clicks}, target={target}", _do, session=session)
+        return run_action(
+            "Click",
+            f"loc={loc}, label={label}, button={button}, clicks={clicks}, target={target}, hold_ms={hold_ms}",
+            _do,
+            session=session,
+        )
 
     @mcp.tool(
         name="Type",
         description=(
             "Types text at coordinates [x, y] or a Snapshot label in the hidden AI desktop. "
             "Set clear=True to clear existing text first, caret_position='start'|'idle'|'end', "
-            "press_enter=True to send Enter after typing. Uses UIA ValuePattern / WM_SETTEXT / "
+            "press_enter=True to send Enter after typing. Route 1 uses UIA ValuePattern / WM_SETTEXT / "
             "WM_CHAR and verifies the value when the control exposes it; never touches the system clipboard. "
-            "Provide either loc or label. target='vdd' types into the allowed window/popup under the point on the "
-            "approved Route 3 虚拟桌面VDD with posted window messages only; target='shared:<share_id>' types into "
-            "a Route 2 user-shared window (standard Edit controls via WM_SETTEXT/read-back, custom-drawn UI is unverified); "
-            "no activation and no system clipboard."
+            "Provide either loc or label. target='vdd' types directly into the allowed window/popup under the point on the "
+            "approved Route 3 虚拟桌面VDD with posted/sent window messages only: mode='insert' (default) inserts at the "
+            "current caret/selection via EM_REPLACESEL (never rewrites with WM_SETTEXT) and verifies by read-back for "
+            "standard EDIT/RichEdit controls; mode='char' streams text per UTF-16 code unit via WM_CHAR, with interval_ms "
+            "(0-1000) between units; custom/Chromium controls are unverified (check with Snapshot). "
+            "target='shared:<share_id>' types into a Route 2 user-shared window (standard Edit controls via "
+            "WM_SETTEXT/read-back, custom-drawn UI is unverified); no activation and no system clipboard."
         ),
         annotations=ToolAnnotations(
             title="Type",
@@ -120,6 +149,8 @@ def register(mcp: Any) -> None:
         caret_position: Literal["start", "idle", "end"] = "idle",
         press_enter: bool | str = False,
         target: str | None = None,
+        mode: Literal["insert", "char"] = "insert",
+        interval_ms: int = 0,
     ) -> str:
         session = get_session()
 
@@ -130,6 +161,14 @@ def register(mcp: Any) -> None:
             enter_b = as_bool(press_enter, "press_enter", False)
             if caret_position not in {"start", "idle", "end"}:
                 raise ValueError("caret_position must be 'start', 'idle' or 'end'")
+            if mode not in {"insert", "char"}:
+                raise ValueError("mode must be 'insert' or 'char'")
+            try:
+                interval_int = int(interval_ms)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("interval_ms must be an integer between 0 and 1000") from exc
+            if interval_int < 0 or interval_int > 1000:
+                raise ValueError("interval_ms must be between 0 and 1000")
             vdd_target = parse_vdd_target(target)
             if vdd_target is not None:
                 sid = session.virtual_desktop.resolve_session_id(vdd_target or None)
@@ -148,17 +187,23 @@ def register(mcp: Any) -> None:
                     clear=clear_b,
                     caret_position=caret_position,
                     press_enter=enter_b,
+                    mode=mode,
+                    interval_ms=interval_int,
                 )
                 session.notify_state()
-                message = f"Typed {text} at ({point[0]},{point[1]}) in virtual desktop session {sid}."
+                message = f"Typed {text} at ({point[0]},{point[1]}) in virtual desktop session {sid} (mode={mode})."
                 if isinstance(result, dict):
+                    if result.get("method"):
+                        message += f" Method: {result.get('method')}."
                     if result.get("verified") == "unverifiable":
                         message += " Warning: input could not be verified (control exposes no readable value or is custom-drawn)."
                     elif result.get("verified") == "readback":
-                        message += f" Verified by read-back ({result.get('method')})."
+                        message += f" Verified by read-back ({result.get('method')}, caret_after={result.get('caret_after')})."
                     if result.get("note"):
                         message += f" {result['note']}"
                 return message
+            if mode != "insert" or interval_int > 0:
+                raise ValueError("mode/interval_ms are only supported for target='vdd'.")
             share_id = parse_shared_target(target)
             if share_id is not None:
                 if label is not None:
@@ -329,7 +374,13 @@ def register(mcp: Any) -> None:
             "the user's system cursor never moves). Set drag=True with from_loc=[x, y] to emulate drag-and-drop "
             "using posted mouse messages; results may be unverified for controls that require a real pointer. "
             "target='vdd' moves the logical AI pointer over the approved Route 3 虚拟桌面VDD (posted WM_MOUSEMOVE "
-            "to the allowed window under the point; the physical cursor never moves)."
+            "to the allowed window under the point; the physical cursor never moves). With target='vdd', drag=True "
+            "runs the generic posted drag engine from from_loc (or the current logical pointer) to loc/label for "
+            "button='left'|'middle'|'right': down -> segmented WM_MOUSEMOVE with MK_* flags -> up, updating the logical "
+            "pointer every step; all points must be inside the VDD and belong to the same top-level allowed window "
+            "(cross-window/out-of-bounds paths are rejected before pressing; a mid-drag path change releases the button). "
+            "steps, hold_ms and duration_ms tune the trajectory; results are unverified and the target app decides how "
+            "to respond. Explorer OLE file drag-and-drop may ignore posted messages (reported via limitations/note)."
         ),
         annotations=ToolAnnotations(
             title="Move",
@@ -346,15 +397,35 @@ def register(mcp: Any) -> None:
         from_loc: list[int] | str | None = None,
         duration: float | int | str | None = None,
         target: str | None = None,
+        button: Literal["left", "middle", "right"] = "left",
+        steps: int | None = None,
+        hold_ms: int | None = None,
+        duration_ms: float | int | str | None = None,
     ) -> str:
         session = get_session()
 
         def _do() -> str:
             drag_b = as_bool(drag, "drag", False)
+            if button not in {"left", "middle", "right"}:
+                raise ValueError("button must be 'left', 'middle' or 'right'")
+            hold_value = 0
+            if hold_ms is not None:
+                try:
+                    hold_value = int(hold_ms)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("hold_ms must be an integer between 0 and 60000") from exc
+                if hold_value < 0 or hold_value > 60000:
+                    raise ValueError("hold_ms must be between 0 and 60000")
+            steps_value = 0
+            if steps is not None:
+                try:
+                    steps_value = int(steps)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("steps must be a positive integer") from exc
+                if steps_value < 1 or steps_value > 120:
+                    raise ValueError("steps must be between 1 and 120")
             vdd_target = parse_vdd_target(target)
             if vdd_target is not None:
-                if drag_b:
-                    raise ValueError("Move(target='vdd') supports hover/move only (drag=True is not supported).")
                 sid = session.virtual_desktop.resolve_session_id(vdd_target or None)
                 if label is not None:
                     entry = session.virtual_desktop.resolve_label(sid, int(label))
@@ -363,11 +434,44 @@ def register(mcp: Any) -> None:
                     point = as_loc(loc)
                     if point is None:
                         raise ValueError("Either loc or label must be provided.")
+                if drag_b:
+                    if button not in {"left", "right", "middle"}:
+                        raise ValueError("button must be 'left', 'right' or 'middle'")
+                    start = as_loc(from_loc)
+                    duration_f = as_float(duration_ms, "duration_ms")
+                    result = session.virtual_desktop.drag(
+                        sid,
+                        (start[0], start[1]) if start is not None else None,
+                        (point[0], point[1]),
+                        button=button,
+                        steps=steps_value,
+                        duration_ms=duration_f,
+                        hold_ms=hold_value,
+                    )
+                    session.notify_state()
+                    start_text = f"({start[0]},{start[1]})" if start is not None else "current pointer"
+                    message = (
+                        f"Dragged with {button} button on virtual desktop session {sid} from {start_text} to "
+                        f"({point[0]},{point[1]}) in {result.get('steps')} step(s) via posted messages (result: unverified)."
+                    )
+                    if result.get("note"):
+                        message += f" {result['note']}"
+                    if result.get("limitations"):
+                        message += f" Limitations: {', '.join(result['limitations'])}."
+                    return message
+                if from_loc is not None:
+                    raise ValueError("from_loc requires drag=True.")
+                if button != "left" or steps is not None or hold_value > 0 or duration_ms is not None:
+                    raise ValueError("button/steps/hold_ms/duration_ms require drag=True.")
                 session.virtual_desktop.click(sid, point[0], point[1], clicks=0)
                 session.notify_state()
                 return f"Moved the logical pointer to ({point[0]},{point[1]}) on virtual desktop session {sid}."
             if target is not None:
                 raise ValueError("Move target supports only 'vdd' (or omit target for the hidden desktop).")
+            if button != "left":
+                raise ValueError("button is only supported with target='vdd' drag=True.")
+            if steps is not None or hold_value > 0 or duration_ms is not None:
+                raise ValueError("steps/hold_ms/duration_ms are only supported with target='vdd' drag=True.")
             point, entry = resolve_target(session, loc, label)
             start = as_loc(from_loc)
             duration_f = as_float(duration, "duration")
@@ -392,7 +496,7 @@ def register(mcp: Any) -> None:
 
         return run_action(
             "Move",
-            f"loc={loc}, label={label}, drag={drag}, from_loc={from_loc}, target={target}",
+            f"loc={loc}, label={label}, drag={drag}, from_loc={from_loc}, target={target}, button={button}, steps={steps}, hold_ms={hold_ms}",
             _do,
             session=session,
         )
@@ -402,7 +506,14 @@ def register(mcp: Any) -> None:
         description=(
             "Sends an application-level keyboard shortcut (e.g. 'ctrl+c', 'ctrl+shift+s', 'f5') to the "
             "last focused hidden-desktop control using posted key messages. Global shell shortcuts "
-            "(win+r, win, alt+tab, ctrl+shift+esc, etc.) are unsupported in a hidden desktop and return an error."
+            "(win+r, win, alt+tab, ctrl+shift+esc, etc.) are unsupported in a hidden desktop and return an error. "
+            "target='vdd' sends a full posted keyboard engine sequence (VK, scan code, extended lParam, modifier "
+            "down/up order, WM_KEYDOWN/WM_KEYUP) to the Route 3 虚拟桌面VDD window selected by loc/label, window_id, "
+            "the last Click/Type focus window, or the topmost allowed VDD window. action='press'|'down'|'up' supports "
+            "held keys across calls (pressed_keys), repeat (N main-key presses) or hold_ms (auto-repeat for a duration, "
+            "mutually exclusive with repeat>1). Standard Win32/Edit/browser shortcuts may work; DirectInput/Raw Input/"
+            "game/anti-cheat apps are explicitly unsupported/unreliable and physical input is never used. Returned "
+            "results are unverified (posted input_model)."
         ),
         annotations=ToolAnnotations(
             title="Shortcut",
@@ -412,17 +523,84 @@ def register(mcp: Any) -> None:
             openWorldHint=False,
         ),
     )
-    def shortcut_tool(shortcut: str) -> str:
+    def shortcut_tool(
+        shortcut: str,
+        target: str | None = None,
+        action: Literal["press", "down", "up"] = "press",
+        repeat: int = 1,
+        hold_ms: int | None = None,
+        loc: list[int] | str | None = None,
+        label: int | None = None,
+        window_id: str | None = None,
+    ) -> str:
         session = get_session()
 
         def _do() -> str:
+            if action not in {"press", "down", "up"}:
+                raise ValueError("action must be 'press', 'down' or 'up'")
+            try:
+                repeat_int = int(repeat)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("repeat must be a positive integer") from exc
+            if repeat_int < 1:
+                raise ValueError("repeat must be a positive integer")
+            hold_value = 0
+            if hold_ms is not None:
+                try:
+                    hold_value = int(hold_ms)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("hold_ms must be an integer between 0 and 60000") from exc
+                if hold_value < 0 or hold_value > 60000:
+                    raise ValueError("hold_ms must be between 0 and 60000")
+            vdd_target = parse_vdd_target(target)
+            if vdd_target is not None:
+                sid = session.virtual_desktop.resolve_session_id(vdd_target or None)
+                point: list[int] | None = None
+                if label is not None:
+                    entry = session.virtual_desktop.resolve_label(sid, int(label))
+                    point = [int(entry["x"]), int(entry["y"])]
+                elif loc is not None:
+                    parsed_loc = as_loc(loc)
+                    if parsed_loc is None:
+                        raise ValueError("Location must be a list of exactly 2 integers [x, y]")
+                    point = parsed_loc
+                result = session.virtual_desktop.key(
+                    sid,
+                    shortcut,
+                    action=action,
+                    repeat=repeat_int,
+                    hold_ms=hold_value,
+                    x=point[0] if point else None,
+                    y=point[1] if point else None,
+                    window_id=window_id,
+                )
+                session.notify_state()
+                message = (
+                    f"Sent shortcut {shortcut!r} (action={action}, repeat={repeat_int}, hold_ms={hold_value}) to "
+                    f"virtual desktop session {sid} via posted key messages (result: unverified)."
+                )
+                if isinstance(result, dict):
+                    if result.get("note"):
+                        message += f" {result['note']}"
+                    if result.get("limitations"):
+                        message += f" Limitations: {', '.join(str(item) for item in result['limitations'])}."
+                return message
+            if target is not None:
+                raise ValueError("Shortcut target supports only 'vdd' (or omit target for the hidden desktop); shared-window keyboard input is not supported.")
+            if action != "press" or repeat_int != 1 or hold_value > 0 or loc is not None or label is not None or window_id is not None:
+                raise ValueError("action/repeat/hold_ms/loc/label/window_id are only supported for target='vdd'.")
             result = ensure_and_request(session, "input.shortcut", {"shortcut": shortcut}, mutating=True)
             message = f"Pressed {shortcut}."
             if isinstance(result, dict) and result.get("note"):
                 message += f" {result['note']}"
             return message
 
-        return run_action("Shortcut", f"shortcut={shortcut}", _do, session=session)
+        return run_action(
+            "Shortcut",
+            f"shortcut={shortcut}, target={target}, action={action}, repeat={repeat}, hold_ms={hold_ms}",
+            _do,
+            session=session,
+        )
 
     @mcp.tool(
         name="Wait",

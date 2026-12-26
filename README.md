@@ -87,8 +87,24 @@ it at any time, and AI yields automatically as soon as the user touches it.
   directly onto the VDD while their original placement is journaled);
   `detach_window` restores one window; `minimize_window` / `maximize_window` /
   `restore_window` / `close_window` operate on VDD windows via posted
-  `WM_SYSCOMMAND`/`WM_CLOSE`; `release` gives up the session and restores every
-  moved window. The entire virtual monitor is captured full-screen with WGC
+  `WM_SYSCOMMAND`/`WM_CLOSE`; `launch` starts an app directly on the virtual
+  display (`executable`/`name`/`folder_path`; hidden spawn, placed on the VDD and
+  shown with `SW_SHOWNOACTIVATE`, with `flash_observed` reported honestly), and
+  `release`/`revoke` gives up the session, restores every migrated window to its
+  original placement/rect and immediately detaches the virtual display once no
+  VDD request/approval/active session remains (AI-launched windows/processes are
+  left running and Windows moves them to the physical desktop; restore failures
+  keep a retryable `restore_failed` session). The whole virtual monitor supports
+  the full posted input engine: `Click(hold_ms)` (long press, corrected
+  `DOWN->UP->DBLCLK->UP` double-click), `Move(target='vdd', drag=True, ...)`
+  generic left/middle/right-button drag with MK_* flags and per-step logical
+  pointer updates, `Type(target='vdd', mode='insert'|'char')` (EM_REPLACESEL with
+  read-back for EDIT/RichEdit, never WM_SETTEXT; per-UTF-16 WM_CHAR streaming),
+  `Shortcut(target='vdd')` (VK/scan-code key down/up, modifiers, repeat/hold,
+  pressed keys across calls) and `Clipboard(target='vdd')` (per-session private
+  in-memory clipboard by default, never touching the system clipboard; explicit
+  opt-in `use_system_clipboard=True` temporarily saves/pastes/restores system
+  clipboard text). The entire virtual monitor is captured full-screen with WGC
   monitor capture: same-app popups/menus/dialogs rendered as separate HWNDs on
   that display are part of the picture and clickable, newly opened same-app
   windows on the physical desktop are auto-moved there, migrated windows that
@@ -163,7 +179,10 @@ uv run pytest -q                               # 单元 + 集成测试
 uv run isolcua-mcp doctor --probe              # 启动隐藏桌面、抓一帧到 .runtime/probe.png
 uv run isolcua-mcp serve                       # 启动 MCP（stdio）+ 本地预览服务
 uv run isolcua-mcp serve --no-preview
+uv run isolcua-mcp shutdown --json             # 运行时自主退出（等价托盘「退出」，不终止 MCP serve 进程）
 ```
+
+- **`isolcua-mcp shutdown`**（Agent 自主退出）：复用本地预览服务的 loopback `/api/control` `stop`，与托盘「退出」等价——停止隔离桌面 worker、释放全部共享/VDD 会话、还原迁移窗口并 detach 虚拟显示器；**不终止 OpenCode 托管的 `isolcua-mcp serve` 进程**（MCP 与 PreviewServer 继续存活，可再次 `IsolationControl(action='start')`）。选项：`--json` 机器可读输出、`--no-wait` 只发送停止请求立即返回、`--timeout` 总超时秒数（默认 `WMIS_CLI_SHUTDOWN_TIMEOUT` 或 30）。退出码：`0` 成功/本来已停止（幂等），`1` 服务端拒绝或失败，`2` 控制接口不可用/无 `preview-url.txt`/token 失效/非 loopback，`3` 已接受 stop 但等待终态超时；`serve --no-preview`（无预览服务）返回 `CONTROL_UNAVAILABLE`（退出码 2）。CLI 携带 `X-IsolCUA-Source: cli` 触发 `IsolCUA:cli_shutdown` 审计记录，`/api/status` 暴露 `monitor.running/pid`。
 
 - 项目级 `opencode.json` 提供了一个 OpenCode 本地 MCP 配置示例：server key 为 `isolcua`，命令为 `uv run isolcua-mcp serve`，环境变量包含 `WMIS_PREVIEW_FPS=10`、`WMIS_PREVIEW_RESOLUTION=1080p`、`WMIS_MONITOR=on`。该文件只作用于本项目，不代表全局安装。
 - 首次启动隐藏桌面（`IsolationControl(action='start')` 或任意桌面工具自动启动）后，监控窗口自动弹出；启动完成后用户默认持有控制权。
@@ -187,11 +206,11 @@ uv run isolcua-mcp serve --no-preview
 |---|---|
 | 隔离管理 | `IsolationStatus`, `IsolationControl(action=start\|pause\|resume\|stop\|cleanup\|request_control)` |
 | 共享真实窗口（Route 2） | `ShareWindow(action=list\|start\|status\|release)`（窗口级共享，`placement='keep'`；申请显示/聚焦监控窗口，10 秒倒计时内未拒绝即自动共享；批准/收回入口在监视窗口或本地控制接口；`target="shared:<share_id>"`） |
-| 虚拟桌面权限（Route 3） | `VirtualDesktop(action=request\|attach_window\|detach_window\|minimize_window\|maximize_window\|restore_window\|close_window\|list\|status\|release)`（初始申请整个虚拟桌面权限；批准后 `attach_window` 免二次确认即时迁入任意窗口，虚拟桌面内所有非 shell 窗口自动允许；`target="vdd"` 用于 `Screenshot`/`Snapshot`/`Click`/`Type`/`Scroll`/`Move`） |
+| 虚拟桌面权限（Route 3） | `VirtualDesktop(action=request\|attach_window\|detach_window\|minimize_window\|maximize_window\|restore_window\|close_window\|launch\|list\|status\|release)`（初始申请整个虚拟桌面权限；批准后 `attach_window` 免二次确认即时迁入任意窗口，虚拟桌面内所有非 shell 窗口自动允许；`launch(executable\|name\|folder_path, args, cwd, wait_timeout, session_id)` 在 VDD 直接开窗；`target="vdd"` 用于 `Screenshot`/`Snapshot`/`Click`/`Type`/`Scroll`/`Move`/`Shortcut`/`Clipboard`） |
 | 观察 | `Screenshot`, `Snapshot`（标注 + label 缓存；`use_dom=True` 需已附加 CDP 的浏览器） |
-| 输入 | `Click`, `Type`, `Scroll`, `Move`, `Shortcut`, `Wait`, `WaitFor` |
-| 应用/显示 | `App`（`launch` / `launch_executable` / `resize` / `switch`）, `DisplayInventory` |
-| 批量/剪贴板 | `MultiEdit`, `MultiSelect`, `Clipboard`（隔离桌面私有内存剪贴板，不碰系统剪贴板） |
+| 输入 | `Click(..., hold_ms)`、`Type(..., mode="insert"\|"char", interval_ms)`、`Scroll`、`Move(..., drag=True, from_loc, button="left"\|"middle"\|"right", steps, hold_ms, duration_ms)`、`Shortcut(target="vdd", action, repeat, hold_ms, loc, label, window_id)`、`Wait`、`WaitFor` |
+| 应用/显示 | `App`（Route 1 隐藏桌面专用：`launch` / `launch_executable` / `resize` / `switch`）, `DisplayInventory` |
+| 批量/剪贴板 | `MultiEdit`, `MultiSelect`, `Clipboard(mode="get"\|"set"\|"paste", target="vdd", text, loc, label, clear, use_system_clipboard)`（默认 Route 1/VDD **私有内存剪贴板**，不碰系统剪贴板；仅 `target="vdd", mode="paste", use_system_clipboard=True` 显式临时使用并恢复系统剪贴板文本） |
 
 工作流与 Windows-MCP 对齐：
 
@@ -268,7 +287,13 @@ OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
 - 预览输入依赖隐藏桌面的 UIA/窗口消息/CDP 能力：浏览器页面内容与经典 Win32 控件可用；浏览器顶栏/地址栏通过 UIA 回退支持聚焦、文本与退格（地址栏特殊快捷键、系统级快捷键等仍受隐藏桌面限制）；中文输入走输入法文本事件（不转发系统剪贴板）。
 - 通过浏览器菜单新建/切换标签页后，CDP 仍附着原页面目标，尚未实现多标签目标跟随。
 - `App(mode="launch")` 只解析经典 exe（PATH / App Paths），不使用 ShellExecute/Start Menu；Store/UWP/执行别名/`explorer.exe` 明确拒绝。
-- 应用自身的 Ctrl+C/Ctrl+V 菜单操作仍可能触及系统剪贴板；本项目的 `Type`/`Clipboard` 走私有剪贴板。
+- 应用自身的 Ctrl+C/Ctrl+V 菜单操作仍可能触及系统剪贴板；本项目的 `Type`/`Clipboard` 默认走私有剪贴板（Route 1 与 VDD 会话私有）。唯一例外是调用方显式传 `Clipboard(target="vdd", mode="paste", use_system_clipboard=True)` 时临时保存/写入/恢复系统剪贴板**文本**（非文本格式不保留；恢复失败返回 `restored=false` 与告警，不静默声称成功）。
+- **路线 3 输入能力矩阵与限制**（全部通过 posted/sent 窗口消息，绝不使用物理键鼠/系统剪贴板/UIA 写入）：
+  - 标准 Win32 EDIT/RichEdit/Notepad：`Type` 默认 `mode="insert"` 用 `EM_REPLACESEL` 在当前 caret/选区插入并回读校验（不再用 `WM_SETTEXT` 整篇重写）；`mode="char"` 逐 UTF-16 `WM_CHAR`；`Shortcut` posted `WM_KEYDOWN/WM_KEYUP`（VK/scan-code/lParam/修饰键顺序均可配置），标准快捷键实测为准；`Clipboard` 私有粘贴走同样的插入通道并回读；
+  - Edge/Chromium 普通网页控件：点击/右键/中键/滚轮沿用 posted 消息；`Type`/`Shortcut` 走 posted 消息结果标 `unverified`，页面是否响应由应用决定，需用 `Snapshot` 复核；Chromium 独立菜单按整屏坐标点击；私有 `Clipboard` 粘贴是文本插入语义，不触发页面内部 Ctrl+V 逻辑；
+  - **Win11 Explorer 桌面弹出菜单**（`Microsoft.UI.Content.PopupWindowSiteBridge`）：posted 鼠标消息不可用，结果附 `limitations=["win11_desktop_popup_posted_mouse_unsupported"]` 与说明；桌面菜单功能请改用键盘快捷键（如 `Shift+F10`）或其他工具；**Edge/浏览器右键菜单/书签菜单保持支持**；
+  - **Explorer OLE 文件拖放**：通用拖动引擎仍会发送同顶层窗口的 down→分段 move→up 序列，但 OLE 拖放可能忽略 posted 消息，返回 `limitations=["explorer_ole_file_drag_may_be_ignored"]`，不作为验收目标（可用剪切/粘贴快捷键替代，绝不回退物理输入）;
+  - **DirectInput/Raw Input/游戏/反作弊**：posted 键鼠消息不保证能被读取，明确不支持/不可靠，绝不回退物理输入；Qt/自定义自绘控件只能观察/未验证。
 - 隐藏桌面 UIA 在部分应用较慢，已带节点预算、超时与重试上限。
 
 ## 配置（`WMIS_*` 环境变量）
@@ -373,10 +398,14 @@ CONTRIBUTING.md / SECURITY.md
   - VDD 上所有非 shell 窗口（其他进程的已有/新窗口同样）自动 allowed，可观察并接收 z-order 路由的 posted 输入，不再因 foreign 窗口让位；
   - `minimize_window` / `maximize_window` / `restore_window` / `close_window` 对 VDD 窗口执行窗口级操作（posted `WM_SYSCOMMAND` / `WM_CLOSE`）；
   - 迁入窗口若被用户/系统最小化或隐藏，AI 会在评估/操作前自动将其重新显示到 VDD（AI 通过 `minimize_window` 主动最小化的窗口除外，直到 `restore_window`/`maximize_window`/`close_window`）；
-  - 同 PID 新窗口在物理桌面打开时自动迁入 VDD。
+  - 同 PID 新窗口在物理桌面打开时自动迁入 VDD；
+  - `VirtualDesktop(action='launch', executable|name|folder_path, args, cwd, wait_timeout, session_id)` 在已批准且 `scope='interact'` 的活动会话内直接于 VDD 开窗：优先以 `STARTF_USESHOWWINDOW + SW_HIDE` 启动、在创建后立即放到 VDD、再用 `SW_SHOWNOACTIVATE` 无激活显示（不调用 `SetForegroundWindow`/物理输入）；应用无视隐藏自行显示时如实返回 `flash_observed=true`；新进程的 Job 仅在启动超时/放置失败时清理，**不设 kill-on-close**，收回/释放时不关闭已成功启动的窗口/进程（Explorer 目录启动复用 shell，绝不杀 `explorer.exe`）；`launched_windows`/`launched_pids` 记录在会话 `status` 中，不写入 journal 的还原列表。
+- **收回/释放语义（`release` / 监控「收回虚拟桌面」 / `shutdown` / 托盘退出）**：收回 = 立即关闭虚拟显示器（detach）+ 同步收回控制权限；无活动 VDD 会话/待审批即 detach（即使隔离桌面或监控窗口仍在运行，下次 `request` 自动重新 attach）；被迁移窗口仍按保存的原 placement/rect 还原原位置；AI `launch` 启动的窗口/进程**不主动关闭**，detach 后由 Windows 自动挪到物理桌面继续存在；还原失败的会话保留为 `restore_failed`（journal 保留、approval 记录 `released_at/release_reason`），可再次 `release`/`revoke` 重试；`VirtualDesktop(action='release')` 在 `ok=false` 时抛 `VDD_RESTORE_FAILED`，HTTP `revoke_vdd` 返回 409 + `details`，监控错误条显示失败详情并保留「收回」按钮供重试。
 - 采集使用 `WgcMonitorSession`（`monitor_index` 1-based EnumDisplayMonitors 顺序，按设备名映射并校验 rect 与帧尺寸）抓整屏，Screenshot/Snapshot/预览同源；同一虚拟显示器只保留一个虚拟桌面会话；整屏捕获不可用时审批失败（不迁窗口、不抓主屏）。
 - 结果暴露 `route="shared-vdd"`、`route_name="虚拟桌面 (Route 3, VDD 整屏共享)"`、`share_mode="virtual-display"`、`capture_backend="wgc-monitor"`、`display`（device/rect/work_rect/attached/monitor_index）、`allowed_pids`、`allowed_windows`、`moved_windows`、`approved_by`、`limitations`；`IsolationStatus.virtual_desktop` 同步返回审批审计（`approval`）与 VDD 生命周期状态（`vdd.lifecycle`）。
-- 释放/收回时恢复所有被迁移窗口的 `WINDOWPLACEMENT`/原矩形并清理 `.runtime/vdd-journal.json`（多窗口记录按 session 存多条，崩溃恢复逐窗还原，部分失败保留失败记录供下次重试）。
+- 释放/收回时恢复所有被迁移窗口的 `WINDOWPLACEMENT`/原矩形并清理 `.runtime/vdd-journal.json`（多窗口记录按 session 存多条，崩溃恢复逐窗还原，部分失败保留失败记录与 `restore_failed` 会话供下次重试）；`VirtualDesktop(action='launch')` 启动的窗口/进程不会被主动关闭，detach 后由 Windows 落到物理桌面。
+- 输入：`target="vdd"` 支持 `Click(..., hold_ms)`、修正后的双击序列 `DOWN→UP→DBLCLK→UP`、`Move(..., drag=True, from_loc, button, steps, hold_ms, duration_ms)` 通用左/中/右拖动（同顶层窗口/VDD 边界校验、每步更新监控逻辑指针、越界先发 button-up）、`Type(..., mode="insert"|"char", interval_ms)`（EDIT/RichEdit 用 `EM_REPLACESEL`+`EM_GETSEL/GETTEXT` 回读；非编辑/自定义控件逐 UTF-16 `WM_CHAR` unverified）、`Shortcut(target="vdd", action="press"|"down"|"up", repeat, hold_ms, loc, label, window_id)`（VK/scan-code/extended lParam、修饰键顺序、跨调用 `pressed_keys`）、`Clipboard(target="vdd", mode="get"|"set"|"paste", use_system_clipboard=False)`；能力矩阵与限制见上文「已知边界」。
+- `isolcua-mcp shutdown` CLI：见「快速开始」；与托盘退出等价，不终止 `isolcua-mcp serve` 进程。
 - 已知边界：整屏共享只针对 VDD 虚拟显示器且绝不抓取物理主屏；批准后 VDD 上所有非 shell 窗口（含其他进程）都可观察和接收 posted 输入（这是“整个虚拟桌面权限”的语义，不再有 `foreign_window_on_display` 让位）；同 PID 新窗口迁移失败返回 `WINDOW_YIELDED`（`app_window_opened`）；最小化/隐藏窗口迁入后直接显示在 VDD，AI 主动最小化的 VDD 窗口不会自动恢复直到调用 `restore_window`/`maximize_window`/`close_window`；空虚拟桌面仍可观察/截图；IME 候选窗可能可见但不支持 posted 点击；Windows 虚拟桌面切换（窗口 cloaked，不能迁入 VDD）、`WDA_EXCLUDEFROMCAPTURE`/DRM/独占全屏仍受限；虚拟显示器不是输入/焦点隔离，后台输入仍走 posted 消息（不碰物理键鼠/系统剪贴板，不做 UIA 写入，不抢物理屏前台焦点）。
 
 相关环境变量：`WMIS_VDD_MODE`（`off`/`prefer`/`require`，默认 `prefer`）、`WMIS_VDD_LIFECYCLE`（`monitor`/`always`/`visible`，默认 `monitor`）、`WMIS_VDD_DISPLAY_DEVICE`（默认空 = 自动选择安全虚拟显示器）、`WMIS_VDD_WIDTH`、`WMIS_VDD_HEIGHT`。`isolcua-mcp doctor` 输出 `vdd`（显示器探测）、`vdd.lifecycle`（`attached`/`attach_supported`/`detached_supported`/`lifecycle_mode`/`last_error`/拓扑快照）与 `wgc`；`--vdd-attach-probe` 可做可恢复的挂载/移除探测（默认不改变用户拓扑）。`windows-capture` 是 Python 依赖（由 `uv sync` 安装），但**虚拟显示器驱动必须另行手动安装**。

@@ -2114,6 +2114,10 @@ class MonitorWindow(QMainWindow):
             self._vdd_error = ""
         elif action == "deny_vdd":
             self._vdd_action_pending = None
+            self._vdd_error = ""
+        elif action == "revoke_vdd":
+            self._vdd_action_pending = None
+            self._vdd_error = ""
         if action in {
             "approve_control",
             "deny_control",

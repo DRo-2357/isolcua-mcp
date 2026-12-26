@@ -5,14 +5,17 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import math
+import os
 import platform
 import sys
+import time
 from enum import Enum
 from pathlib import Path
 
 import click
 
-from windows_mcp_isolated import UPSTREAM_BASELINE, __version__
+from windows_mcp_isolated import UPSTREAM_BASELINE, __version__, cli_control
 from windows_mcp_isolated.config import Settings
 from windows_mcp_isolated.controller.session import IsolationSession, get_session
 from windows_mcp_isolated.server import build_server
@@ -111,6 +114,128 @@ def serve(transport: str, host: str, port: int, no_preview: bool, preview_port: 
             session.stop()
         except Exception:
             pass
+
+
+def _bool_text(value: object) -> str:
+    return "true" if bool(value) else "false"
+
+
+def _emit_shutdown_result(as_json: bool, payload: dict[str, object], text: str, exit_code: int, token: str = "") -> None:
+    if as_json:
+        serialized = json.dumps(payload, ensure_ascii=False)
+        click.echo(cli_control.redact(serialized, token))
+    else:
+        click.echo(cli_control.redact(text, token))
+    raise SystemExit(int(exit_code))
+
+
+@main.command()
+@click.option(
+    "--timeout",
+    type=float,
+    default=None,
+    help="Total timeout in seconds (default: WMIS_CLI_SHUTDOWN_TIMEOUT or 30).",
+)
+@click.option(
+    "--no-wait",
+    is_flag=True,
+    help="Send the stop request and return immediately without waiting for the terminal state.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Output machine-readable JSON.")
+def shutdown(timeout: float | None, no_wait: bool, as_json: bool) -> None:
+    """Stop the IsolCUA runtime (same cleanup as tray Exit).
+
+    Stops the hidden-desktop worker, releases shared and virtual-desktop (VDD) sessions,
+    restores migrated windows, detaches the virtual display and lets the monitor exit.
+    Does NOT terminate the OpenCode-managed `isolcua-mcp serve` process (不终止 MCP 服务进程).
+    """
+    started = time.perf_counter()
+    settings = Settings.from_env()
+    token = ""
+    last_summary: dict[str, object] | None = None
+
+    if timeout is None:
+        raw_timeout = os.environ.get("WMIS_CLI_SHUTDOWN_TIMEOUT")
+        try:
+            timeout = float(raw_timeout) if raw_timeout and raw_timeout.strip() else 30.0
+        except ValueError:
+            timeout = 30.0
+    timeout = float(timeout)
+    if not math.isfinite(timeout) or timeout <= 0:
+        message = "--timeout must be a positive number of seconds"
+        payload: dict[str, object] = {"ok": False, "command": "shutdown", "code": "INVALID_TIMEOUT", "error": message}
+        _emit_shutdown_result(as_json, payload, f"error: INVALID_TIMEOUT: {message}", 2)
+
+    def elapsed_ms() -> float:
+        return round((time.perf_counter() - started) * 1000.0, 1)
+
+    def emit_success(status: dict[str, object], *, already_stopped: bool, waited: bool) -> None:
+        summary = cli_control.status_summary(status)
+        payload: dict[str, object] = {
+            "ok": True,
+            "command": "shutdown",
+            "already_stopped": bool(already_stopped),
+            "waited": bool(waited),
+            "state": summary["state"],
+            "shared_sessions": summary["shared_sessions"],
+            "vdd_sessions": summary["vdd_sessions"],
+            "pending_requests": summary["pending_requests"],
+            "vdd_attached": summary["vdd_attached"],
+            "monitor_running": summary["monitor_running"],
+            "mcp_service": "running (not terminated)",
+            "elapsed_ms": elapsed_ms(),
+        }
+        details = (
+            f"state={summary['state']}, shared={summary['shared_sessions']}, "
+            f"vdd_sessions={summary['vdd_sessions']}, vdd_attached={_bool_text(summary['vdd_attached'])}"
+        )
+        if already_stopped:
+            text = f"IsolCUA runtime already stopped ({details}). MCP service remains running."
+        elif not waited:
+            text = f"IsolCUA stop requested ({details}); not waiting for terminal state. MCP service remains running."
+        else:
+            text = f"IsolCUA runtime stopped ({details}). MCP service remains running."
+        _emit_shutdown_result(as_json, payload, text, 0, token)
+
+    try:
+        control_url, token = cli_control.read_control_target(settings.runtime_dir)
+        initial_status = cli_control.http_get_status(control_url, token, timeout)
+        last_summary = cli_control.status_summary(initial_status)
+        if cli_control.is_already_stopped(initial_status):
+            emit_success(initial_status, already_stopped=True, waited=False)
+        remaining = timeout - (time.perf_counter() - started)
+        response = cli_control.http_post_control(
+            control_url,
+            token,
+            {"action": "stop", "source": "cli"},
+            max(0.05, remaining),
+            headers={"X-IsolCUA-Source": "cli"},
+        )
+        post_status = response.get("status") if isinstance(response, dict) else None
+        if isinstance(post_status, dict):
+            last_summary = cli_control.status_summary(post_status)
+        if no_wait:
+            emit_success(post_status if isinstance(post_status, dict) else initial_status, already_stopped=False, waited=False)
+        remaining = timeout - (time.perf_counter() - started)
+        final_status = cli_control.wait_until_stopped(control_url, token, max(0.0, remaining))
+        emit_success(final_status, already_stopped=False, waited=True)
+    except cli_control.ControlError as exc:
+        message = cli_control.redact(str(exc), token)
+        status_out = last_summary
+        if exc.code == "SHUTDOWN_TIMEOUT" and exc.details:
+            status_out = dict(exc.details)
+        elif status_out is None and exc.details:
+            status_out = dict(exc.details)
+        payload = {"ok": False, "command": "shutdown", "code": exc.code, "error": message}
+        if status_out is not None:
+            payload["status"] = status_out
+        _emit_shutdown_result(as_json, payload, f"error: {exc.code}: {message}", exc.exit_code, token)
+    except Exception as exc:
+        message = cli_control.redact(f"{type(exc).__name__}: {exc}", token)
+        payload = {"ok": False, "command": "shutdown", "code": "CONTROL_UNAVAILABLE", "error": message}
+        if last_summary is not None:
+            payload["status"] = last_summary
+        _emit_shutdown_result(as_json, payload, f"error: CONTROL_UNAVAILABLE: {message}", 2, token)
 
 
 @main.command()

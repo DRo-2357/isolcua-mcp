@@ -13,6 +13,7 @@ from typing import Any
 
 from windows_mcp_isolated.runtime import desktop_api as api
 
+SW_HIDE = 0
 SW_SHOWNORMAL = 1
 SW_SHOWMINIMIZED = 2
 SW_SHOWMAXIMIZED = 3
@@ -47,12 +48,13 @@ def save_window_state(hwnd: int) -> dict[str, Any]:
     }
 
 
-def _inside_display(hwnd: int, display: dict[str, Any]) -> bool:
+def _inside_display(hwnd: int, display: dict[str, Any], *, api_mod: Any = None) -> bool:
+    a = api_mod or api
     try:
-        monitor = api.monitor_from_window(hwnd)
+        monitor = a.monitor_from_window(hwnd)
         if monitor and str(monitor.get("device", "")) == str(display.get("device", "")):
             return True
-        rect = api.get_window_rect(hwnd)
+        rect = a.get_window_rect(hwnd)
         target = display.get("rect") or {}
         # Fallback: substantial overlap with the target display bounds.
         left = max(rect.left, int(target.get("left", 0)))
@@ -67,10 +69,12 @@ def _inside_display(hwnd: int, display: dict[str, Any]) -> bool:
         return False
 
 
-def _wait_for_display(hwnd: int, display: dict[str, Any], timeout_s: float = 0.8) -> bool:
+def _wait_for_display(hwnd: int, display: dict[str, Any], timeout_s: float = 0.8, *, require_visible: bool = False, api_mod: Any = None) -> bool:
+    a = api_mod or api
     deadline = time.monotonic() + timeout_s
     while True:
-        if _inside_display(hwnd, display) and not api.is_iconic(hwnd):
+        visible_ok = (not require_visible) or bool(a.is_window_visible(hwnd))
+        if _inside_display(hwnd, display, api_mod=a) and not a.is_iconic(hwnd) and visible_ok:
             return True
         if time.monotonic() >= deadline:
             return False
@@ -279,6 +283,80 @@ def move_window_to_display(
         saved=saved,
         result={"target_placement": target_placement, "result_rect": live, "display_device": str(display.get("device", ""))},
     )
+
+
+def place_new_window_on_display(
+    hwnd: int,
+    display: dict[str, Any],
+    *,
+    timeout_s: float = 0.8,
+    keep_hidden: bool = True,
+    api_mod: Any = None,
+) -> dict[str, Any]:
+    """Place a freshly launched window onto the validated virtual display.
+
+    Unlike :func:`move_window_to_display` this does not save or journal an original
+    placement: the window is new and is never restored on release (AI-launched windows
+    are left running and Windows moves them to the physical desktop after detach).
+    The window stays hidden when ``keep_hidden=True`` so the caller can show it with
+    ``SW_SHOWNOACTIVATE`` after it is already on the virtual display.
+    """
+    a = api_mod or api
+    if not hwnd or not a.is_window(hwnd):
+        raise WindowMoveError("Window no longer exists.", reason="window_lost")
+    if not display or not display.get("safe") or not display.get("rect"):
+        raise WindowMoveError("No safe virtual display is available.", reason="virtual_display_unavailable")
+    placement = a.get_window_placement(hwnd)
+    if not placement:
+        raise WindowMoveError("Could not read the window placement.", reason="placement_unavailable")
+    try:
+        rect = a.get_window_rect(hwnd)
+        rect_w, rect_h = int(rect.width()), int(rect.height())
+    except Exception:
+        rect_w, rect_h = 0, 0
+    rect_data = dict(display.get("rect") or {})
+    work = dict(display.get("work_rect") or {}) or rect_data
+    target_left = int(work.get("left", rect_data.get("left", 0)))
+    target_top = int(work.get("top", rect_data.get("top", 0)))
+    target_width = max(1, int(work.get("width", rect_data.get("width", 0))))
+    target_height = max(1, int(work.get("height", rect_data.get("height", 0))))
+    if rect_w < 40 or rect_h < 40:
+        width = max(320, int(target_width * 0.8))
+        height = max(240, int(target_height * 0.8))
+    else:
+        width = min(rect_w, target_width)
+        height = min(rect_h, target_height)
+    width = max(1, min(width, target_width))
+    height = max(1, min(height, target_height))
+    left = target_left + max(0, (target_width - width) // 2)
+    top = target_top + max(0, (target_height - height) // 2)
+    target_placement = {
+        "flags": int(placement.get("flags", 0)),
+        "showCmd": SW_HIDE if keep_hidden else SW_SHOWNOACTIVATE,
+        "ptMinPosition": dict(placement.get("ptMinPosition") or {"x": -1, "y": -1}),
+        "ptMaxPosition": dict(placement.get("ptMaxPosition") or {"x": -1, "y": -1}),
+        "rcNormalPosition": {
+            "left": left,
+            "top": top,
+            "right": left + width,
+            "bottom": top + height,
+            "width": width,
+            "height": height,
+        },
+    }
+    try:
+        ok = bool(a.set_window_placement(hwnd, target_placement))
+    except Exception as exc:  # noqa: BLE001
+        raise WindowMoveError(f"SetWindowPlacement failed: {exc}", reason="place_failed") from exc
+    if not ok:
+        raise WindowMoveError("SetWindowPlacement was rejected for the new window.", reason="place_failed")
+    if not _wait_for_display(hwnd, display, timeout_s=timeout_s, require_visible=not keep_hidden, api_mod=a):
+        raise WindowMoveError("The new window did not land on the virtual display.", reason="place_failed")
+    try:
+        live = a.get_window_rect(hwnd).to_dict()
+    except Exception:
+        live = {}
+    return {"ok": True, "target_placement": target_placement, "result_rect": live, "display_device": str(display.get("device", ""))}
 
 
 def restore_window_records(

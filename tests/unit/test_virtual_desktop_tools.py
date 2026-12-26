@@ -54,9 +54,13 @@ class _FakeVdd:
         self.calls.append(("snapshot", sid, use_annotation))
         return {"meta": {}, "data": b"\x89PNG\r\n\x1a\nfake", "text": f"vdd snapshot {sid}", "labels": {}}
 
-    def click(self, sid, x, y, *, button="left", clicks=1):
-        self.calls.append(("click", sid, x, y, button, clicks))
-        return {"ok": True, "method": "win32_post_message", "verified": "unverified", "session_id": sid, "screen_point": [x, y]}
+    def click(self, sid, x, y, *, button="left", clicks=1, hold_ms=0):
+        self.calls.append(("click", sid, x, y, button, clicks, hold_ms))
+        return {"ok": True, "method": "win32_post_message", "verified": "unverified", "session_id": sid, "screen_point": [x, y], "button": button, "clicks": clicks, "hold_ms": hold_ms}
+
+    def drag(self, sid, from_xy, to_xy, *, button="left", steps=0, duration_ms=None, hold_ms=0):
+        self.calls.append(("drag", sid, from_xy, to_xy, button, steps, duration_ms, hold_ms))
+        return {"ok": True, "method": "win32_post_message", "verified": "unverified", "session_id": sid, "from": list(from_xy or [0, 0]), "to": list(to_xy), "button": button, "steps": steps or 4, "limitations": ["posted"], "note": "drag note"}
 
     def describe_click_result(self, result):
         return f"vdd click {result['session_id']} {result['screen_point']}"
@@ -69,8 +73,33 @@ class _FakeVdd:
         self.calls.append(("scroll", sid, x, y, kwargs))
         return {"ok": True}
 
+    def key(self, sid, shortcut, **kwargs):
+        self.calls.append(("key", sid, shortcut, kwargs))
+        return {"ok": True, "note": "key note", "limitations": ["posted key messages"], "pressed_keys": []}
+
+    def launch(self, **kwargs):
+        self.calls.append(("launch", kwargs))
+        return {"ok": True, "status": "launched", "windows": [{"hwnd": 1}], "flash_observed": False}
+
+    def clipboard_get(self, sid):
+        self.calls.append(("clipboard_get", sid))
+        return {"ok": True, "text": "hello-private"}
+
+    def clipboard_set(self, sid, text):
+        self.calls.append(("clipboard_set", sid, text))
+        return {"ok": True, "preview": text[:100], "length": len(text)}
+
+    def clipboard_paste(self, sid, x=None, y=None, **kwargs):
+        self.calls.append(("clipboard_paste", sid, x, y, kwargs))
+        return {"ok": True, "method": "em_replacesel", "verified": "readback", "pasted_chars": 5, "note": "private note"}
+
+    def paste_with_system_clipboard(self, sid, x=None, y=None, **kwargs):
+        self.calls.append(("clipboard_paste_system", sid, x, y, kwargs))
+        return {"ok": True, "restored": True, "method": "wm_paste", "verified": "readback", "pasted_chars": 5, "clipboard_mode": "system_temporary", "note": "system note"}
+
 
 def test_virtual_desktop_and_vdd_target_tools_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from windows_mcp_isolated.tools import clipboard as clipboard_tools
     from windows_mcp_isolated.tools import input as input_tools
     from windows_mcp_isolated.tools import snapshot as snapshot_tools
     from windows_mcp_isolated.tools import virtual_desktop as vdd_tools
@@ -100,7 +129,7 @@ def test_virtual_desktop_and_vdd_target_tools_routing(monkeypatch: pytest.Monkey
             return None
 
     session = _FakeSession()
-    for module in (vdd_tools, snapshot_tools, input_tools):
+    for module in (vdd_tools, snapshot_tools, input_tools, clipboard_tools):
         monkeypatch.setattr(module, "get_session", lambda: session)
 
     async def scenario() -> None:
@@ -131,15 +160,39 @@ def test_virtual_desktop_and_vdd_target_tools_routing(monkeypatch: pytest.Monkey
             await client.call_tool("Snapshot", {"target": "vdd:vdd2"})
             assert ("snapshot", "vdd2", True) in fake.calls
             await client.call_tool("Click", {"target": "vdd", "loc": [10, 20], "button": "left", "clicks": 1})
-            assert ("click", "vdd1", 10, 20, "left", 1) in fake.calls
+            assert ("click", "vdd1", 10, 20, "left", 1, 0) in fake.calls
+            await client.call_tool("Click", {"target": "vdd", "loc": [10, 20], "button": "right", "clicks": 2, "hold_ms": 400})
+            assert ("click", "vdd1", 10, 20, "right", 2, 400) in fake.calls
             await client.call_tool("Click", {"target": "vdd", "label": 7})
             assert ("resolve_label", "vdd1", 7) in fake.calls
-            assert ("click", "vdd1", 11, 22, "left", 1) in fake.calls
+            assert ("click", "vdd1", 11, 22, "left", 1, 0) in fake.calls
             await client.call_tool("Type", {"target": "vdd", "loc": [10, 20], "text": "hi"})
             assert any(c[0] == "type" and c[4] == "hi" for c in fake.calls)
+            await client.call_tool("Type", {"target": "vdd", "label": 3, "text": "abcd", "mode": "char", "interval_ms": 5, "clear": True})
+            type_call = [c for c in fake.calls if c[0] == "type"][-1]
+            assert type_call[4] == "abcd" and type_call[5]["mode"] == "char" and type_call[5]["interval_ms"] == 5 and type_call[5]["clear"] is True
             await client.call_tool("Scroll", {"target": "vdd", "loc": [10, 20], "direction": "down"})
             assert any(c[0] == "scroll" for c in fake.calls)
             await client.call_tool("Move", {"target": "vdd", "loc": [33, 44]})
-            assert ("click", "vdd1", 33, 44, "left", 0) in fake.calls
+            assert ("click", "vdd1", 33, 44, "left", 0, 0) in fake.calls
+            await client.call_tool("Move", {"target": "vdd", "loc": [60, 44], "from_loc": [33, 44], "drag": True, "button": "middle", "steps": 6, "hold_ms": 50})
+            assert ("drag", "vdd1", (33, 44), (60, 44), "middle", 6, None, 50) in fake.calls
+            await client.call_tool("Shortcut", {"shortcut": "ctrl+shift+s", "target": "vdd", "action": "down", "repeat": 2, "hold_ms": 0, "loc": [10, 20]})
+            key_call = [c for c in fake.calls if c[0] == "key"][-1]
+            assert key_call[1] == "vdd1" and key_call[2] == "ctrl+shift+s"
+            assert key_call[3] == {"action": "down", "repeat": 2, "hold_ms": 0, "x": 10, "y": 20, "window_id": None}
+            await client.call_tool("Clipboard", {"target": "vdd", "mode": "set", "text": "multi\nline"})
+            assert ("clipboard_set", "vdd1", "multi\nline") in fake.calls
+            await client.call_tool("Clipboard", {"target": "vdd", "mode": "get"})
+            assert ("clipboard_get", "vdd1") in fake.calls
+            await client.call_tool("Clipboard", {"target": "vdd", "mode": "paste", "loc": [10, 20], "clear": True})
+            assert ("clipboard_paste", "vdd1", 10, 20, {"clear": True, "caret_position": "idle"}) in fake.calls
+            await client.call_tool("Clipboard", {"target": "vdd", "mode": "paste", "label": 5, "use_system_clipboard": True})
+            assert ("clipboard_paste_system", "vdd1", 11, 22, {"clear": False, "caret_position": "idle"}) in fake.calls
+            launch_res = await client.call_tool("VirtualDesktop", {"action": "launch", "executable": "C:\\Tools\\notepad.exe", "args": ["--demo"], "wait_timeout": 4.5})
+            assert (launch_res.structured_content or {}).get("status") == "launched"
+            assert ("launch", {"executable": "C:\\Tools\\notepad.exe", "name": None, "args": ["--demo"], "cwd": None, "folder_path": None, "wait_timeout": 4.5, "session_id": None}) in fake.calls
+            await client.call_tool("VirtualDesktop", {"action": "launch", "folder_path": "C:\\Temp", "session_id": "vdd2"})
+            assert ("launch", {"executable": None, "name": None, "args": None, "cwd": None, "folder_path": "C:\\Temp", "wait_timeout": 10.0, "session_id": "vdd2"}) in fake.calls
 
     asyncio.run(scenario())

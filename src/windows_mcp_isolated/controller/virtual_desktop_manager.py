@@ -56,6 +56,7 @@ from windows_mcp_isolated.controller.window_mover import (
 from windows_mcp_isolated.errors import (
     CAPTURE_UNAVAILABLE,
     ELEMENT_NOT_FOUND,
+    INPUT_NOT_VERIFIED,
     INVALID_ARGUMENT,
     LABEL_NOT_FOUND,
     LABEL_STALE,
@@ -101,7 +102,13 @@ class VirtualDesktopSession:
     root_windows: set[int] = field(default_factory=set)
     baseline_pid_windows: set[int] = field(default_factory=set)
     moved_windows: list[dict[str, Any]] = field(default_factory=list)
+    launched_windows: list[dict[str, Any]] = field(default_factory=list)
+    launched_pids: set[int] = field(default_factory=set)
+    launched_jobs: list[dict[str, Any]] = field(default_factory=list)
     adopt_failed: set[int] = field(default_factory=set)
+    focus_hwnd: int = 0
+    pressed_keys: set[str] = field(default_factory=set)
+    clipboard_text: str = ""
     wgc_session: Any = field(default=None, repr=False, compare=False)
     labels: dict[int, dict[str, Any]] = field(default_factory=dict)
     uia_interactive: int | None = None
@@ -168,6 +175,10 @@ class VirtualDesktopSession:
                 }
                 for item in self.moved_windows
             ],
+            "launched_windows": [dict(item) for item in self.launched_windows],
+            "launched_pids": sorted(int(pid) for pid in self.launched_pids),
+            "pressed_keys": sorted(str(key) for key in self.pressed_keys),
+            "clipboard_length": len(self.clipboard_text),
             "vdd_restore_status": self.vdd_restore_status,
             "limitations": list(SHARED_VDD_LIMITATIONS),
             "fallback_reason": "",
@@ -533,6 +544,123 @@ class VirtualDesktopManager:
                 "stages": stages,
             }
 
+    def launch(
+        self,
+        *,
+        executable: str | None = None,
+        name: str | None = None,
+        args: list[str] | str | None = None,
+        cwd: str | None = None,
+        folder_path: str | None = None,
+        wait_timeout: float = 10.0,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Launch an app directly on the virtual display (Route 3, R6)."""
+        from windows_mcp_isolated.controller.vdd_launcher import (
+            launch_on_virtual_desktop,
+            resolve_launch_target,
+        )
+
+        try:
+            timeout = float(wait_timeout)
+        except (TypeError, ValueError) as exc:
+            raise WMISError(INVALID_ARGUMENT, "wait_timeout must be a number.") from exc
+        if timeout <= 0 or timeout > 120:
+            raise WMISError(INVALID_ARGUMENT, "wait_timeout must be between 0 and 120 seconds.")
+        with self._op_lock:
+            sid = self.resolve_session_id(session_id)
+            session = self._get_session(sid)
+            if session.state != "active":
+                raise WMISError(
+                    WINDOW_NOT_SHARED,
+                    f"Virtual desktop session {sid} is not active (state={session.state}); launch is unavailable.",
+                    details={"session_id": sid, "state": session.state},
+                    hint="Retry release/revoke for a restore_failed session, then request a new interact session.",
+                )
+            self._require_active(session, mutating=True)
+            stages: dict[str, float] = {}
+            t_resolve = time.perf_counter()
+            target = resolve_launch_target(
+                executable=executable,
+                name=name,
+                args=args,
+                cwd=cwd,
+                folder_path=folder_path,
+            )
+            stages["resolve"] = round((time.perf_counter() - t_resolve) * 1000.0, 1)
+            display = dict(session.display or {})
+            launched = launch_on_virtual_desktop(target, display, wait_timeout=timeout)
+            with self._lock:
+                for win in launched.get("windows") or []:
+                    item = dict(win)
+                    item["added_by"] = "launched"
+                    item["launched"] = True
+                    hwnd = int(item.get("hwnd") or 0)
+                    if not hwnd:
+                        continue
+                    record = dict(item)
+                    record["launched_at"] = time.time()
+                    record["owned_process"] = bool(launched.get("owned_process"))
+                    session.launched_windows.append(record)
+                    session.allowed_windows[hwnd] = {
+                        "hwnd": hwnd,
+                        "window_id": str(item.get("window_id") or f"win-{hwnd:x}"),
+                        "pid": int(item.get("pid") or 0),
+                        "class_name": str(item.get("class_name") or ""),
+                        "title": str(item.get("title") or ""),
+                        "scope": session.scope,
+                        "added_by": "launched",
+                        "moved": False,
+                        "launched": True,
+                    }
+                    session.root_windows.add(hwnd)
+                session.launched_pids |= {int(p) for p in (launched.get("launched_pids") or [])}
+                if launched.get("owned_process"):
+                    session.allowed_pids |= {int(p) for p in (launched.get("launched_pids") or [])}
+                session.labels.clear()
+                session.state = "active"
+                session.state_reason = ""
+                public = session.public()
+            launcher_stages = dict(launched.get("stages") or {})
+            combined_stages = {**stages, **launcher_stages}
+            combined_stages["total"] = round(float(stages.get("resolve") or 0.0) + float(launcher_stages.get("total") or 0.0), 1)
+            after = self._after_action(session)
+            with self._lock:
+                public = session.public()
+            result = dict(launched)
+            result["stages"] = combined_stages
+            result["session_id"] = sid
+            result["session"] = public
+            result.update(after)
+            note = str(result.get("note") or "")
+            if after.get("yielded_after"):
+                extra = f"AI now yields after launch ({after.get('state_reason') or 'yielded'})."
+                result["note"] = (note + " " + extra).strip()
+            logger.info(
+                "VirtualDesktop:launch session=%s pid=%s executable=%s windows=%s flash_observed=%s stages=%s",
+                sid,
+                launched.get("pid"),
+                launched.get("executable"),
+                [w.get("hwnd") for w in launched.get("windows") or []],
+                launched.get("flash_observed"),
+                combined_stages,
+            )
+            self._emit_event(
+                "vdd_launch",
+                {
+                    "session_id": sid,
+                    "pid": launched.get("pid"),
+                    "executable": launched.get("executable"),
+                    "windows": [w.get("hwnd") for w in launched.get("windows") or []],
+                    "flash_observed": bool(launched.get("flash_observed")),
+                    "result_summary": (
+                        f"launched {launched.get('executable')} on virtual desktop {sid} "
+                        f"({len(launched.get('windows') or [])} window(s), flash_observed={bool(launched.get('flash_observed'))})"
+                    ),
+                },
+            )
+            return result
+
     def _cancel_pending_timer_locked(self) -> None:
         timer, self._pending_timer = self._pending_timer, None
         if timer is not None:
@@ -631,6 +759,7 @@ class VirtualDesktopManager:
             "session": None,
             "_started_perf": time.perf_counter(),
             "_started_seq": self._approval_counter,
+            "_done_event": threading.Event(),
         }
         self._approvals_active[approval_id] = approval
         self._approval_last = approval
@@ -675,6 +804,9 @@ class VirtualDesktopManager:
                     self._approving = None
                 if len(self._approval_threads) > 32:
                     self._approval_threads = [t for t in self._approval_threads if t.is_alive()][-16:]
+                done_event = approval.get("_done_event")
+                if isinstance(done_event, threading.Event):
+                    done_event.set()
             ok = error is None
             logger.info(
                 "VirtualDesktop:approve approval_id=%s request_id=%s kind=%s source=%s ok=%s duration_ms=%.1f stages=%s%s",
@@ -1064,13 +1196,94 @@ class VirtualDesktopManager:
     # ------------------------------------------------------------------
     # Release / revoke / detach
     # ------------------------------------------------------------------
+    def _forget_launched_locked(self, session: VirtualDesktopSession) -> int:
+        """Drop AI-launched window/process registrations without closing them.
+
+        The user's decision is that AI-launched windows/processes are never actively
+        closed on release/revoke; Windows moves them to the physical desktop after the
+        virtual display is detached.  Only the session's bookkeeping is removed.
+        """
+        launched = list(getattr(session, "launched_windows", []) or [])
+        count = 0
+        launched_hwnds: set[int] = set()
+        for item in launched:
+            hwnd = int(item.get("hwnd", 0) or 0)
+            if hwnd:
+                launched_hwnds.add(hwnd)
+                session.allowed_windows.pop(hwnd, None)
+                session.root_windows.discard(hwnd)
+            count += 1
+        # Also drop launched entries that were only recorded in allowed_windows.
+        for hwnd, meta in list(session.allowed_windows.items()):
+            if str(meta.get("added_by") or "") == "launched" or bool(meta.get("launched")):
+                session.allowed_windows.pop(hwnd, None)
+                session.root_windows.discard(hwnd)
+                if int(hwnd) not in launched_hwnds:
+                    count += 1
+        launched_pids = set(int(p) for p in (getattr(session, "launched_pids", set()) or set()))
+        if launched_pids:
+            remaining_pids = {int(meta.get("pid") or 0) for meta in session.allowed_windows.values()}
+            session.allowed_pids -= {pid for pid in launched_pids if pid not in remaining_pids}
+            try:
+                session.launched_pids.clear()
+            except Exception:
+                pass
+        if hasattr(session, "launched_windows"):
+            session.launched_windows.clear()
+        if hasattr(session, "launched_jobs"):
+            session.launched_jobs.clear()
+        return count
+
     def _restore_session_windows(self, session: VirtualDesktopSession) -> dict[str, Any]:
-        self._close_wgc(session)
+        try:
+            self._close_wgc(session)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("VirtualDesktop:restore close_wgc failed session=%s: %s", session.session_id, exc)
+        try:
+            journal = self._journal()
+        except Exception as exc:  # noqa: BLE001
+            session.vdd_restore_status = f"failed:journal_error: {exc}"
+            return {
+                "restored": False,
+                "reason": f"journal_error: {exc}",
+                "expected": bool(session.moved_windows),
+                "result_rect": {},
+                "restore_status": session.vdd_restore_status,
+                "windows": [],
+                "failed_windows": [int(item.get("hwnd", 0) or 0) for item in session.moved_windows],
+            }
         if not session.moved_windows:
             session.vdd_restore_status = "restored"
-            return {"restored": True, "reason": "not_moved", "expected": False, "windows": []}
+            journal_error = ""
+            try:
+                journal.remove(session.session_id)
+            except Exception as exc:  # noqa: BLE001
+                journal_error = f"journal_error: {exc}"
+                session.vdd_restore_status = f"failed:{journal_error}"
+            return {
+                "restored": not bool(journal_error),
+                "reason": journal_error,
+                "expected": False,
+                "result_rect": {},
+                "restore_status": session.vdd_restore_status,
+                "windows": [],
+                "failed_windows": [],
+            }
         records = [dict(item) for item in session.moved_windows]
-        results = restore_window_records(records, restore_fn=restore_window)
+        try:
+            results = restore_window_records(records, restore_fn=restore_window)
+        except Exception as exc:  # noqa: BLE001
+            # A failure restoring one session must never abort other sessions.
+            results = [
+                {
+                    "hwnd": int(item.get("hwnd", 0) or 0),
+                    "restored": False,
+                    "reason": f"error: {exc}",
+                    "result_rect": {},
+                }
+                for item in records
+            ]
+
         # A window that was closed (by the app/user/AI close_window) no longer needs restoring.
         def _ok(item: dict[str, Any]) -> bool:
             return bool(item.get("restored")) or str(item.get("reason") or "") == "window_lost"
@@ -1078,27 +1291,43 @@ class VirtualDesktopManager:
         restored = all(_ok(item) for item in results)
         first_failure = next((item for item in results if not _ok(item)), None)
         reason = str(first_failure.get("reason", "restore_failed")) if first_failure else ""
-        session.vdd_restore_status = "restored" if restored else f"failed:{reason or 'restore_failed'}"
-        journal = self._journal()
         if restored:
-            journal.remove(session.session_id)
+            try:
+                journal.remove(session.session_id)
+            except Exception as exc:  # noqa: BLE001
+                restored = False
+                reason = f"journal_error: {exc}"
+        if restored:
+            session.vdd_restore_status = "restored"
             session.moved_windows = []
             session.allowed_windows.clear()
             session.allowed_pids.clear()
             session.root_windows.clear()
         else:
+            reason = reason or "restore_failed"
+            session.vdd_restore_status = f"failed:{reason}"
             by_hwnd = {int(item.get("hwnd", 0) or 0): item for item in results}
             updated: list[dict[str, Any]] = []
             for record in records:
                 rec = dict(record)
                 hwnd = int(rec.get("hwnd", 0) or 0)
                 outcome = by_hwnd.get(hwnd, {})
-                if not outcome.get("restored"):
+                if not outcome.get("restored") and str(outcome.get("reason") or "") != "window_lost":
                     rec["phase"] = "restore_failed"
                     rec["restore_failure"] = outcome.get("reason", "restore_failed")
+                else:
+                    rec["phase"] = "restored" if outcome.get("restored") else "window_lost"
                 updated.append(rec)
             session.moved_windows = updated
-            journal.upsert(self._journal_entry_for_session(session, phase="restore_failed"))
+            try:
+                journal.upsert(self._journal_entry_for_session(session, phase="restore_failed"))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("VirtualDesktop:restore journal write failed session=%s: %s", session.session_id, exc)
+        failed_windows = [
+            int(item.get("hwnd", 0) or 0)
+            for item in results
+            if not _ok(item)
+        ]
         return {
             "restored": restored,
             "reason": reason,
@@ -1113,68 +1342,229 @@ class VirtualDesktopManager:
                 }
                 for item in results
             ],
+            "failed_windows": failed_windows,
         }
 
-    def release_session(self, session_id: str | None = None) -> dict[str, Any]:
+    def _cancel_pending_requests(self) -> bool:
         with self._lock:
-            if session_id is None:
-                session = next(iter(self._sessions.values()), None)
-            else:
-                session = self._sessions.pop(str(session_id), None)
-                if session is None:
-                    raise WMISError(WINDOW_NOT_SHARED, f"No active virtual desktop session {session_id!r}.")
-            if session_id is None and session is not None:
+            had_pending = self._pending is not None or self._pending_timer is not None
+            self._pending = None
+            self._cancel_pending_timer_locked()
+            return had_pending
+
+    def _wait_for_running_approvals(self, timeout_s: float = 20.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            with self._lock:
+                active = [a for a in self._approvals_active.values() if a.get("state") == "approving"]
+            if not active:
+                return
+            for record in active:
+                event = record.get("_done_event")
+                remaining = max(0.0, deadline - time.monotonic())
+                if isinstance(event, threading.Event):
+                    event.wait(min(max(0.01, remaining), 0.25))
+            time.sleep(0.005)
+
+    def _acquire_release_op_lock(self) -> bool:
+        """Serialise release/revoke after in-flight approvals without deadlocking.
+
+        Returns True when a pending request/timer was cancelled while waiting.
+        """
+        pending_cancelled = False
+        while True:
+            pending_cancelled = self._cancel_pending_requests() or pending_cancelled
+            self._wait_for_running_approvals()
+            self._op_lock.acquire()
+            with self._lock:
+                pending_cancelled = self._cancel_pending_requests() or pending_cancelled
+                still_running = any(a.get("state") == "approving" for a in self._approvals_active.values())
+            if not still_running:
+                return pending_cancelled
+            # An approval started while we waited; release the lock and wait for it.
+            self._op_lock.release()
+            self._wait_for_running_approvals()
+
+    def _mark_approval_released_locked(self, session: VirtualDesktopSession, *, reason: str) -> None:
+        public = session.public()
+        now = time.time()
+        records: list[dict[str, Any]] = []
+        candidates = list(self._approvals_active.values()) + ([self._approval_last] if self._approval_last else [])
+        for record in candidates:
+            if not isinstance(record, dict) or any(record is existing for existing in records):
+                continue
+            records.append(record)
+        for record in records:
+            session_id = str(record.get("session_id") or (record.get("session") or {}).get("session_id") or "")
+            if session_id != session.session_id:
+                continue
+            record["session"] = public
+            record["released_at"] = now
+            record["release_reason"] = reason
+
+    def _release_one_locked(self, session: VirtualDesktopSession, *, reason: str) -> dict[str, Any]:
+        with self._lock:
+            session.state = "restoring"
+            session.state_reason = ""
+            session.vdd_restore_status = "restoring"
+        released_launched = 0
+        try:
+            with self._lock:
+                released_launched = self._forget_launched_locked(session)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("VirtualDesktop:release forget launched failed session=%s: %s", session.session_id, exc)
+        try:
+            restored = self._restore_session_windows(session)
+        except Exception as exc:  # noqa: BLE001
+            failure = f"error: {exc}"
+            session.vdd_restore_status = f"failed:{failure}"
+            restored = {"restored": False, "reason": failure, "windows": [], "failed_windows": []}
+        ok = bool(restored.get("restored"))
+        failure_reason = str(restored.get("reason") or "")
+        with self._lock:
+            if ok:
+                session.state = "released"
+                session.state_reason = ""
                 self._sessions.pop(session.session_id, None)
-        if session is None:
-            raise WMISError(WINDOW_NOT_SHARED, "No active virtual desktop session.")
-        restored = self._restore_session_windows(session)
-        return {
-            "status": "released",
+            else:
+                failure_reason = failure_reason or "restore_failed"
+                session.state = "restore_failed"
+                session.state_reason = failure_reason
+                session.vdd_restore_status = f"failed:{failure_reason}"
+            self._mark_approval_released_locked(session, reason=reason)
+            public = session.public()
+        result: dict[str, Any] = {
             "session_id": session.session_id,
             "share_id": session.session_id,
-            "restored": restored.get("restored"),
+            "ok": ok,
+            "restored": ok,
             "restore_status": session.vdd_restore_status,
-            "restore_reason": restored.get("reason", ""),
+            "restore_reason": "" if ok else failure_reason,
+            "failed_windows": [int(h) for h in (restored.get("failed_windows") or [])],
+            "restore_windows": list(restored.get("windows") or []),
+            # Kept for backwards compatibility: launched windows are never closed on release.
+            "closed_launched": [],
+            "released_launched": int(released_launched),
+            "state": session.state,
+            "note": (
+                "AI-launched windows/processes were left running; Windows moves them to the physical desktop after the virtual display detaches."
+                if released_launched
+                else ""
+            ),
         }
+        log = logger.info if ok else logger.error
+        log(
+            "VirtualDesktop:release session=%s reason=%s ok=%s restore_status=%s failed_windows=%s released_launched=%s",
+            session.session_id,
+            reason,
+            ok,
+            session.vdd_restore_status,
+            result["failed_windows"],
+            released_launched,
+        )
+        self._emit_event(
+            "vdd_release",
+            {
+                "session_id": session.session_id,
+                "reason": reason,
+                "ok": ok,
+                "restore_status": session.vdd_restore_status,
+                "result_summary": (
+                    f"virtual desktop {session.session_id} {reason}: windows restored"
+                    if ok
+                    else f"virtual desktop {session.session_id} {reason} failed: {failure_reason}"
+                ),
+            },
+        )
+        return result
+
+    def _release_sessions(
+        self,
+        session_id: str | None,
+        *,
+        reason: str,
+        none_status: str,
+        success_status: str,
+        explicit: bool,
+    ) -> dict[str, Any]:
+        locked = False
+        try:
+            pending_cancelled = self._acquire_release_op_lock()
+            locked = True
+            with self._lock:
+                if session_id:
+                    session = self._sessions.get(str(session_id))
+                    if session is None:
+                        raise WMISError(WINDOW_NOT_SHARED, f"No active virtual desktop session {session_id!r}.")
+                    sessions = [session]
+                else:
+                    sessions = list(self._sessions.values())
+            if not sessions:
+                return {
+                    "status": none_status,
+                    "session_ids": [],
+                    "restores": [],
+                    "ok": True,
+                    "failed_sessions": [],
+                    "pending_cancelled": bool(pending_cancelled),
+                }
+            results = [self._release_one_locked(session, reason=reason) for session in sessions]
+            failed_sessions = [item["session_id"] for item in results if not item.get("ok")]
+            ok = not failed_sessions
+            aggregate_status = success_status if ok else "partial"
+            if explicit:
+                item = dict(results[0])
+                return {
+                    "status": "revoked" if (ok and reason == "revoked") else ("released" if (ok and reason == "released") else "restore_failed"),
+                    **item,
+                    "pending_cancelled": bool(pending_cancelled),
+                }
+            return {
+                "status": aggregate_status,
+                "session_ids": [item["session_id"] for item in results],
+                "restores": results,
+                "ok": ok,
+                "failed_sessions": failed_sessions,
+                "pending_cancelled": bool(pending_cancelled),
+            }
+        finally:
+            if locked:
+                self._op_lock.release()
+
+    def release_session(self, session_id: str | None = None) -> dict[str, Any]:
+        return self._release_sessions(
+            session_id,
+            reason="released",
+            none_status="nothing_to_release",
+            success_status="released",
+            explicit=bool(session_id),
+        )
 
     def revoke(self, session_id: str | None = None) -> dict[str, Any]:
         """User-initiated recall from monitor / local control API."""
-        with self._lock:
-            if session_id:
-                session = self._sessions.pop(str(session_id), None)
-                if session is None:
-                    raise WMISError(WINDOW_NOT_SHARED, f"No active virtual desktop session {session_id!r}.")
-                sessions = [session]
-            else:
-                sessions = list(self._sessions.values())
-                self._sessions.clear()
-        results = []
-        for session in sessions:
-            restored = self._restore_session_windows(session)
-            results.append(
-                {
-                    "session_id": session.session_id,
-                    "share_id": session.session_id,
-                    "restored": restored.get("restored"),
-                    "restore_status": session.vdd_restore_status,
-                    "restore_reason": restored.get("reason", ""),
-                }
-            )
-        if session_id:
-            return {"status": "revoked", **results[0]}
-        return {"status": "revoked", "session_ids": [s.session_id for s in sessions], "restores": results}
+        return self._release_sessions(
+            session_id,
+            reason="revoked",
+            none_status="nothing_to_release",
+            success_status="revoked",
+            explicit=bool(session_id),
+        )
 
-    def release_all(self) -> None:
-        with self._lock:
-            sessions = list(self._sessions.values())
-            self._sessions.clear()
-            self._pending = None
-            self._cancel_pending_timer_locked()
-        for session in sessions:
-            try:
-                self._restore_session_windows(session)
-            except Exception:
-                continue
+    def release_all(self) -> dict[str, Any]:
+        result = self._release_sessions(
+            None,
+            reason="stopped",
+            none_status="released",
+            success_status="released",
+            explicit=False,
+        )
+        if not result.get("ok"):
+            logger.error(
+                "VirtualDesktop:release_all failed_sessions=%s details=%s",
+                result.get("failed_sessions"),
+                result.get("restores"),
+            )
+        return result
 
     def detach_window(self, window_id: str, session_id: str | None = None) -> dict[str, Any]:
         raw = str(window_id or "").strip()
@@ -1213,6 +1603,9 @@ class VirtualDesktopManager:
                 session.moved_windows = [item for item in session.moved_windows if int(item.get("hwnd", 0) or 0) != int(target_hwnd)]
             meta = session.allowed_windows.pop(int(target_hwnd), None)
             session.root_windows.discard(int(target_hwnd))
+            session.launched_windows = [item for item in session.launched_windows if int(item.get("hwnd", 0) or 0) != int(target_hwnd)]
+            launched_pids_still = {int(item.get("pid") or 0) for item in session.launched_windows}
+            session.launched_pids = {pid for pid in session.launched_pids if pid in launched_pids_still}
             pid = int((meta or {}).get("pid") or (api.get_window_pid(int(target_hwnd)) if api.is_window(int(target_hwnd)) else 0))
             if pid and not any(int(m.get("pid") or 0) == pid for m in session.allowed_windows.values()):
                 session.allowed_pids.discard(pid)
@@ -1414,6 +1807,11 @@ class VirtualDesktopManager:
                     continue
                 if int(hwnd) in session.root_windows or int(hwnd) in session.adopt_failed:
                     continue
+                meta_existing = session.allowed_windows.get(int(hwnd))
+                if isinstance(meta_existing, dict) and str(meta_existing.get("added_by") or "") == "launched":
+                    continue
+                if any(int(item.get("hwnd", 0) or 0) == int(hwnd) for item in session.launched_windows):
+                    continue
                 if any(int(item.get("hwnd", 0) or 0) == int(hwnd) for item in session.moved_windows):
                     continue
                 pending_by_hwnd[int(hwnd)] = {
@@ -1467,6 +1865,28 @@ class VirtualDesktopManager:
                         meta["title"] = api.get_window_text(hwnd)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("could not re-show migrated window %s on virtual desktop: %s", hwnd, exc)
+        for record in list(session.launched_windows):
+            if record.get("ai_minimized"):
+                continue
+            hwnd = int(record.get("hwnd", 0) or 0)
+            if not hwnd or not api.is_window(hwnd):
+                continue
+            try:
+                iconic = bool(api.is_iconic(hwnd))
+                hidden = not bool(api.is_window_visible(hwnd))
+            except Exception:
+                continue
+            if not (iconic or hidden):
+                continue
+            try:
+                move_window_to_display(hwnd, display, restore_minimized=True)
+                record["placed_rect"] = _rect_dict(hwnd)
+                with self._lock:
+                    meta = session.allowed_windows.get(hwnd)
+                    if isinstance(meta, dict):
+                        meta["title"] = api.get_window_text(hwnd)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("could not re-show launched window %s on virtual desktop: %s", hwnd, exc)
 
     def _yield_reasons(self, session: VirtualDesktopSession) -> list[str]:
         reasons: list[str] = []
@@ -1479,6 +1899,8 @@ class VirtualDesktopManager:
         return reasons
 
     def _evaluate(self, session: VirtualDesktopSession) -> list[str]:
+        if session.state in {"restore_failed", "restoring", "released"}:
+            return []
         try:
             with self._op_lock:
                 self._ensure_migrated_windows_visible(session)
@@ -1533,7 +1955,8 @@ class VirtualDesktopManager:
             sessions = list(self._sessions.values())
         public_sessions = []
         for session in sessions:
-            self._evaluate(session)
+            if session.state not in {"restore_failed", "restoring"}:
+                self._evaluate(session)
             public_sessions.append(session.public())
         with self._lock:
             approval = self._public_approval_locked()
@@ -2028,19 +2451,27 @@ class VirtualDesktopManager:
             self._require_active(session, mutating=True)
             hwnd = self._resolve_window_on_desktop(session, window_id)
             record = next((item for item in session.moved_windows if int(item.get("hwnd", 0) or 0) == hwnd), None)
+            launched_record = next((item for item in session.launched_windows if int(item.get("hwnd", 0) or 0) == hwnd), None)
+
+            def _mark_ai_minimized(value: bool) -> None:
+                for target_record in (record, launched_record):
+                    if target_record is None:
+                        continue
+                    if value:
+                        target_record["ai_minimized"] = True
+                    else:
+                        target_record.pop("ai_minimized", None)
+
             if action == "minimize_window":
                 ok = api.post_message(hwnd, api.WM_SYSCOMMAND, 0xF020, 0)  # SC_MINIMIZE
-                if record is not None:
-                    record["ai_minimized"] = True
+                _mark_ai_minimized(True)
                 note = "Posted WM_SYSCOMMAND SC_MINIMIZE to the window on the virtual desktop."
             elif action == "maximize_window":
-                if record is not None:
-                    record.pop("ai_minimized", None)
+                _mark_ai_minimized(False)
                 ok = api.post_message(hwnd, api.WM_SYSCOMMAND, 0xF030, 0)  # SC_MAXIMIZE
                 note = "Posted WM_SYSCOMMAND SC_MAXIMIZE to the window on the virtual desktop."
             elif action == "restore_window":
-                if record is not None:
-                    record.pop("ai_minimized", None)
+                _mark_ai_minimized(False)
                 ok = api.post_message(hwnd, api.WM_SYSCOMMAND, 0xF120, 0)  # SC_RESTORE
                 note = "Posted WM_SYSCOMMAND SC_RESTORE to the window on the virtual desktop."
             else:
@@ -2051,16 +2482,21 @@ class VirtualDesktopManager:
                 # The window closed: nothing to restore later, drop it from this session's records.
                 with self._lock:
                     session.moved_windows = [item for item in session.moved_windows if int(item.get("hwnd", 0) or 0) != hwnd]
+                    session.launched_windows = [item for item in session.launched_windows if int(item.get("hwnd", 0) or 0) != hwnd]
                     session.allowed_windows.pop(hwnd, None)
                     session.root_windows.discard(hwnd)
-                    pid = None
                     if not any(int(m.get("hwnd", 0) or 0) == hwnd for m in session.moved_windows):
                         remaining_pids = {int(meta.get("pid") or 0) for meta in session.allowed_windows.values()}
                         session.allowed_pids &= remaining_pids
+                    launched_pids_still = {int(item.get("pid") or 0) for item in session.launched_windows}
+                    session.launched_pids = {pid for pid in session.launched_pids if pid in launched_pids_still}
                     if session.moved_windows:
                         self._sync_session_journal(session, phase="placed")
                     else:
-                        self._journal().remove(session.session_id)
+                        try:
+                            self._journal().remove(session.session_id)
+                        except Exception:
+                            logger.warning("VirtualDesktop:close_window journal cleanup failed for %s", session.session_id)
             after = self._after_action(session)
             with self._lock:
                 public = session.public()
@@ -2166,34 +2602,97 @@ class VirtualDesktopManager:
                 pointer["press_seq"] = int(pointer.get("press_seq") or 0) + 1
                 pointer["press_ts"] = time.time()
 
-    def click(self, session_id: str, x: int, y: int, *, button: str = "left", clicks: int = 1) -> dict[str, Any]:
+    def _mouse_context(self, target: int) -> tuple[str, list[str], list[str]]:
+        from windows_mcp_isolated.controller import vdd_input
+
+        limitations: list[str] = []
+        notes: list[str] = []
+        try:
+            target_class = api.get_class_name(target)
+        except Exception:
+            target_class = ""
+        root_class = target_class
+        try:
+            root = api.get_ancestor(target, api.GA_ROOT) or target
+            root_class = api.get_class_name(root)
+        except Exception:
+            root_class = target_class
+        if vdd_input.WIN11_DESKTOP_POPUP_CLASS in {target_class, root_class}:
+            limitations.append(vdd_input.WIN11_DESKTOP_POPUP_LIMITATION)
+            notes.append(vdd_input.WIN11_DESKTOP_POPUP_NOTE)
+        return target_class, limitations, notes
+
+    def mouse_move(self, session_id: str, x: int, y: int) -> dict[str, Any]:
+        return self.click(session_id, x, y, clicks=0)
+
+    def hold(self, session_id: str, x: int, y: int, *, button: str = "left", hold_ms: int = 800) -> dict[str, Any]:
+        return self.click(session_id, x, y, button=button, clicks=1, hold_ms=hold_ms)
+
+    def click(
+        self,
+        session_id: str,
+        x: int,
+        y: int,
+        *,
+        button: str = "left",
+        clicks: int = 1,
+        hold_ms: int = 0,
+        double_click_interval_ms: float = 60.0,
+    ) -> dict[str, Any]:
+        from windows_mcp_isolated.controller import vdd_input
+
         if button not in {"left", "right", "middle"}:
             raise ValueError("button must be 'left', 'right' or 'middle'")
         if clicks < 0:
             raise ValueError("clicks must be 0 or more")
+        try:
+            hold = int(hold_ms or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("hold_ms must be an integer between 0 and 60000") from exc
+        if hold < 0 or hold > 60000:
+            raise ValueError("hold_ms must be between 0 and 60000")
         with self._op_lock:
             session = self._get_session(session_id)
             self._require_active(session, mutating=True)
             target = self._target_at(session, int(x), int(y))
-            self._update_pointer(session, int(x), int(y), action="click", down=clicks > 0, press=clicks > 0)
+            session.focus_hwnd = int(target)
+            target_class, limitations, notes = self._mouse_context(target)
             cx, cy = api.screen_to_client(target, int(x), int(y))
             lp = self._mouse_lparam(cx, cy)
-            api.post_message(target, api.WM_MOUSEMOVE, 0, lp)
-            if clicks > 0:
-                if button == "left":
-                    down, up, dbl, mk = api.WM_LBUTTONDOWN, api.WM_LBUTTONUP, api.WM_LBUTTONDBLCLK, api.MK_LBUTTON
-                elif button == "right":
-                    down, up, dbl, mk = api.WM_RBUTTONDOWN, api.WM_RBUTTONUP, api.WM_RBUTTONDBLCLK, api.MK_RBUTTON
-                else:
-                    down, up, dbl, mk = api.WM_MBUTTONDOWN, api.WM_MBUTTONUP, api.WM_MBUTTONDBLCLK, api.MK_MBUTTON
-                for index in range(clicks):
+            if clicks == 0:
+                self._update_pointer(session, int(x), int(y), action="move", down=False, press=False)
+                api.post_message(target, vdd_input.WM_MOUSEMOVE, 0, lp)
+            else:
+                spec = vdd_input.BUTTON_SPECS[button]
+                down, up, dbl, mk = spec
+                api.post_message(target, vdd_input.WM_MOUSEMOVE, 0, lp)
+                if clicks == 1:
                     api.post_message(target, down, mk, lp)
+                    self._update_pointer(session, int(x), int(y), action="click", down=True, press=True)
+                    if hold > 0:
+                        remaining = hold / 1000.0
+                        while remaining > 0:
+                            chunk = min(0.1, remaining)
+                            time.sleep(chunk)
+                            remaining -= chunk
+                            if remaining > 0:
+                                api.post_message(target, vdd_input.WM_MOUSEMOVE, mk, lp)
                     api.post_message(target, up, 0, lp)
-                    if clicks > 1 and index < clicks - 1:
-                        api.post_message(target, dbl, mk, lp)
-                    if clicks > 1:
-                        time.sleep(0.05)
-            self._update_pointer(session, int(x), int(y), action="click", down=False, press=False)
+                    self._update_pointer(session, int(x), int(y), action="click", down=False, press=False)
+                else:
+                    messages = vdd_input.click_messages(button, clicks, lp)
+                    for index, (msg, wparam, lparam) in enumerate(messages):
+                        api.post_message(target, msg, wparam, lparam)
+                        if msg == down:
+                            self._update_pointer(session, int(x), int(y), action="click", down=True, press=True)
+                            if hold > 0:
+                                time.sleep(hold / 1000.0)
+                        elif msg == dbl:
+                            self._update_pointer(session, int(x), int(y), action="click", down=True, press=False)
+                        elif msg == up:
+                            self._update_pointer(session, int(x), int(y), action="click", down=False, press=False)
+                        if index == 1 and clicks > 1:
+                            time.sleep(max(0.0, float(double_click_interval_ms)) / 1000.0)
             after = self._after_action(session)
             result: dict[str, Any] = {
                 "ok": True,
@@ -2202,16 +2701,457 @@ class VirtualDesktopManager:
                 "session_id": session.session_id,
                 "share_id": session.session_id,
                 "screen_point": [int(x), int(y)],
+                "button": button,
+                "clicks": int(clicks),
+                "hold_ms": int(hold),
+                "target_class": target_class,
                 **after,
             }
+            if limitations:
+                result["limitations"] = list(limitations)
+            default_note = (
+                "Moved the logical pointer on the virtual desktop; the physical cursor/keyboard were not touched."
+                if clicks == 0
+                else "Posted message to the allowed window on the virtual desktop; the physical cursor/keyboard were not touched. Verify with a fresh Snapshot(target='vdd')."
+            )
+            note_parts: list[str] = []
             if after.get("yielded_after"):
                 if "app_window_opened" in str(after.get("state_reason") or ""):
-                    result["note"] = "The app opened a new window that could not be migrated to the virtual desktop; AI now yields. Call Snapshot(target='vdd') to refresh."
+                    note_parts.append(
+                        "The app opened a new window that could not be migrated to the virtual desktop; AI now yields. Call Snapshot(target='vdd') to refresh."
+                    )
                 else:
-                    result["note"] = "AI now yields on the virtual desktop; inspect the state reason and Snapshot again."
+                    note_parts.append("AI now yields on the virtual desktop; inspect the state reason and Snapshot again.")
             else:
-                result["note"] = "Posted message to the allowed window on the virtual desktop; the physical cursor/keyboard were not touched. Verify with a fresh Snapshot(target='vdd')."
+                note_parts.append(default_note)
+            note_parts.extend(notes)
+            result["note"] = " ".join(note_parts)
             return result
+
+    def drag(
+        self,
+        session_id: str,
+        from_xy: tuple[int, int] | None,
+        to_xy: tuple[int, int],
+        *,
+        button: str = "left",
+        steps: int = 0,
+        duration_ms: float | None = None,
+        hold_ms: int = 0,
+        step_delay_ms: float | None = None,
+    ) -> dict[str, Any]:
+        from windows_mcp_isolated.controller import vdd_input
+
+        if button not in {"left", "right", "middle"}:
+            raise ValueError("button must be 'left', 'middle' or 'right'")
+        try:
+            hold = int(hold_ms or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("hold_ms must be an integer between 0 and 60000") from exc
+        if hold < 0 or hold > 60000:
+            raise ValueError("hold_ms must be between 0 and 60000")
+        with self._op_lock:
+            session = self._get_session(session_id)
+            self._require_active(session, mutating=True)
+            if from_xy is None:
+                pointer = dict(session.pointer or {})
+                if not pointer.get("visible"):
+                    raise WMISError(
+                        INVALID_ARGUMENT,
+                        "Drag requires from_loc when no logical pointer position is known on the virtual desktop.",
+                    )
+                start = (int(pointer.get("x") or 0), int(pointer.get("y") or 0))
+            else:
+                start = (int(from_xy[0]), int(from_xy[1]))
+            end = (int(to_xy[0]), int(to_xy[1]))
+            display_rect = self._display_rect_tuple(session)
+            if display_rect is None:
+                raise WMISError(UNSUPPORTED_INTERACTION, "The shared virtual display is no longer available.")
+            steps_count = int(steps) if steps and int(steps) > 0 else vdd_input.drag_steps(start, end)
+            steps_count = max(1, min(120, steps_count))
+            duration = float(duration_ms) if duration_ms is not None else vdd_input.drag_duration_ms(steps_count)
+            if duration < 0:
+                raise ValueError("duration_ms must not be negative")
+            if step_delay_ms is None:
+                delay_ms = duration / float(steps_count)
+            else:
+                delay_ms = max(0.0, float(step_delay_ms))
+            points = vdd_input.interpolate_points(start, end, steps_count)
+
+            # Validate both endpoints and every intermediate point before pressing:
+            # all points must be inside the VDD rect and hit the same top-level allowed window.
+            start_hit = self._target_at(session, start[0], start[1])
+            try:
+                start_root = int(api.get_ancestor(start_hit, api.GA_ROOT) or start_hit)
+            except Exception:
+                start_root = int(start_hit)
+            try:
+                start_root_class = str(api.get_class_name(start_root) or "")
+            except Exception:
+                start_root_class = ""
+            for px, py in points:
+                if not _point_in_rect(int(px), int(py), display_rect):
+                    raise WMISError(
+                        UNSUPPORTED_INTERACTION,
+                        "Drag path leaves the shared virtual display.",
+                        details={"point": [int(px), int(py)], "display_rect": display_rect},
+                    )
+                point_hit = self._target_at(session, int(px), int(py))
+                try:
+                    point_root = int(api.get_ancestor(point_hit, api.GA_ROOT) or point_hit)
+                except Exception:
+                    point_root = int(point_hit)
+                if point_root != start_root:
+                    raise WMISError(
+                        UNSUPPORTED_INTERACTION,
+                        "Cross-window drags are not supported: the drag path left the starting top-level window.",
+                        details={"start_root": start_root, "point_root": point_root, "point": [int(px), int(py)]},
+                    )
+            spec = vdd_input.BUTTON_SPECS[button]
+            down, up, _dbl, mk = spec
+            current_target = start_hit
+            start_cx, start_cy = api.screen_to_client(current_target, start[0], start[1])
+            start_lp = self._mouse_lparam(start_cx, start_cy)
+            limitations: list[str] = []
+            notes: list[str] = []
+            if start_root_class in {"CabinetWClass", "ExploreWClass"}:
+                try:
+                    hit_class = str(api.get_class_name(start_hit) or "")
+                except Exception:
+                    hit_class = ""
+                if hit_class in {"DirectUIHWND", "SysListView32", "SHELLDLL_DefView"}:
+                    limitations.append(vdd_input.EXPLORER_FILE_DRAG_LIMITATION)
+                    notes.append(vdd_input.EXPLORER_FILE_DRAG_NOTE)
+            api.post_message(current_target, vdd_input.WM_MOUSEMOVE, 0, start_lp)
+            api.post_message(current_target, down, mk, start_lp)
+            self._update_pointer(session, start[0], start[1], action="drag", down=True, press=True)
+            if hold > 0:
+                time.sleep(hold / 1000.0)
+            last_x, last_y = start
+            last_lp = start_lp
+            try:
+                for index in range(1, len(points)):
+                    px, py = points[index]
+                    if not _point_in_rect(int(px), int(py), display_rect):
+                        raise WMISError(UNSUPPORTED_INTERACTION, "Drag path left the shared virtual display mid-drag.", details={"point": [px, py]})
+                    point_hit = self._target_at(session, int(px), int(py))
+                    try:
+                        point_root = int(api.get_ancestor(point_hit, api.GA_ROOT) or point_hit)
+                    except Exception:
+                        point_root = int(point_hit)
+                    if point_root != start_root:
+                        raise WMISError(
+                            UNSUPPORTED_INTERACTION,
+                            "Drag path crossed into another window mid-drag.",
+                            details={"start_root": start_root, "point_root": point_root, "point": [px, py]},
+                        )
+                    cx, cy = api.screen_to_client(point_hit, int(px), int(py))
+                    lp = self._mouse_lparam(cx, cy)
+                    api.post_message(point_hit, vdd_input.WM_MOUSEMOVE, mk, lp)
+                    self._update_pointer(session, int(px), int(py), action="drag", down=True, press=False)
+                    current_target = point_hit
+                    last_x, last_y, last_lp = int(px), int(py), lp
+                    if index < len(points) - 1 and delay_ms > 0:
+                        time.sleep(delay_ms / 1000.0)
+                api.post_message(current_target, up, 0, last_lp)
+                self._update_pointer(session, last_x, last_y, action="drag", down=False, press=False)
+            except Exception:
+                # Release the pressed button on the last valid target before propagating.
+                try:
+                    api.post_message(current_target, up, 0, last_lp)
+                except Exception:
+                    pass
+                self._update_pointer(session, last_x, last_y, action="drag", down=False, press=False)
+                raise
+            after = self._after_action(session)
+            result: dict[str, Any] = {
+                "ok": True,
+                "method": "win32_post_message",
+                "verified": "unverified",
+                "session_id": session.session_id,
+                "share_id": session.session_id,
+                "button": button,
+                "from": [start[0], start[1]],
+                "to": [end[0], end[1]],
+                "steps": int(steps_count),
+                "duration_ms": round(duration, 1),
+                "hold_ms": int(hold),
+                "limitations": list(limitations) or list(vdd_input.POSTED_MOUSE_LIMITATIONS),
+                **after,
+            }
+            note = (
+                "Posted left/right/middle-button drag sequence (down, segmented moves with MK_* flags, up) "
+                "to the same top-level window on the virtual desktop; the app decides how to respond (unverified)."
+            )
+            if notes:
+                note += " " + " ".join(notes)
+            if after.get("yielded_after"):
+                note += " AI now yields on the virtual desktop; inspect the state reason and Snapshot again."
+            result["note"] = note
+            return result
+
+    @staticmethod
+    def _is_edit_class(cls: str) -> bool:
+        lower = str(cls or "").lower()
+        return lower in {"edit", "richedit20w", "richedit50w"} or lower.startswith("richedit")
+
+    @staticmethod
+    def _normalize_text(value: Any) -> str:
+        return str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+
+    @staticmethod
+    def _utf16_len(value: Any) -> int:
+        return len(str(value or "").encode("utf-16-le", errors="surrogatepass")) // 2
+
+    @classmethod
+    def _utf16_slice(cls, value: str, start: int, end: int | None = None) -> str:
+        data = str(value).encode("utf-16-le", errors="surrogatepass")
+        total = len(data) // 2
+        s = max(0, min(total, int(start)))
+        e = total if end is None else max(s, min(total, int(end)))
+        return data[s * 2 : e * 2].decode("utf-16-le", errors="surrogatepass")
+
+    @classmethod
+    def _expected_after_insert(cls, current: str, sel: tuple[int, int], inserted: str) -> tuple[str, tuple[int, int]]:
+        s, e = int(sel[0]), int(sel[1])
+        if e < s:
+            s, e = e, s
+        before = cls._utf16_slice(current, 0, s)
+        after = cls._utf16_slice(current, e, None)
+        expected = before + str(inserted).replace("\r\n", "\n").replace("\r", "\n") + after
+        return cls._normalize_text(expected), (s + cls._utf16_len(inserted), s + cls._utf16_len(inserted))
+
+    def _resolve_focus_target_locked(self, session: VirtualDesktopSession, *, x: int | None = None, y: int | None = None) -> int:
+        if x is not None and y is not None:
+            target = self._target_at(session, int(x), int(y))
+            session.focus_hwnd = int(target)
+            return int(target)
+        candidate = int(session.focus_hwnd or 0)
+        if candidate and api.is_window(candidate):
+            try:
+                target = self._resolve_window_on_desktop(session, f"win-{candidate:x}")
+                session.focus_hwnd = int(target)
+                return int(target)
+            except WMISError:
+                pass
+        display_rect = self._display_rect_tuple(session)
+        if display_rect is not None:
+            for hwnd in api.enum_windows():
+                try:
+                    if not api.is_window(hwnd) or not api.is_window_visible(hwnd):
+                        continue
+                    if api.is_iconic(hwnd) or api.is_window_cloaked(hwnd):
+                        continue
+                    cls = api.get_class_name(hwnd)
+                    if cls in SHELL_WINDOW_CLASSES:
+                        continue
+                    rect = api.get_window_rect(hwnd)
+                    if not self._window_intersects_display(rect, display_rect):
+                        continue
+                    session.focus_hwnd = int(hwnd)
+                    return int(hwnd)
+                except Exception:
+                    continue
+        raise WMISError(
+            WINDOW_NOT_FOUND,
+            "No target window on the virtual desktop for keyboard input.",
+            hint="Pass loc/label/window_id, or Click/Type into a window first so it becomes the focus target.",
+        )
+
+    def _post_key(self, target: int, spec: Any, *, is_up: bool, repeat: int = 1) -> bool:
+        from windows_mcp_isolated.controller import vdd_input
+
+        lparam = vdd_input.key_lparam(spec.vk, spec.extended, is_up, repeat)
+        msg = api.WM_KEYUP if is_up else api.WM_KEYDOWN
+        return bool(api.post_message(target, msg, spec.vk, lparam))
+
+    def _send_shortcut_locked(
+        self,
+        session: VirtualDesktopSession,
+        target: int,
+        spec: Any,
+        *,
+        action: str = "press",
+        repeat: int = 1,
+        hold_ms: int = 0,
+    ) -> list[str]:
+        modifiers = list(spec.modifiers)
+        main = spec.key
+        if action == "up":
+            self._post_key(target, main, is_up=True, repeat=1)
+            for modifier in reversed(modifiers):
+                self._post_key(target, modifier, is_up=True, repeat=1)
+            names = {modifier.name for modifier in modifiers} | {main.name}
+            with self._lock:
+                session.pressed_keys -= names
+            return sorted(session.pressed_keys)
+        if action == "down":
+            count = max(1, int(repeat))
+            for modifier in modifiers:
+                self._post_key(target, modifier, is_up=False, repeat=1)
+            for repeat_index in range(1, count + 1):
+                self._post_key(target, main, is_up=False, repeat=repeat_index if count > 1 else 1)
+            with self._lock:
+                session.pressed_keys |= {modifier.name for modifier in modifiers} | {main.name}
+            return sorted(session.pressed_keys)
+        for modifier in modifiers:
+            self._post_key(target, modifier, is_up=False, repeat=1)
+        if hold_ms > 0:
+            self._post_key(target, main, is_up=False, repeat=1)
+            remaining = int(hold_ms) / 1000.0
+            repeat_count = 2
+            while remaining > 0:
+                chunk = min(0.04, remaining)
+                time.sleep(chunk)
+                remaining -= chunk
+                if remaining > 0.0001:
+                    self._post_key(target, main, is_up=False, repeat=repeat_count)
+                    repeat_count += 1
+        else:
+            repeat_total = max(1, int(repeat))
+            for repeat_index in range(1, repeat_total + 1):
+                self._post_key(target, main, is_up=False, repeat=repeat_index if repeat_total > 1 else 1)
+        self._post_key(target, main, is_up=True, repeat=1)
+        for modifier in reversed(modifiers):
+            self._post_key(target, modifier, is_up=True, repeat=1)
+        return sorted(session.pressed_keys)
+
+    def _type_into_target_locked(
+        self,
+        session: VirtualDesktopSession,
+        target: int,
+        text: str,
+        *,
+        clear: bool = False,
+        caret_position: str = "idle",
+        press_enter: bool = False,
+        mode: str = "insert",
+        interval_ms: int = 0,
+    ) -> dict[str, Any]:
+        from windows_mcp_isolated.controller import vdd_input
+
+        cls = str(api.get_class_name(target) or "")
+        is_edit = self._is_edit_class(cls)
+        if is_edit:
+            current = api.get_control_text(target, timeout_ms=800)
+            if current is None:
+                raise WMISError(
+                    UNSUPPORTED_INTERACTION,
+                    "Could not read the shared text control's current value; direct insertion cannot be verified.",
+                )
+            length_before = len(current)
+            inserted_edit = vdd_input.normalize_edit_text(str(text))
+            sel_before = api.get_edit_selection(target)
+            notes: list[str] = []
+            if clear:
+                api.send_message_timeout(target, api.EM_SETSEL, 0, -1, timeout_ms=800)
+                replaced = api.send_message_string(target, api.EM_REPLACESEL, 0, "", timeout_ms=1000)
+                if replaced is None:
+                    raise WMISError(UNSUPPORTED_INTERACTION, "EM_REPLACESEL(clear) was rejected or timed out.")
+                current_for_expected = ""
+                sel = (0, 0)
+            else:
+                current_for_expected = current
+                if caret_position == "start":
+                    api.send_message_timeout(target, api.EM_SETSEL, 0, 0, timeout_ms=800)
+                    sel = (0, 0)
+                elif caret_position == "end":
+                    length_units = self._utf16_len(current)
+                    api.send_message_timeout(target, api.EM_SETSEL, length_units, length_units, timeout_ms=800)
+                    sel = (length_units, length_units)
+                else:
+                    if sel_before is not None:
+                        sel = (int(sel_before[0]), int(sel_before[1]))
+                    else:
+                        end_units = self._utf16_len(current)
+                        sel = (end_units, end_units)
+                        notes.append("EM_GETSEL was unavailable; assumed the caret was at the end for verification.")
+            expected_text, expected_caret = self._expected_after_insert(current_for_expected, sel, inserted_edit)
+            if mode == "insert":
+                method = "em_replacesel"
+                result = api.send_message_string(target, api.EM_REPLACESEL, 0, inserted_edit, timeout_ms=1000)
+                if result is None:
+                    raise WMISError(
+                        UNSUPPORTED_INTERACTION,
+                        "EM_REPLACESEL was rejected or timed out; no WM_SETTEXT fallback is used for direct typing.",
+                    )
+            else:
+                method = "post_wm_char"
+                for unit in vdd_input.iter_utf16_units(inserted_edit):
+                    api.post_message(target, api.WM_CHAR, unit, 1)
+                    if interval_ms > 0:
+                        time.sleep(int(interval_ms) / 1000.0)
+            if press_enter:
+                self._send_shortcut_locked(session, target, vdd_input.parse_shortcut("enter"), action="press")
+                expected_text = expected_text + "\n"
+                expected_caret = (expected_caret[0] + 2, expected_caret[1] + 2)
+            deadline = time.monotonic() + (0.5 if (method == "post_wm_char" or press_enter) else 0.0)
+            readback = api.get_control_text(target, timeout_ms=800)
+            readback_norm = self._normalize_text(readback or "")
+            while readback_norm != expected_text and time.monotonic() < deadline:
+                time.sleep(0.02)
+                readback = api.get_control_text(target, timeout_ms=800)
+                readback_norm = self._normalize_text(readback or "")
+            if readback is None or readback_norm != expected_text:
+                raise WMISError(
+                    INPUT_NOT_VERIFIED,
+                    "Read-back after direct text insertion did not match the expected text.",
+                    details={
+                        "method": method,
+                        "target_class": cls,
+                        "expected_length": len(expected_text),
+                        "readback_length": len(readback_norm) if readback is not None else None,
+                        "expected_preview": expected_text[:200],
+                        "readback_preview": (readback or "")[:200],
+                    },
+                )
+            caret_after = api.get_edit_selection(target)
+            if caret_after is None:
+                caret_after = expected_caret
+            return {
+                "ok": True,
+                "method": method,
+                "verified": "readback",
+                "target_class": cls,
+                "mode": mode,
+                "caret_before": list(sel_before) if sel_before is not None and not clear else None,
+                "caret_after": [int(caret_after[0]), int(caret_after[1])],
+                "length_before": int(length_before),
+                "length_after": len(readback),
+                "note": " ".join(notes),
+            }
+        if clear:
+            raise WMISError(
+                UNSUPPORTED_INTERACTION,
+                "clear=True requires a standard text control (EDIT/RichEdit) on the virtual desktop.",
+            )
+        if caret_position != "idle":
+            raise WMISError(
+                UNSUPPORTED_INTERACTION,
+                "caret_position is only supported for standard text controls (EDIT/RichEdit) on the virtual desktop.",
+            )
+        stream = str(text).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r")
+        for unit in vdd_input.iter_utf16_units(stream):
+            api.post_message(target, api.WM_CHAR, unit, 1)
+            if interval_ms > 0:
+                time.sleep(int(interval_ms) / 1000.0)
+        if press_enter:
+            self._send_shortcut_locked(session, target, vdd_input.parse_shortcut("enter"), action="press")
+        return {
+            "ok": True,
+            "method": "post_wm_char",
+            "verified": "unverifiable",
+            "target_class": cls,
+            "mode": mode,
+            "caret_before": None,
+            "caret_after": None,
+            "length_before": None,
+            "length_after": None,
+            "note": (
+                "Non-text/custom control: posted WM_CHAR per UTF-16 code unit; custom-drawn/Chromium UI may ignore "
+                "posted characters. Result is unverified; confirm with Snapshot. WM_SETTEXT is never used."
+            ),
+        }
 
     def type_text(
         self,
@@ -2223,62 +3163,397 @@ class VirtualDesktopManager:
         clear: bool = False,
         caret_position: str = "idle",
         press_enter: bool = False,
+        mode: str = "insert",
+        interval_ms: int = 0,
+    ) -> dict[str, Any]:
+        if caret_position not in {"start", "idle", "end"}:
+            raise ValueError("caret_position must be 'start', 'idle' or 'end'")
+        if mode not in {"insert", "char"}:
+            raise ValueError("mode must be 'insert' or 'char'")
+        if interval_ms < 0 or interval_ms > 1000:
+            raise ValueError("interval_ms must be between 0 and 1000")
+        with self._op_lock:
+            session = self._get_session(session_id)
+            self._require_active(session, mutating=True)
+            self._update_pointer(session, int(x), int(y), action="type", down=False, press=False)
+            target = self._target_at(session, int(x), int(y))
+            session.focus_hwnd = int(target)
+            body = self._type_into_target_locked(
+                session,
+                target,
+                text,
+                clear=clear,
+                caret_position=caret_position,
+                press_enter=press_enter,
+                mode=mode,
+                interval_ms=int(interval_ms),
+            )
+            after = self._after_action(session)
+            result: dict[str, Any] = {
+                "ok": True,
+                "session_id": session.session_id,
+                "share_id": session.session_id,
+                **body,
+                **after,
+            }
+            if after.get("yielded_after"):
+                tail = " AI now yields; inspect the state reason and Snapshot again."
+                result["note"] = (str(result.get("note") or "") + tail).strip()
+            return result
+
+    def key(
+        self,
+        session_id: str,
+        shortcut: str,
+        *,
+        action: str = "press",
+        repeat: int = 1,
+        hold_ms: int = 0,
+        x: int | None = None,
+        y: int | None = None,
+        window_id: str | None = None,
+    ) -> dict[str, Any]:
+        from windows_mcp_isolated.controller import vdd_input
+
+        if action not in {"press", "down", "up"}:
+            raise ValueError("action must be 'press', 'down' or 'up'")
+        try:
+            repeat_int = int(repeat)
+            hold_int = int(hold_ms or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("repeat and hold_ms must be integers") from exc
+        if repeat_int < 1:
+            raise ValueError("repeat must be a positive integer")
+        if hold_int < 0 or hold_int > 60000:
+            raise ValueError("hold_ms must be between 0 and 60000")
+        if repeat_int > 1 and hold_int > 0:
+            raise WMISError(INVALID_ARGUMENT, "repeat (>1) and hold_ms are mutually exclusive in Shortcut(target='vdd').")
+        if action == "up" and (repeat_int > 1 or hold_int > 0):
+            raise WMISError(INVALID_ARGUMENT, "repeat/hold_ms are not valid with action='up'.")
+        spec = vdd_input.parse_shortcut(shortcut)
+        with self._op_lock:
+            session = self._get_session(session_id)
+            self._require_active(session, mutating=True)
+            if x is not None and y is not None:
+                target = self._resolve_focus_target_locked(session, x=int(x), y=int(y))
+                self._update_pointer(session, int(x), int(y), action="key", down=False, press=False)
+            else:
+                if window_id:
+                    target = self._resolve_window_on_desktop(session, str(window_id))
+                    session.focus_hwnd = int(target)
+                else:
+                    target = self._resolve_focus_target_locked(session)
+                pointer = dict(session.pointer or {})
+                if pointer.get("visible"):
+                    px, py = int(pointer.get("x") or 0), int(pointer.get("y") or 0)
+                else:
+                    try:
+                        rect = api.get_window_rect(target)
+                        px, py = (int(rect.left) + int(rect.right)) // 2, (int(rect.top) + int(rect.bottom)) // 2
+                    except Exception:
+                        px, py = int(pointer.get("x") or 0), int(pointer.get("y") or 0)
+                self._update_pointer(session, px, py, action="key", down=False, press=False)
+            pressed = self._send_shortcut_locked(session, target, spec, action=action, repeat=repeat_int, hold_ms=hold_int)
+            after = self._after_action(session)
+            cls = str(api.get_class_name(target) or "")
+            note = (
+                f"Posted WM_KEYDOWN/WM_KEYUP sequence for {shortcut!r} ({action}) with VK/scan-code/extended lParams to "
+                f"the focused window on the virtual desktop; modifiers depend on the target's own message loop. "
+                "DirectInput/Raw Input/games/anti-cheat programs may ignore posted key messages and are not supported."
+            )
+            if action == "up":
+                note += " Tolerant action='up': key-up messages were posted even if the key was not recorded as pressed."
+            result: dict[str, Any] = {
+                "ok": True,
+                "method": "win32_post_message",
+                "verified": "unverified",
+                "input_model": "posted",
+                "shortcut": shortcut,
+                "action": action,
+                "repeat": int(repeat_int),
+                "hold_ms": int(hold_int),
+                "session_id": session.session_id,
+                "share_id": session.session_id,
+                "target_hwnd": int(target),
+                "target_class": cls,
+                "pressed_keys": pressed,
+                "limitations": list(vdd_input.POSTED_KEY_LIMITATIONS),
+                "note": note,
+                **after,
+            }
+            if after.get("yielded_after"):
+                result["note"] += " AI now yields on the virtual desktop; inspect the state reason and Snapshot again."
+            return result
+
+    def clipboard_get(self, session_id: str) -> dict[str, Any]:
+        with self._op_lock:
+            session = self._get_session(session_id)
+            self._require_active(session, mutating=False)
+            with self._lock:
+                text = session.clipboard_text
+            return {
+                "ok": True,
+                "session_id": session.session_id,
+                "share_id": session.session_id,
+                "text": text,
+                "length": len(text),
+                "clipboard_mode": "private",
+                "system_clipboard_untouched": True,
+            }
+
+    def clipboard_set(self, session_id: str, text: str) -> dict[str, Any]:
+        value = str(text)
+        with self._op_lock:
+            session = self._get_session(session_id)
+            self._require_active(session, mutating=True)
+            with self._lock:
+                session.clipboard_text = value
+            preview = value[:100] + ("..." if len(value) > 100 else "")
+            return {
+                "ok": True,
+                "session_id": session.session_id,
+                "share_id": session.session_id,
+                "length": len(value),
+                "preview": preview,
+                "clipboard_mode": "private",
+                "system_clipboard_untouched": True,
+            }
+
+    def clipboard_paste(
+        self,
+        session_id: str,
+        x: int | None = None,
+        y: int | None = None,
+        *,
+        clear: bool = False,
+        caret_position: str = "idle",
     ) -> dict[str, Any]:
         if caret_position not in {"start", "idle", "end"}:
             raise ValueError("caret_position must be 'start', 'idle' or 'end'")
         with self._op_lock:
             session = self._get_session(session_id)
             self._require_active(session, mutating=True)
-            self._update_pointer(session, int(x), int(y), action="type", down=False, press=False)
-            target = self._target_at(session, int(x), int(y))
-            cls = api.get_class_name(target)
-            lower = cls.lower()
-            is_edit = lower in {"edit", "richedit20w", "richedit50w"} or lower.startswith("richedit")
-            verified = "unverifiable"
-            note = ""
-            if is_edit:
-                current = api.get_control_text(target, timeout_ms=800)
-                if current is None:
-                    raise WMISError(UNSUPPORTED_INTERACTION, "Could not read the shared text control's current value.")
-                if clear:
-                    new_value = str(text)
-                elif caret_position == "start":
-                    new_value = str(text) + current
-                else:
-                    new_value = current + str(text)
-                if not api.set_control_text(target, new_value, timeout_ms=1000):
-                    raise WMISError(UNSUPPORTED_INTERACTION, "WM_SETTEXT was rejected by the shared text control.")
-                readback = api.get_control_text(target, timeout_ms=800)
-                if readback == new_value:
-                    verified = "readback"
-                else:
-                    note = "Read-back after WM_SETTEXT did not match the requested text."
+            text = str(session.clipboard_text or "")
+            if x is not None and y is not None:
+                target = self._target_at(session, int(x), int(y))
+                session.focus_hwnd = int(target)
+                self._update_pointer(session, int(x), int(y), action="type", down=False, press=False)
             else:
-                if clear:
-                    raise WMISError(UNSUPPORTED_INTERACTION, "clear=True requires a standard text control that supports WM_GETTEXT/WM_SETTEXT.")
-                data = str(text).encode("utf-16-le", errors="surrogatepass")
-                for i in range(0, len(data), 2):
-                    unit = int.from_bytes(data[i : i + 2], "little")
-                    api.post_message(target, api.WM_CHAR, unit, 1)
-                note = "Non-text control: posted WM_CHAR to the control under the point; result is unverified and may be ignored by custom-drawn UI."
-            if press_enter:
-                api.post_message(target, api.WM_KEYDOWN, api.VK_RETURN, 1)
-                api.post_message(target, api.WM_KEYUP, api.VK_RETURN, 0xC0000001)
+                target = self._resolve_focus_target_locked(session)
+            if not text:
+                after = self._after_action(session)
+                return {
+                    "ok": True,
+                    "method": "noop",
+                    "verified": "readback",
+                    "pasted_chars": 0,
+                    "session_id": session.session_id,
+                    "share_id": session.session_id,
+                    "target_class": str(api.get_class_name(target) or ""),
+                    "clipboard_mode": "private",
+                    "system_clipboard_untouched": True,
+                    "note": "VDD private clipboard is empty; nothing was pasted.",
+                    **after,
+                }
+            body = self._type_into_target_locked(
+                session,
+                target,
+                text,
+                clear=clear,
+                caret_position=caret_position,
+                press_enter=False,
+                mode="insert",
+                interval_ms=0,
+            )
             after = self._after_action(session)
+            priv_note = (
+                "VDD private clipboard insertion (text-insert semantics; it does not trigger app-level Ctrl+V "
+                "logic and never touches the system clipboard)."
+            )
+            note = (str(body.get("note") or "") + " " + priv_note).strip()
             result: dict[str, Any] = {
                 "ok": True,
-                "method": "wm_settext" if is_edit else "post_wm_char",
-                "verified": verified,
                 "session_id": session.session_id,
                 "share_id": session.session_id,
-                "target_class": cls,
+                "pasted_chars": len(text),
+                "clipboard_mode": "private",
+                "system_clipboard_untouched": True,
+                **body,
                 **after,
             }
-            if note:
-                result["note"] = note
+            result["note"] = note
             if after.get("yielded_after"):
-                tail = " AI now yields; inspect the state reason and Snapshot again."
-                result["note"] = (result.get("note", "") + tail).strip()
+                result["note"] += " AI now yields; inspect the state reason and Snapshot again."
+            return result
+
+    def paste_with_system_clipboard(
+        self,
+        session_id: str,
+        x: int | None = None,
+        y: int | None = None,
+        *,
+        clear: bool = False,
+        caret_position: str = "idle",
+    ) -> dict[str, Any]:
+        """Explicit opt-in: briefly put the VDD private clipboard text on the Windows
+        clipboard, paste with WM_PASTE / posted Ctrl+V, then always restore the old text."""
+        if caret_position not in {"start", "idle", "end"}:
+            raise ValueError("caret_position must be 'start', 'idle' or 'end'")
+        with self._op_lock:
+            session = self._get_session(session_id)
+            self._require_active(session, mutating=True)
+            text = str(session.clipboard_text or "")
+            if x is not None and y is not None:
+                target = self._target_at(session, int(x), int(y))
+                session.focus_hwnd = int(target)
+                self._update_pointer(session, int(x), int(y), action="type", down=False, press=False)
+            else:
+                target = self._resolve_focus_target_locked(session)
+            cls = str(api.get_class_name(target) or "")
+            is_edit = self._is_edit_class(cls)
+            if x is None or y is None:
+                pointer = dict(session.pointer or {})
+                if pointer.get("visible"):
+                    px, py = int(pointer.get("x") or 0), int(pointer.get("y") or 0)
+                else:
+                    try:
+                        rect = api.get_window_rect(target)
+                        px, py = (int(rect.left) + int(rect.right)) // 2, (int(rect.top) + int(rect.bottom)) // 2
+                    except Exception:
+                        px, py = 0, 0
+                self._update_pointer(session, px, py, action="type", down=False, press=False)
+            if not text:
+                after = self._after_action(session)
+                return {
+                    "ok": True,
+                    "method": "noop",
+                    "verified": "readback",
+                    "pasted_chars": 0,
+                    "session_id": session.session_id,
+                    "share_id": session.session_id,
+                    "target_class": cls,
+                    "clipboard_mode": "system_temporary",
+                    "restored": True,
+                    "note": "VDD private clipboard is empty; the system clipboard was not touched.",
+                    **after,
+                }
+            import windows_mcp_isolated.controller.system_clipboard as sysclip
+
+            snapshot = sysclip.snapshot_clipboard()
+            restored_ok = False
+            body: dict[str, Any] | None = None
+            try:
+                if not sysclip.set_clipboard_text(text):
+                    raise RuntimeError("Could not write the temporary text to the Windows clipboard.")
+                if is_edit:
+                    current = api.get_control_text(target, timeout_ms=800)
+                    if current is None:
+                        raise WMISError(UNSUPPORTED_INTERACTION, "Could not read the shared text control's current value.")
+                    length_before = len(current)
+                    sel_before = api.get_edit_selection(target)
+                    if clear:
+                        api.send_message_timeout(target, api.EM_SETSEL, 0, -1, timeout_ms=800)
+                        current_for_expected = ""
+                        sel = (0, 0)
+                    else:
+                        current_for_expected = current
+                        if caret_position == "start":
+                            api.send_message_timeout(target, api.EM_SETSEL, 0, 0, timeout_ms=800)
+                            sel = (0, 0)
+                        elif caret_position == "end":
+                            length_units = self._utf16_len(current)
+                            api.send_message_timeout(target, api.EM_SETSEL, length_units, length_units, timeout_ms=800)
+                            sel = (length_units, length_units)
+                        else:
+                            sel = (int(sel_before[0]), int(sel_before[1])) if sel_before is not None else (self._utf16_len(current), self._utf16_len(current))
+                    expected_text, expected_caret = self._expected_after_insert(current_for_expected, sel, text)
+                    pasted = api.send_message_timeout(target, 0x0302, 0, 0, timeout_ms=1000)  # WM_PASTE
+                    if pasted is None:
+                        raise WMISError(UNSUPPORTED_INTERACTION, "WM_PASTE was rejected or timed out.")
+                    deadline = time.monotonic() + 0.6
+                    readback = api.get_control_text(target, timeout_ms=800)
+                    readback_norm = self._normalize_text(readback or "")
+                    while readback_norm != expected_text and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                        readback = api.get_control_text(target, timeout_ms=800)
+                        readback_norm = self._normalize_text(readback or "")
+                    if readback is None or readback_norm != expected_text:
+                        raise WMISError(
+                            INPUT_NOT_VERIFIED,
+                            "Read-back after WM_PASTE did not match the expected text.",
+                            details={"target_class": cls, "expected_preview": expected_text[:200], "readback_preview": (readback or "")[:200]},
+                        )
+                    caret_after = api.get_edit_selection(target) or expected_caret
+                    body = {
+                        "ok": True,
+                        "method": "wm_paste",
+                        "verified": "readback",
+                        "target_class": cls,
+                        "mode": "insert",
+                        "caret_before": list(sel_before) if sel_before is not None and not clear else None,
+                        "caret_after": [int(caret_after[0]), int(caret_after[1])],
+                        "length_before": int(length_before),
+                        "length_after": len(readback),
+                        "note": "",
+                    }
+                else:
+                    from windows_mcp_isolated.controller import vdd_input
+
+                    self._send_shortcut_locked(session, target, vdd_input.parse_shortcut("ctrl+v"), action="press")
+                    body = {
+                        "ok": True,
+                        "method": "ctrl_v_posted",
+                        "verified": "unverifiable",
+                        "target_class": cls,
+                        "mode": "insert",
+                        "caret_before": None,
+                        "caret_after": None,
+                        "length_before": None,
+                        "length_after": None,
+                        "note": "Non-text/custom control: posted Ctrl+V while the temporary system clipboard held the text; unverified.",
+                    }
+            finally:
+                try:
+                    restored_ok = bool(sysclip.restore_clipboard(snapshot))
+                except Exception:
+                    restored_ok = False
+            after = self._after_action(session)
+            non_text = list(snapshot.get("non_text_formats") or [])
+            limitations: list[str] = []
+            warning = ""
+            if not restored_ok:
+                warning = (
+                    "WARNING: failed to restore the original Windows clipboard content; the temporary text may remain "
+                    "on the system clipboard."
+                )
+                limitations.append("system_clipboard_restore_failed")
+            if non_text:
+                limitations.append("system_clipboard_non_text_formats_not_preserved")
+                if restored_ok:
+                    warning = (
+                        "Original clipboard text was restored, but non-text clipboard formats could not be preserved "
+                        "(text-only temporary clipboard mode)."
+                    )
+            result: dict[str, Any] = {
+                **(body or {}),
+                "ok": bool(restored_ok),
+                "session_id": session.session_id,
+                "share_id": session.session_id,
+                "pasted_chars": len(text),
+                "clipboard_mode": "system_temporary",
+                "restored": bool(restored_ok),
+                "system_clipboard_untouched": False,
+                "warning": warning,
+                "limitations": limitations,
+                **after,
+            }
+            base_note = (
+                "Temporarily used the Windows system clipboard with the VDD private clipboard text and restored the "
+                "previous clipboard afterwards. This is the explicit opt-in mode only."
+            )
+            result["note"] = " ".join(part for part in (base_note, str(result.get("note") or ""), warning) if part)
+            if after.get("yielded_after"):
+                result["note"] += " AI now yields; inspect the state reason and Snapshot again."
             return result
 
     def scroll(self, session_id: str, x: int, y: int, *, horizontal: bool = False, delta: int = -120) -> dict[str, Any]:
@@ -2306,10 +3581,19 @@ class VirtualDesktopManager:
     def describe_click_result(result: dict[str, Any]) -> str:
         state = result.get("state") or "active"
         verified = result.get("verified", "unverified")
+        clicks = int(result.get("clicks") or 0)
+        hold_ms = int(result.get("hold_ms") or 0)
+        detail = ""
+        if clicks > 0:
+            detail = f" button={result.get('button', 'left')} clicks={clicks}"
+            if hold_ms > 0:
+                detail += f" hold_ms={hold_ms}"
         text = (
             f"Posted {result.get('method')} to virtual desktop session {result.get('session_id') or result.get('share_id')} at "
-            f"screen point {result.get('screen_point')} (state: {state}; result: {verified})."
+            f"screen point {result.get('screen_point')} ({detail.strip() or 'move'}; state: {state}; result: {verified})."
         )
+        if result.get("limitations"):
+            text += f" Limitations: {', '.join(str(item) for item in result['limitations'])}."
         if result.get("note"):
             text += f" {result['note']}"
         return text

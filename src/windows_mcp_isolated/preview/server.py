@@ -31,6 +31,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from windows_mcp_isolated.config import PREVIEW_RESOLUTIONS, Settings
 from windows_mcp_isolated.controller.preview_broker import PreviewBroker
 from windows_mcp_isolated.controller.session import IsolationSession
+from windows_mcp_isolated.errors import VDD_RESTORE_FAILED, WMISError
 
 logger = logging.getLogger("wmis.preview")
 
@@ -233,7 +234,54 @@ class PreviewServer:
         preview = dict(status.get("preview") or {})
         preview.update(self.broker.status())
         status["preview"] = preview
+        status["monitor"] = self._monitor_runtime_status()
         return status
+
+    def _monitor_runtime_status(self) -> dict[str, Any]:
+        """Expose whether the monitor process is running (used by CLI shutdown wait)."""
+        if not self.settings.monitor:
+            return {"running": False, "pid": None}
+        with self._monitor_lock:
+            proc = self._monitor_proc
+        if proc is None:
+            return {"running": False, "pid": None}
+        try:
+            running = proc.poll() is None
+        except Exception:
+            running = False
+        if not running:
+            return {"running": False, "pid": None}
+        return {"running": True, "pid": getattr(proc, "pid", None)}
+
+    def _record_cli_shutdown(self, *, ok: bool, duration_ms: float, result: Any) -> None:
+        """Audit a CLI-triggered stop without ever recording the preview token."""
+        summary = ""
+        if isinstance(result, dict):
+            if result.get("state") is not None:
+                summary = f"state={result.get('state')}"
+            elif result.get("code") is not None:
+                summary = f"code={result.get('code')}"
+        elif result is not None:
+            summary = str(result)[:80]
+        try:
+            self.session.record_action(
+                "IsolCUA:cli_shutdown",
+                "action=stop, source=cli",
+                ok=bool(ok),
+                duration_ms=float(duration_ms),
+                result_summary=summary,
+            )
+        except Exception:
+            pass
+        try:
+            logging.getLogger("wmis.controller").info(
+                "IsolCUA:cli_shutdown action=stop source=cli ok=%s duration_ms=%.1f %s",
+                bool(ok),
+                float(duration_ms),
+                summary,
+            )
+        except Exception:
+            pass
 
     async def _index(self, request: Request) -> HTMLResponse:
         if not self._authorized(request):
@@ -260,6 +308,7 @@ class PreviewServer:
         approval_source = str(payload.get("source") or "user_api")
         if approval_source not in {"user_click", "user_api"}:
             approval_source = "user_api"
+        cli_source = str(request.headers.get("x-isolcua-source") or "").strip().lower() == "cli"
 
         def _share_action(fn: Any) -> Any:
             def _run() -> Any:
@@ -271,7 +320,7 @@ class PreviewServer:
         actions = {
             "pause": self.session.pause,
             "resume": self.session.resume,
-            "stop": self.session.stop,
+            "stop": _share_action(lambda: self.session.stop()),
             "cleanup": self.session.cleanup,
             "takeover": self.session.takeover,
             "release": self.session.release_control,
@@ -292,9 +341,7 @@ class PreviewServer:
                 lambda: self.session.virtual_desktop.approve_request(payload.get("request_id"), source=approval_source)
             ),
             "deny_vdd": _share_action(lambda: self.session.virtual_desktop.deny_request(payload.get("request_id"))),
-            "revoke_vdd": _share_action(
-                lambda: self.session.virtual_desktop.revoke(payload.get("session_id") or payload.get("share_id") or None)
-            ),
+            "revoke_vdd": _share_action(lambda: self._revoke_vdd(payload.get("session_id") or payload.get("share_id") or None)),
             "resume_vdd": _share_action(
                 lambda: self.session.virtual_desktop.resume_session(payload.get("session_id") or payload.get("share_id") or None)
             ),
@@ -345,6 +392,8 @@ class PreviewServer:
                 time.time(),
                 latency_ms,
             )
+            if action == "stop" and cli_source:
+                self._record_cli_shutdown(ok=True, duration_ms=latency_ms, result=result)
             response: dict[str, Any] = {"ok": True, "status": self._status_payload()}
             if result is not None:
                 response["result"] = result
@@ -352,16 +401,35 @@ class PreviewServer:
         except Exception as exc:
             message = str(exc)
             code = getattr(exc, "code", "ERROR")
+            latency_ms = (time.perf_counter() - started_perf) * 1000.0
             logger.warning(
                 "control action=%s received=%.3f finished=%.3f latency_ms=%.1f ok=False code=%s error=%s",
                 action,
                 received_at,
                 time.time(),
-                (time.perf_counter() - started_perf) * 1000.0,
+                latency_ms,
                 code,
                 message,
             )
-            return JSONResponse({"ok": False, "error": message, "code": code}, status_code=409)
+            if action == "stop" and cli_source:
+                self._record_cli_shutdown(ok=False, duration_ms=latency_ms, result={"error": message, "code": code})
+            error_response: dict[str, Any] = {"ok": False, "error": message, "code": code}
+            details = getattr(exc, "details", None)
+            if details:
+                error_response["details"] = details
+            return JSONResponse(error_response, status_code=409)
+
+    def _revoke_vdd(self, session_id: str | None) -> Any:
+        result = self.session.virtual_desktop.revoke(session_id)
+        if isinstance(result, dict) and result.get("ok") is False:
+            raise WMISError(
+                VDD_RESTORE_FAILED,
+                "Could not restore every migrated window; the session was kept as restore_failed and can be retried.",
+                details=result,
+                retryable=True,
+                hint="Check VirtualDesktop(action='status') and revoke again to retry.",
+            )
+        return result
 
     def _shared_id(self, payload: dict[str, Any]) -> str:
         sid = str(payload.get("share_id") or "")
@@ -802,20 +870,54 @@ class PreviewServer:
             except Exception:
                 pass
 
+    def _sync_vdd_display_lifecycle(self, needed: bool) -> None:
+        """Attach the VDD when VDD work needs it; otherwise detach it but keep the monitor.
+
+        Detaching the virtual display is independent from terminating the monitor
+        process: Route 1 / Route 2 can keep the monitor window open while no VDD
+        session/request/approval remains.
+        """
+        try:
+            if needed:
+                if not self._vdd_monitor_running:
+                    self._vdd_monitor_running = True
+                    self.session.set_monitor_running(True)
+                else:
+                    self.session.sync_virtual_desktop_display(True)
+            else:
+                self.session.sync_virtual_desktop_display(False)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("VDD display lifecycle sync failed: %s", exc)
+
     def _ensure_monitor(self, status: dict[str, Any]) -> None:
         if not self.settings.monitor:
             return
         state = str(status.get("state") or "")
         sid = status.get("session_id")
         shared = status.get("shared") or {}
-        vdd = status.get("virtual_desktop") or {}
+        vdd = status.get("virtual_desktop")
+        vdd_present = isinstance(vdd, dict) and bool(vdd)
+        vdd = vdd if isinstance(vdd, dict) else {}
+        vdd_sessions = list(vdd.get("sessions") or [])
+        vdd_approval = vdd.get("approval") if isinstance(vdd.get("approval"), dict) else None
+        vdd_pending = bool(vdd.get("pending_request"))
+        vdd_approving = bool(vdd_approval and vdd_approval.get("state") == "approving")
+        # restore_failed sessions need a retry entry (keep the monitor) but must not
+        # keep the virtual display mounted (detach happens right after the failed restore).
+        vdd_active_sessions = [
+            session
+            for session in vdd_sessions
+            if str(session.get("state") or "") not in {"restore_failed", "released"}
+        ]
+        vdd_needs_display = vdd_pending or vdd_approving or bool(vdd_active_sessions)
+        shared_approving = isinstance(shared.get("approval"), dict) and shared["approval"].get("state") == "approving"
         has_shared_activity = (
             bool(shared.get("pending_request"))
             or bool(shared.get("sessions"))
-            or bool(vdd.get("pending_request"))
-            or bool(vdd.get("sessions"))
-            or (isinstance(shared.get("approval"), dict) and shared["approval"].get("state") == "approving")
-            or (isinstance(vdd.get("approval"), dict) and vdd["approval"].get("state") == "approving")
+            or vdd_pending
+            or bool(vdd_sessions)
+            or shared_approving
+            or vdd_approving
         )
         if state in {"idle", "stopped", "failed", "stopping"}:
             if not has_shared_activity:
@@ -827,8 +929,8 @@ class PreviewServer:
                     self._set_monitor_lifecycle(False)
                     self._terminate_monitor()
                 return
-            # Real-desktop sharing can be active while the hidden-desktop session is idle;
-            # keep the single monitor window available so the user can see/approve it.
+            # Real-desktop sharing or VDD retry work can be active while the hidden-desktop
+            # session is idle; keep the single monitor window available.
             sid = "shared"
         elif state != "running" or not sid:
             if not has_shared_activity:
@@ -840,8 +942,7 @@ class PreviewServer:
         with self._monitor_lock:
             proc = self._monitor_proc
             if self._monitor_sid == sid and proc is not None and proc.poll() is None:
-                if not self._vdd_monitor_running:
-                    self._set_monitor_lifecycle(True)
+                self._sync_vdd_display_lifecycle(vdd_needs_display if vdd_present else True)
                 return
             old = proc
             if old is not None and old.poll() is None:
@@ -871,7 +972,14 @@ class PreviewServer:
                     self._set_monitor_lifecycle(False)
                 return
         # Attach the virtual display only after the monitor process is running.
-        self._set_monitor_lifecycle(True)
+        if vdd_present:
+            self._vdd_monitor_running = True
+            try:
+                self.session.set_monitor_running(True, attach_display=bool(vdd_needs_display))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("VDD attach for monitor failed: %s", exc)
+        else:
+            self._set_monitor_lifecycle(True)
 
     def _on_session_event(self, event: str, data: dict[str, Any]) -> None:
         if event == "state":

@@ -649,3 +649,317 @@ def test_parse_vdd_target_helper() -> None:
     assert parse_vdd_target("vdd:vdd2") == "vdd2"
     with pytest.raises(ValueError):
         parse_vdd_target("vdd:")
+
+
+def test_revoke_restore_failure_keeps_session_and_journal_for_retry(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, _, _, display = _setup_manager(tmp_path, monkeypatch)
+    requested = manager.request_virtual_desktop(scope="interact", window_id="win-22b")
+    approved = _approve_and_wait(manager, requested["request"]["id"])
+    sid = approved["session"]["session_id"]
+    journal = tmp_path / "vdd-journal.json"
+    assert journal.exists()
+
+    monkeypatch.setattr(
+        vdm,
+        "restore_window",
+        lambda hwnd, saved, **kw: {"restored": False, "reason": "verify_failed", "result_rect": {}},
+    )
+    failed = manager.revoke()
+    assert failed["ok"] is False and failed["status"] == "partial"
+    assert failed["failed_sessions"] == [sid]
+    status = manager.status_snapshot()
+    assert [s["session_id"] for s in status["sessions"]] == [sid]
+    assert status["sessions"][0]["state"] == "restore_failed"
+    assert status["sessions"][0]["vdd_restore_status"] == "failed:verify_failed"
+    entries = json.loads(journal.read_text(encoding="utf-8"))
+    assert entries and entries[0]["phase"] == "restore_failed"
+
+    restored_calls: list[int] = []
+
+    def ok_restore(hwnd, saved, **kw):
+        restored_calls.append(int(hwnd))
+        return {"restored": True, "reason": "", "result_rect": saved.get("rect", {})}
+
+    monkeypatch.setattr(vdm, "restore_window", ok_restore)
+    retried = manager.revoke()
+    assert retried["ok"] is True and retried["status"] == "revoked"
+    assert restored_calls == [555]
+    assert manager.status_snapshot()["sessions"] == []
+    assert not journal.exists()
+
+
+def test_revoke_restore_exception_does_not_drop_other_sessions(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from windows_mcp_isolated.controller.virtual_desktop_manager import VirtualDesktopSession
+
+    manager, _, _, display = _setup_manager(tmp_path, monkeypatch)
+    requested = manager.request_virtual_desktop(scope="interact", window_id="win-22b")
+    approved = _approve_and_wait(manager, requested["request"]["id"])
+    base = manager._get_session(approved["session"]["session_id"])
+    saved = {"hwnd": 556, "pid": 4243, "monitor_device": "\\\\.\\DISPLAY1", "placement": {"showCmd": 1}, "rect": {"left": 10, "top": 20, "right": 130, "bottom": 100, "width": 120, "height": 80}}
+    second = VirtualDesktopSession(
+        session_id="vdd2",
+        scope="interact",
+        display=dict(display),
+        moved_windows=[{"hwnd": 556, "window_id": "win-22c", "pid": 4243, "class_name": "Notepad", "title": "Second", "saved": saved, "phase": "placed"}],
+    )
+    with manager._lock:
+        manager._sessions["vdd2"] = second
+    # Session 1 restore raises inside restore_window_records; session 2 must still be restored.
+    base.moved_windows[0]["hwnd"] = 555
+    monkeypatch.setattr(
+        vdm,
+        "restore_window",
+        lambda hwnd, saved, **kw: (_ for _ in ()).throw(RuntimeError("boom")) if int(hwnd) == 555 else {"restored": True, "reason": "", "result_rect": {}},
+    )
+    result = manager.revoke()
+    assert result["ok"] is False and result["status"] == "partial"
+    assert result["failed_sessions"] == ["vdd1"]
+    sessions = manager.status_snapshot()["sessions"]
+    assert [s["session_id"] for s in sessions] == ["vdd1"]
+    assert sessions[0]["state"] == "restore_failed"
+    assert "boom" in sessions[0]["state_reason"]
+
+
+def test_release_all_returns_failures_and_stop_keeps_journal(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from windows_mcp_isolated.controller.session import IsolationSession
+    from windows_mcp_isolated.models import SessionState
+
+    manager, _, _, _ = _setup_manager(tmp_path, monkeypatch)
+    requested = manager.request_virtual_desktop(scope="interact", window_id="win-22b")
+    _approve_and_wait(manager, requested["request"]["id"])
+    monkeypatch.setattr(
+        vdm,
+        "restore_window",
+        lambda hwnd, saved, **kw: {"restored": False, "reason": "verify_failed", "result_rect": {}},
+    )
+    session = IsolationSession(Settings(runtime_dir=tmp_path, vdd_mode="prefer", preview=False, monitor=False))
+    session.virtual_desktop = manager
+    session.stop()
+    status = session.status()
+    assert session.gate.state is SessionState.STOPPED
+    assert status["virtual_desktop"]["last_release"]["ok"] is False
+    assert status["virtual_desktop"]["last_release"]["failed_sessions"] == ["vdd1"]
+    journal = tmp_path / "vdd-journal.json"
+    assert journal.exists()
+
+    calls: list[int] = []
+
+    def ok_restore(hwnd, saved, **kw):
+        calls.append(int(hwnd))
+        return {"restored": True, "reason": "", "result_rect": saved.get("rect", {})}
+
+    monkeypatch.setattr(vdm, "restore_window", ok_restore)
+    restarted = VirtualDesktopManager(Settings(vdd_mode="prefer", runtime_dir=tmp_path))
+    assert calls == [555]
+    assert not journal.exists()
+    assert restarted.status_snapshot()["sessions"] == []
+
+
+def test_revoke_marks_approval_released(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, _, _, _ = _setup_manager(tmp_path, monkeypatch)
+    requested = manager.request_virtual_desktop(scope="interact", window_id="win-22b")
+    approved = _approve_and_wait(manager, requested["request"]["id"], source="user_click")
+    result = manager.revoke()
+    assert result["ok"] is True and result["status"] == "revoked"
+    status = manager.status_snapshot()
+    assert status["sessions"] == []
+    approval = status["approval"]
+    assert approval is not None and approval["state"] == "approved"
+    assert approval["session"]["state"] == "released"
+    assert approval["release_reason"] == "revoked"
+    assert approval["released_at"] is not None
+
+
+def test_revoke_pending_request_cancelled_no_new_session(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, _, _, _ = _setup_manager(tmp_path, monkeypatch, countdown=0.2)
+    requested = manager.request_virtual_desktop(scope="interact", window_id="win-22b")
+    assert requested["status"] == "pending_user_approval"
+    result = manager.revoke()
+    assert result["status"] == "nothing_to_release" and result["ok"] is True
+    assert result["pending_cancelled"] is True
+    assert manager.status_snapshot()["pending_request"] is None
+    time.sleep(0.35)
+    assert manager.status_snapshot()["sessions"] == []
+    assert manager._pending is None
+
+
+def test_release_session_when_none_is_idempotent(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, _, _, _ = _setup_manager(tmp_path, monkeypatch)
+    for fn in (manager.release_session, manager.revoke):
+        result = fn()
+        assert result["status"] == "nothing_to_release"
+        assert result["ok"] is True
+        assert result["failed_sessions"] == []
+        assert result["restores"] == []
+
+
+def test_revoke_waits_for_approving_serial_without_orphan(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, _, _, _ = _setup_manager(tmp_path, monkeypatch)
+    requested = manager.request_virtual_desktop(scope="interact", window_id="win-22b")
+    started = threading.Event()
+    proceed = threading.Event()
+    original_execute = manager._execute_request
+
+    def slow_execute(pending, *, approval=None):
+        started.set()
+        assert proceed.wait(5.0)
+        return original_execute(pending, approval=approval)
+
+    monkeypatch.setattr(manager, "_execute_request", slow_execute)
+    ack = manager.approve_request(requested["request"]["id"], source="user_click")
+    assert ack["status"] == "approving"
+    assert started.wait(1.0)
+    result_box: dict = {}
+
+    def run_revoke() -> None:
+        result_box["result"] = manager.revoke()
+
+    thread = threading.Thread(target=run_revoke)
+    thread.start()
+    time.sleep(0.15)
+    assert thread.is_alive(), "revoke must wait for the in-flight approval"
+    proceed.set()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive(), "revoke deadlocked"
+    assert result_box["result"]["ok"] is True
+    assert result_box["result"]["session_ids"] == ["vdd1"]
+    status = manager.status_snapshot()
+    assert status["sessions"] == []
+    assert status["approval"]["state"] == "approved"
+    assert status["approval"]["session"]["state"] == "released"
+    assert status["approval"]["release_reason"] == "revoked"
+
+
+def _fake_launch_result(hwnd: int = 7000, pid: int = 6000, *, owned: bool = True) -> dict:
+    return {
+        "ok": True,
+        "status": "launched",
+        "method": "post_show_noactivate",
+        "executable": "C:\\Tools\\notepad.exe",
+        "pid": pid,
+        "owned_process": owned,
+        "windows": [
+            {
+                "hwnd": hwnd,
+                "window_id": f"win-{hwnd:x}",
+                "pid": pid,
+                "class_name": "Notepad",
+                "title": "Untitled - Notepad",
+                "on_display": True,
+            }
+        ],
+        "launched_pids": [pid],
+        "flash_observed": False,
+        "stages": {"spawn": 1.0, "place": 2.0, "show": 1.0, "wait_window": 4.0, "total": 5.0},
+        "limitations": ["posted key/mouse messages cannot reach DirectInput/Raw Input/game/anti-cheat apps"],
+        "note": "",
+    }
+
+
+def test_virtual_desktop_launch_registers_windows_and_release_leaves_them_running(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from windows_mcp_isolated.controller import vdd_launcher
+    from windows_mcp_isolated.errors import SHARE_READ_ONLY, WINDOW_NOT_SHARED, WMISError
+
+    manager, moved, restored_calls, _ = _setup_manager(tmp_path, monkeypatch)
+    resolved: list[dict] = []
+    launched_calls: list[dict] = []
+
+    def fake_resolve(**kwargs):
+        resolved.append(kwargs)
+        return vdd_launcher.LaunchTarget(executable=vm_missing(), argv=[], cwd=None)
+
+    def vm_missing():
+        from pathlib import Path
+
+        return Path("C:/Tools/notepad.exe")
+
+    def fake_launch(target, display, *, wait_timeout=10.0):
+        launched_calls.append({"display": dict(display), "wait_timeout": wait_timeout})
+        return _fake_launch_result()
+
+    monkeypatch.setattr(vdd_launcher, "resolve_launch_target", fake_resolve)
+    monkeypatch.setattr(vdd_launcher, "launch_on_virtual_desktop", fake_launch)
+    posted: list[tuple] = []
+    monkeypatch.setattr(vdm.api, "post_message", lambda *a: posted.append(a) or True)
+
+    # Observe-only sessions can never launch.
+    obs_req = manager.request_virtual_desktop(scope="observe")
+    _approve_and_wait(manager, obs_req["request"]["id"])
+    with pytest.raises(WMISError) as excinfo:
+        manager.launch(executable="C:\\Tools\\notepad.exe")
+    assert excinfo.value.code == SHARE_READ_ONLY
+    manager.release_session("vdd1")
+
+    requested = manager.request_virtual_desktop(scope="interact", window_id="win-22b")
+    approved = _approve_and_wait(manager, requested["request"]["id"])
+    sid = approved["session"]["session_id"]
+    result = manager.launch(executable="C:\\Tools\\notepad.exe", args=["--demo"], wait_timeout=3.0)
+    assert result["ok"] is True and result["session_id"] == sid and result["state"] == "active"
+    assert resolved == [{"executable": "C:\\Tools\\notepad.exe", "name": None, "args": ["--demo"], "cwd": None, "folder_path": None}]
+    assert launched_calls and launched_calls[0]["wait_timeout"] == 3.0
+    assert result["stages"]["resolve"] >= 0 and result["stages"]["total"] >= result["stages"]["resolve"]
+    session = manager._get_session(sid)
+    assert session.launched_windows and session.launched_windows[0]["hwnd"] == 7000
+    assert session.launched_pids == {6000}
+    assert 6000 in session.allowed_pids and 4242 in session.allowed_pids
+    assert session.allowed_windows[7000]["added_by"] == "launched" and session.allowed_windows[7000]["launched"] is True
+    # Launch windows never enter moved_windows / journal restore list.
+    assert all(int(item["hwnd"]) != 7000 for item in session.moved_windows)
+    entries = json.loads((tmp_path / "vdd-journal.json").read_text(encoding="utf-8"))
+    assert all(int(w["hwnd"]) != 7000 for e in entries for w in e["windows"])
+
+    released = manager.revoke()
+    assert released["ok"] is True
+    assert posted == [], "launched windows must never receive WM_CLOSE on revoke"
+    assert restored_calls["count"] == 1  # only the migrated window 555 is restored
+    released_item = released["restores"][0]
+    assert released_item["closed_launched"] == []
+    assert released_item["released_launched"] == 1
+    assert "left running" in released_item["note"]
+    assert manager.status_snapshot()["sessions"] == []
+
+
+def test_virtual_desktop_launch_restore_failed_session_and_close_window_cleanup(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from windows_mcp_isolated.controller import vdd_launcher
+    from windows_mcp_isolated.errors import WINDOW_NOT_SHARED, WMISError
+
+    manager, _, _, _ = _setup_manager(tmp_path, monkeypatch)
+    requested = manager.request_virtual_desktop(scope="interact", window_id="win-22b")
+    approved = _approve_and_wait(manager, requested["request"]["id"])
+    sid = approved["session"]["session_id"]
+    monkeypatch.setattr(
+        vdd_launcher,
+        "resolve_launch_target",
+        lambda **kw: vdd_launcher.LaunchTarget(executable=__import__("pathlib").Path("C:/Tools/notepad.exe"), argv=[], cwd=None),
+    )
+    monkeypatch.setattr(vdd_launcher, "launch_on_virtual_desktop", lambda target, display, *, wait_timeout=10.0: _fake_launch_result())
+    manager.launch(executable="C:\\Tools\\notepad.exe")
+    session = manager._get_session(sid)
+    assert session.launched_windows
+
+    # AI explicitly closes a launched window via close_window: registration is cleaned.
+    posted: list[tuple] = []
+    alive = {"value": True}
+
+    def fake_post(hwnd, msg, wparam=0, lparam=0):
+        posted.append((int(hwnd), int(msg), int(wparam), int(lparam)))
+        if int(hwnd) == 7000 and int(msg) == vdm.api.WM_CLOSE:
+            alive["value"] = False
+        return True
+
+    monkeypatch.setattr(vdm.api, "is_window", lambda hwnd: alive["value"] if int(hwnd) == 7000 else True)
+    monkeypatch.setattr(vdm.api, "post_message", fake_post)
+    closed = manager.window_action(sid, "close_window", "win-1b58")
+    assert closed["ok"] is True
+    assert (7000, vdm.api.WM_CLOSE, 0, 0) in posted
+    assert session.launched_windows == [] and 7000 not in session.allowed_windows
+    assert 6000 not in session.allowed_pids
+
+    # A restore_failed session is not active and refuses launch.
+    monkeypatch.setattr(vdm.api, "is_window", lambda hwnd: True)
+    monkeypatch.setattr(vdm, "restore_window", lambda hwnd, saved, **kw: {"restored": False, "reason": "verify_failed", "result_rect": {}})
+    manager.revoke()
+    assert manager._get_session(sid).state == "restore_failed"
+    with pytest.raises(WMISError) as excinfo:
+        manager.launch(executable="C:\\Tools\\notepad.exe")
+    assert excinfo.value.code == WINDOW_NOT_SHARED

@@ -155,3 +155,68 @@ def test_monitor_local_fallback_detaches_vdd_on_exit(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr("windows_mcp_isolated.controller.display_lifecycle.VddTopologyController", UnmanagedController)
     monitor_main._detach_vdd_on_exit(str(tmp_path))
     assert ("detach",) not in calls
+
+
+def test_ensure_monitor_detaches_vdd_when_no_vdd_work_but_keeps_monitor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeLifecycle()
+    monkeypatch.setattr("windows_mcp_isolated.controller.session.VddTopologyController", lambda settings: fake)
+    settings = Settings(preview=True, monitor=True, runtime_dir=tmp_path, vdd_mode="prefer", vdd_lifecycle="monitor")
+    session = IsolationSession(settings)
+    preview = PreviewServer(session, settings)
+    launched: list[object] = []
+
+    class FakeProc:
+        pid = 8888
+
+        def __init__(self) -> None:
+            self.terminated = False
+
+        def poll(self):
+            return None if not self.terminated else 1
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+    monkeypatch.setattr("windows_mcp_isolated.preview.server.subprocess.Popen", lambda cmd, **kw: launched.append(FakeProc()) or launched[-1])
+    active = {
+        "state": "running",
+        "session_id": "sid1",
+        "virtual_desktop": {
+            "sessions": [{"session_id": "vdd1", "state": "active"}],
+            "pending_request": None,
+            "approval": {"state": "approved"},
+        },
+    }
+    preview._ensure_monitor(active)
+    assert len(launched) == 1 and preview._vdd_monitor_running is True
+    assert ("ensure_state", True, True, False) in fake.calls
+    fake.calls.clear()
+    # Releasing the last VDD session (even in an idle hidden-desktop session) detaches
+    # the virtual display immediately while the monitor process stays available.
+    idle_released = {
+        "state": "stopped",
+        "session_id": "sid1",
+        "virtual_desktop": {"sessions": [], "pending_request": None, "approval": {"state": "approved"}},
+    }
+    # Keep the session running here: monitor stays for Route 1, VDD detaches.
+    released_running = {**active, "virtual_desktop": {"sessions": [], "pending_request": None, "approval": {"state": "approved"}}}
+    preview._ensure_monitor(released_running)
+    assert launched[0].terminated is False
+    assert ("ensure_state", False, True, False) in fake.calls
+    assert len(launched) == 1
+    fake.calls.clear()
+    # A pending VDD request re-attaches without spawning a second monitor.
+    pending = {**active, "virtual_desktop": {"sessions": [], "pending_request": {"id": 1}, "approval": {"state": "approved"}}}
+    preview._ensure_monitor(pending)
+    assert ("ensure_state", True, True, False) in fake.calls
+    assert len(launched) == 1
+    fake.calls.clear()
+    # A restore_failed session keeps the monitor (retry entry) but not the display.
+    restore_failed = {
+        "state": "stopped",
+        "session_id": "sid1",
+        "virtual_desktop": {"sessions": [{"session_id": "vdd1", "state": "restore_failed"}], "pending_request": None, "approval": {"state": "approved"}},
+    }
+    preview._ensure_monitor(restore_failed)
+    assert ("ensure_state", False, True, False) in fake.calls
+    assert preview._monitor_proc is not None

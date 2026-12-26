@@ -12,13 +12,23 @@ from windows_mcp_isolated.controller.virtual_display import monitor_index_for_di
 from windows_mcp_isolated.runtime import desktop_api as api
 
 
-def _physical(monitors: list[dict]) -> list[tuple]:
+def _physical(monitors: list[dict], settings: Settings) -> list[tuple]:
+    virtual_devices: set[str] = set()
+    try:
+        probe = probe_virtual_display(settings)
+        for view in probe.get("monitors") or []:
+            if view.get("is_virtual"):
+                virtual_devices.add(str(view.get("device", "")).lower())
+    except Exception:
+        pass
     out = []
     for m in monitors:
-        if str(m.get("device", "")).lower() == "\\\\.\\display5":
+        device = str(m.get("device", "")).lower()
+        # The VDD display index can change when the PnP device is re-enabled; never hardcode DISPLAY5.
+        if device in virtual_devices or "vdd" in str(m.get("device_name", "")).lower():
             continue
         rect = m.get("rect") or {}
-        out.append((str(m.get("device", "")).lower(), rect.get("width"), rect.get("height"), bool(m.get("primary"))))
+        out.append((device, rect.get("width"), rect.get("height"), bool(m.get("primary"))))
     return sorted(out)
 
 
@@ -31,20 +41,20 @@ def test_real_vdd_detach_and_attach_restores_layout(tmp_path: Path) -> None:
     was_attached = bool(initial["attached"])
     original_rect = dict(initial.get("rect") or {})
     api.set_dpi_awareness()
-    physical_before = _physical(api.get_display_monitors())
+    physical_before = _physical(api.get_display_monitors(), settings)
     try:
         if was_attached:
             det = controller.detach()
             assert det["ok"] is True, det
             assert det["attached"] is False
-            assert not any("display5" in str(m.get("device", "")).lower() for m in api.get_display_monitors())
-            assert _physical(api.get_display_monitors()) == physical_before
+            assert len(api.get_display_monitors()) == len(physical_before)
+            assert _physical(api.get_display_monitors(), settings) == physical_before
             probe = probe_virtual_display(settings)
             assert probe["available"] is False
             att = controller.attach()
             assert att["ok"] is True, att
             assert att["attached"] is True
-            assert _physical(api.get_display_monitors()) == physical_before
+            assert _physical(api.get_display_monitors(), settings) == physical_before
             probe2 = probe_virtual_display(settings)
             assert probe2["available"] is True
             selected = probe2["selected"]
@@ -69,7 +79,7 @@ def test_real_vdd_detach_and_attach_restores_layout(tmp_path: Path) -> None:
             att = controller.attach()
             assert att["ok"] is True, att
             assert att["attached"] is True
-            assert _physical(api.get_display_monitors()) == physical_before
+            assert _physical(api.get_display_monitors(), settings) == physical_before
             det = controller.detach()
             assert det["ok"] is True, det
             assert det["attached"] is False

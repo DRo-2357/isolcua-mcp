@@ -979,6 +979,12 @@ class VirtualDesktopManager:
             result = self._execute_request(pending, approval=approval)
             approval["state"] = "approved"
             approval["stage"] = "done"
+            if isinstance(result, dict):
+                if isinstance(result.get("windows"), list):
+                    approval["windows"] = result.get("windows")
+                    approval["window_count"] = int(result.get("window_count") or len(result.get("windows") or []))
+                if result.get("status"):
+                    approval["result_status"] = str(result.get("status"))
             session_public = result.get("session") if isinstance(result, dict) else None
             if isinstance(session_public, dict):
                 approval["session_id"] = str(session_public.get("session_id") or session_public.get("share_id") or "")
@@ -1331,8 +1337,23 @@ class VirtualDesktopManager:
                 self._attach_window_to_session(session, item, added_by=added_by, stages=stages)
                 results.append({"window_id": wid, "hwnd": hwnd, "ok": True, "status": "approved", "error": "", "code": ""})
             except WMISError as exc:
+                logger.warning(
+                    "VirtualDesktop:attach_batch_failed session=%s window_id=%s hwnd=%s code=%s error=%s",
+                    session.session_id,
+                    wid,
+                    hwnd,
+                    exc.code,
+                    exc,
+                )
                 results.append({"window_id": wid, "hwnd": hwnd, "ok": False, "status": "failed", "error": str(exc), "code": exc.code})
             except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "VirtualDesktop:attach_batch_failed session=%s window_id=%s hwnd=%s code=ERROR error=%s",
+                    session.session_id,
+                    wid,
+                    hwnd,
+                    exc,
+                )
                 results.append({"window_id": wid, "hwnd": hwnd, "ok": False, "status": "failed", "error": str(exc), "code": "ERROR"})
         return results
 

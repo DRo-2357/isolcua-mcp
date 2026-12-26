@@ -141,10 +141,41 @@ try {
 Stop-ExistingHelper
 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $InstallDir 'logs') -Force | Out-Null
+$logsDir = Join-Path $InstallDir 'logs'
+New-Item -ItemType Directory -Path $logsDir -Force | Out-Null
 $installedHelper = Join-Path $InstallDir $HelperFileName
-Copy-Item -LiteralPath $sourceHelper -Destination $installedHelper -Force
 
+# Lock down the install directory: disable inheritance, Administrators/SYSTEM full control,
+# Users read+execute only.  Apply the ACL to the directory first (without /T: icacls /T with
+# (OI)(CI) flags on files would leave the files with an empty DACL), then explicitly set
+# file ACLs without inheritance flags.  The elevated helper must never run code from a
+# user-writable path.
+$dirGrants = @(
+    '*S-1-5-32-544:(OI)(CI)F',
+    '*S-1-5-18:(OI)(CI)F',
+    '*S-1-5-32-545:(OI)(CI)RX'
+)
+$fileGrants = @(
+    '*S-1-5-32-544:F',
+    '*S-1-5-18:F',
+    '*S-1-5-32-545:RX'
+)
+& icacls.exe $InstallDir /inheritance:r /Q | Out-Null
+if ($LASTEXITCODE -ne 0) { throw ('Failed to reset ACL inheritance on ' + $InstallDir + ' (icacls exit ' + $LASTEXITCODE + ').') }
+& icacls.exe $InstallDir /grant:r @dirGrants /Q | Out-Null
+if ($LASTEXITCODE -ne 0) { throw ('Failed to set ACL on ' + $InstallDir + ' (icacls exit ' + $LASTEXITCODE + ').') }
+& icacls.exe $logsDir /inheritance:r /grant:r @dirGrants /Q | Out-Null
+if ($LASTEXITCODE -ne 0) { throw ('Failed to set ACL on ' + $logsDir + ' (icacls exit ' + $LASTEXITCODE + ').') }
+
+# Repair pre-existing files that may have a broken/empty DACL from an interrupted upgrade:
+# an owner (Administrators) may take ownership and reset the DACL to the protected parent's.
+foreach ($existingPath in @($installedHelper, (Join-Path $InstallDir $WhitelistFileName))) {
+    if (Test-Path -LiteralPath $existingPath) {
+        & takeown.exe /F $existingPath /A 2>$null | Out-Null
+        & icacls.exe $existingPath /reset /Q 2>$null | Out-Null
+    }
+}
+Copy-Item -LiteralPath $sourceHelper -Destination $installedHelper -Force
 $whitelist = @{
     version = 1
     generated_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -160,16 +191,15 @@ $utf8NoBom = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false
 $whitelistPath = Join-Path $InstallDir $WhitelistFileName
 [System.IO.File]::WriteAllText($whitelistPath, ($whitelist | ConvertTo-Json -Depth 5), $utf8NoBom)
 
-# Lock down the install directory: disable inheritance, Administrators/SYSTEM full control,
-# Users read+execute only.  The elevated helper must never run code from a user-writable path.
-$grants = @(
-    '*S-1-5-32-544:(OI)(CI)F',
-    '*S-1-5-18:(OI)(CI)F',
-    '*S-1-5-32-545:(OI)(CI)RX'
-)
-& icacls.exe $InstallDir /inheritance:r /grant:r @grants /T /Q | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw ('Failed to set ACL on ' + $InstallDir + ' (icacls exit ' + $LASTEXITCODE + ').')
+foreach ($filePath in @($installedHelper, $whitelistPath)) {
+    & icacls.exe $filePath /inheritance:r /grant:r @fileGrants /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw ('Failed to set ACL on ' + $filePath + ' (icacls exit ' + $LASTEXITCODE + ').') }
+}
+try {
+    Get-Content -LiteralPath $installedHelper -TotalCount 1 -ErrorAction Stop | Out-Null
+    Get-Content -LiteralPath $whitelistPath -Raw -ErrorAction Stop | Out-Null
+} catch {
+    throw ('Installed helper files are not readable by the current user (ACL check failed): ' + $_.Exception.Message)
 }
 
 $taskUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name

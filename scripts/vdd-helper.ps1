@@ -27,11 +27,20 @@
 [CmdletBinding()]
 param(
     [string]$PipeName = 'wmis-vdd-device-helper',
-    [string]$AllowedDevicesPath = (Join-Path $PSScriptRoot 'allowed-devices.json'),
-    [string]$LogDir = (Join-Path $PSScriptRoot 'logs'),
+    [string]$AllowedDevicesPath = '',
+    [string]$LogDir = '',
     [int]$EnableWaitSeconds = 8,
     [int]$DisableWaitSeconds = 6
 )
+
+# Resolve defaults in the script body: Windows PowerShell 5.1 can leave $PSScriptRoot
+# empty inside param() default expressions when the script is launched with -File.
+if (-not $AllowedDevicesPath) {
+    $AllowedDevicesPath = Join-Path $PSScriptRoot 'allowed-devices.json'
+}
+if (-not $LogDir) {
+    $LogDir = Join-Path $PSScriptRoot 'logs'
+}
 
 $ErrorActionPreference = 'Stop'
 $HelperVersion = 1

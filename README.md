@@ -187,6 +187,7 @@ uv run isolcua-mcp shutdown --json             # 运行时自主退出（等价�
 - **`isolcua-mcp shutdown`**（Agent 自主退出）：复用本地预览服务的 loopback `/api/control` `stop`，与托盘「退出」等价——停止隔离桌面 worker、释放全部共享/VDD 会话、还原迁移窗口并 detach 虚拟显示器；**不终止 OpenCode 托管的 `isolcua-mcp serve` 进程**（MCP 与 PreviewServer 继续存活，可再次 `IsolationControl(action='start')`）。选项：`--json` 机器可读输出、`--no-wait` 只发送停止请求立即返回、`--timeout` 总超时秒数（默认 `WMIS_CLI_SHUTDOWN_TIMEOUT` 或 30）。退出码：`0` 成功/本来已停止（幂等），`1` 服务端拒绝或失败，`2` 控制接口不可用/无 `preview-url.txt`/token 失效/非 loopback，`3` 已接受 stop 但等待终态超时；`serve --no-preview`（无预览服务）返回 `CONTROL_UNAVAILABLE`（退出码 2）。CLI 携带 `X-IsolCUA-Source: cli` 触发 `IsolCUA:cli_shutdown` 审计记录，`/api/status` 暴露 `monitor.running/pid`。
 
 - 项目级 `opencode.json` 提供了一个 OpenCode 本地 MCP 配置示例：server key 为 `isolcua`，命令为 `uv run isolcua-mcp serve`，环境变量包含 `WMIS_PREVIEW_FPS=10`、`WMIS_PREVIEW_RESOLUTION=1080p`、`WMIS_MONITOR=on`。该文件只作用于本项目，不代表全局安装。
+- 也可部署到**用户级 OpenCode 全局配置**而服务本体仍保留在项目目录：全局 `opencode.json` 用绝对路径调用 `<repo>\.venv\Scripts\isolcua-mcp.exe serve`，并设置绝对 `cwd` 与 `WMIS_RUNTIME_DIR`（详见 [docs/deployment.md](docs/deployment.md#42-可选的用户级-opencode-全局配置)）。项目级同名条目会覆盖全局配置，因此全局条目主要在其它项目目录生效。
 - 首次启动隐藏桌面（`IsolationControl(action='start')` 或任意桌面工具自动启动）后，监控窗口自动弹出；启动完成后用户默认持有控制权。
 - 监控窗口操作：
   - AI 发起控制申请后，顶部显示申请原因、倒计时与 **允许 / 拒绝**；倒计时结束且无人拒绝、用户也未操作画面时自动允许；

@@ -4,9 +4,9 @@
 
 - 本项目是一个**独立开源、面向 GitHub 公开发布的 MCP Server**：对外名称 **IsolCUA**，发行名与命令 `isolcua-mcp`，Python 导入包名仍为 `windows_mcp_isolated`。
 - 项目**仍在构建中**（`0.1.0`，接口与行为可能变化）：
-  - **不得把本 MCP 部署到全局环境**：不写入全局 OpenCode 配置、系统级 PATH、`uv tool` 全局安装目录或系统计划任务/启动项；
-  - 仅允许使用项目级 `opencode.json` 与项目 `.venv`；临时隔离环境验证后必须清理；
-  - 不修改已安装的 `windows-mcp` 本体、现有 relay、全局 OpenCode 配置或系统设置。
+  - **服务本体保持在项目目录**：核心验收已通过，允许在本机用户级 OpenCode 全局配置（`~/.config/opencode/opencode.json`）中以绝对路径引用项目 `.venv\Scripts\isolcua-mcp.exe serve`（配合绝对 `cwd` 与 `WMIS_RUNTIME_DIR`）；**仍不写入系统级 PATH、不做 `uv tool` 全局安装、不写系统计划任务/启动项**；
+  - 项目级 `opencode.json` 保留为公开仓库的本地开发/示例配置（优先于全局同名条目）；临时隔离环境验证后必须清理；
+  - 不修改已安装的 `windows-mcp` 本体、现有 relay 或系统设置（仅允许向用户级 OpenCode 全局配置追加 `isolcua` 条目）。
 - 我们**借用** Windows-MCP（CursorTouch/Windows-MCP，MIT，参考基线 `windows-mcp 0.9.1`）的工具语义与部分实现，但**不是它的 fork、补丁或官方项目**。上游更新只作为参考来源选择性同步，由本项目自己的代码吸收。
 - 新 MCP 在导入与运行时不得依赖已安装的 `windows_mcp` 包，必须能在自己的 `.venv` 中独立运行。
 - 任何从上游移植/改编的代码，必须：记录来源版本与文件、放入本包命名空间、保留 MIT 版权声明；来源与许可证记录在 `third_party/windows-mcp/` 与根目录 `THIRD_PARTY_NOTICES.md`。
@@ -17,7 +17,7 @@
 
 - 禁止提交本机绝对路径（如 `C:\Users\<name>`、`D:\...`）、个人用户名/邮箱、私有目录与 relay 名称、访问 token、会话日志、截图或 `.runtime/` 运行产物；
 - 文档与代码示例中的路径一律使用相对路径、`~` 或通用占位符；
-- 保持对外名称一致：`IsolCUA` / `isolcua-mcp` / MCP server 名 `isolcua`；MCP 配置示例保持项目级，不引导用户全局部署；
+- 保持对外名称一致：`IsolCUA` / `isolcua-mcp` / MCP server 名 `isolcua`；MCP 配置示例默认项目级，文档可提供用户级 OpenCode 全局配置章节（示例使用 `<repo>` / `%USERPROFILE%` 等通用占位符，不得出现本机绝对路径或用户名）；
 - 保留根目录 `LICENSE`（MIT）、`THIRD_PARTY_NOTICES.md`、`third_party/windows-mcp/LICENSE.md` 与借用台账；修改借鉴范围时必须同步更新署名；
 - 提交前必须完成脱敏检查（`git grep` 不得命中本机路径/私有名称）、`uv run pytest -q` 与 `uv build` 检查；
 - 公开 Git 历史必须保持干净（当前公开起始提交为清理后的单个提交；本地备份分支不推送）。

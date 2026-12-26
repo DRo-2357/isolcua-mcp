@@ -1189,3 +1189,10 @@ controller
 - **修复**：`_ensure_monitor` 对 `state == "idle" and not has_shared_activity` 改为只调用 `_sync_vdd_display_lifecycle(False)` 立即 detach 虚拟屏，**保留监控进程/托盘窗口**；下次 VDD request 复用同一监控并重新 attach。显式 `stopped`（`IsolationControl stop`/CLI shutdown/托盘退出 stop）仍终止监控；`monitor` 进程只在 `stopped/failed` 且无 shared/VDD 工作时自动退出。
 - **测试**：`tests/unit/test_monitor.py` 新增 `test_preview_server_keeps_monitor_alive_after_vdd_revoke_in_idle_state`（idle 下 revoke 不终止监控且 detach；再次 request 复用同一监控重新 attach；显式 stop 仍终止/触发 `on_monitor_exited`）；既有 stopped/shutdown 用例保持通过。
 - **真实冒烟**（`.runtime/smoke-revoke-monitor/result.json`，不入库）：真实 VDD + 真实监控进程，`state=idle` 下 request 经倒计时 auto_countdown 批准；通过 HTTP `/api/control revoke_vdd source=user_click` 模拟监控按钮收回后 `vdd_attached=false`、`sessions=0`、`state=idle`，monitor pid 9620 仍存活且 `_vdd_monitor_running=true`。
+
+### 28. 可选用户级 OpenCode 全局部署（服务本体保留项目内，2026-12-26）
+
+- 核心验收通过后调整部署约定：服务本体与 `.venv` 仍留在项目目录，允许用户级 OpenCode 全局配置（`~/.config/opencode/opencode.json`）通过绝对路径调用 `<repo>\.venv\Scripts\isolcua-mcp.exe serve`，并固定绝对 `cwd` 与 `WMIS_RUNTIME_DIR=<repo>\.runtime`；不做 `uv tool` 全局安装、不写系统 PATH/计划任务。
+- 本机全局配置已追加 `isolcua` 条目（保留现有 argus/windows-mcp/rea 与原 `mcp.timeout`；备份 `opencode.json.bak-isolcua-*`）；项目级 `opencode.json` 保留为公开仓库开发/示例配置，同名条目优先于全局配置。
+- 文档：`AGENTS.md` 放宽全局部署限制并保留脱敏要求；`README.md` 与 `docs/deployment.md`（新增 §4.2）使用 `<repo>` / `%USERPROFILE%` 占位符说明全局配置、优先级与回滚。
+- 验证：全局 `opencode.json` JSON 校验通过，四台服务器齐全；在非项目 cwd 直接以全局 `WMIS_RUNTIME_DIR` 运行 `.venv\Scripts\isolcua-mcp.exe doctor` 确认解析到项目源码、Python 3.14.10 与项目 `.runtime`；`opencode debug config` 在项目与用户目录均加载全局条目；`opencode mcp list` 显示 `isolcua connected`（argus/rea/windows-mcp 不受影响）。

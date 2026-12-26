@@ -5,8 +5,10 @@ Virtual-Display-Driver（MttVDD）虚拟显示器、并在 **OpenCode** 中以**
 MCP Server 方式接入的完整链路，以及端到端验收清单与故障排查。
 
 > 约束速览：
-> - 只使用项目级虚拟环境（`uv sync` 生成 `.venv`）与项目级 `opencode.json`；
->   **不全局安装** `isolcua-mcp`、不写全局 OpenCode 配置、不改系统 PATH。
+> - 开发/默认使用项目级虚拟环境（`uv sync` 生成 `.venv`）与项目级 `opencode.json`；
+>   也支持可选的用户级 OpenCode 全局配置：服务本体仍在项目目录，全局配置通过绝对路径调用
+>   `<repo>\.venv\Scripts\isolcua-mcp.exe serve` 并固定 `cwd`/`WMIS_RUNTIME_DIR`（见 §4.2）。
+>   **不做 `uv tool` 全局安装、不写系统 PATH、不写系统计划任务/启动项**。
 > - MttVDD 驱动由**用户手动下载签名版并以管理员/UAC 安装**；本项目不打包驱动、
 >   不自动安装、不自动提权、不修改 Test Signing / Secure Boot。
 > - 虚拟显示器只在 IsolCUA 监控进程运行期间挂载（默认
@@ -134,7 +136,9 @@ uv run isolcua-mcp doctor --probe
 
 ---
 
-## 4. OpenCode MCP 配置（项目级，以 OpenCode 为例）
+## 4. OpenCode MCP 配置（项目级 / 可选用户级全局，以 OpenCode 为例）
+
+### 4.1 项目级配置（默认开发配置）
 
 在项目根目录的 `opencode.json` 中使用如下项目级配置（仓库自带同款，可直接复制/对照）：
 
@@ -177,7 +181,7 @@ uv run isolcua-mcp doctor --probe
 
 说明：
 
-- `command` 使用项目 `.venv` 中的 `uv run isolcua-mcp serve`，`cwd: "."` 指当前项目根目录；**不要**写入全局 OpenCode 配置或全局 `PATH`。
+- `command` 使用项目 `.venv` 中的 `uv run isolcua-mcp serve`，`cwd: "."` 指当前项目根目录；项目级同名条目优先于用户级全局配置，适合本地开发。
 - 关键变量：
   - `WMIS_MONITOR=on`：监控窗口/托盘随隔离桌面会话、共享桌面或虚拟桌面VDD 请求自动拉起；设为 `off` 时不启动监控（路线 3 虚拟桌面VDD按需挂载也不会发生，`VirtualDesktop` 会明确报 `VDD_UNAVAILABLE`）。
   - `WMIS_PREVIEW_FPS=10`、`WMIS_PREVIEW_RESOLUTION=1080p`：预览上限与分辨率框（工具栏可切 30/10/5、1080p/720p/480p）。
@@ -198,6 +202,61 @@ uv run isolcua-mcp doctor --probe
   - 运维/自主退出：`uv run isolcua-mcp shutdown --json`（等价托盘「退出」，stop 后 monitor/worker 退出、VDD detach、窗口还原、journal 清除；**不终止 `isolcua-mcp serve` 进程**；`--no-wait` 立即返回，`--timeout` 秒；退出码 0/1/2/3；`serve --no-preview` 返回 `CONTROL_UNAVAILABLE` 退出码 2）；再次调用返回 `already_stopped=true`。
   - 监控窗口“画面路线”固定三项按顺序 `隔离桌面 / 共享桌面 / 虚拟桌面VDD`（不可用置灰；用户手动选择不被 AI 活动抢走，当前路线失效按固定优先级回退）；`窗口` 下拉仅在隔离桌面/共享桌面显示并跟随 AI 当前操作窗口，`虚拟桌面VDD` 模式隐藏整个窗口 label+dropdown。
   - 若 `WMIS_VDD_MODE=prefer` 且 VDD 不可用：`VirtualDesktop` 返回 `VDD_UNAVAILABLE`（不抓主屏）；`WMIS_VDD_MODE=off` 时只使用路线 2。
+
+### 4.2 可选的用户级 OpenCode 全局配置
+
+在其它项目目录也使用 IsolCUA 时，可把 `isolcua` 条目加入**用户级**全局配置
+（Windows 通常为 `%USERPROFILE%\.config\opencode\opencode.json`，修改前先备份），同时保持
+**服务本体与 `.venv` 仍在项目目录**。与现有绝对路径本地 MCP（如 `windows-mcp.exe`、`argus.exe`）
+风格一致，不要通过 shell 拼接路径：
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "isolcua": {
+        "type": "local",
+        "command": [
+          "<repo>\\.venv\\Scripts\\isolcua-mcp.exe",
+          "serve"
+        ],
+        "cwd": "<repo>",
+        "codemode": false,
+        "environment": {
+          "PYTHONUTF8": "1",
+          "WMIS_RUNTIME_DIR": "<repo>\\.runtime",
+          "WMIS_LOG_LEVEL": "INFO",
+          "WMIS_PREVIEW_FPS": "10",
+          "WMIS_PREVIEW_MIN_FPS": "1",
+          "WMIS_PREVIEW_GRACE_MS": "400",
+          "WMIS_PREVIEW_JPEG_QUALITY": "70",
+          "WMIS_BROWSER_CDP": "auto",
+          "WMIS_PREVIEW_RESOLUTION": "1080p",
+          "WMIS_MONITOR": "on",
+          "WMIS_MONITOR_DEBUG": "0",
+          "WMIS_CONTROL_CONSENT_SECONDS": "10",
+          "WMIS_SHARED_CONSENT_SECONDS": "10",
+          "WMIS_SHARED_YIELD_IDLE_MS": "500",
+          "WMIS_VDD_MODE": "prefer",
+          "WMIS_VDD_LIFECYCLE": "monitor"
+        },
+        "timeout": {
+          "startup": 34000,
+          "catalog": 30000
+        }
+      }
+    }
+  }
+}
+```
+
+说明：
+
+- 将 `<repo>` 替换为本机项目绝对路径（保留 JSON 字符串中的 `\\` 转义）；**不要把本机绝对路径提交到公开仓库**。
+- 必须设置绝对 `cwd` 与 `WMIS_RUNTIME_DIR`（推荐沿用项目 `.runtime`，保持日志、`vdd-topology.json` 与预览状态一致）；若省略，默认 `.runtime` 会随 OpenCode 当前项目目录漂移。
+- 项目 `.venv` 为可编辑安装（`.pth` 指向 `src`），修改项目代码后重新加载/重启 MCP 即可生效，无需重新安装。
+- **优先级**：项目级 `opencode.json` 中的同名 `isolcua` 条目会覆盖全局配置；因此验收全局条目请在项目目录外测试，或临时移开项目级配置（验证后恢复）。项目级配置保留为仓库开发示例，全局条目主要服务其它目录；不要让两套配置共用同一 runtime 同时运行多个实例。
+- 升级/回滚：恢复全局 `opencode.json` 备份即可回退；服务本体与项目 `.venv` 不受影响。
 
 ---
 

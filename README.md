@@ -387,7 +387,7 @@ CONTRIBUTING.md / SECURITY.md
 
 | 文档 | 内容 |
 |---|---|
-| [docs/deployment.md](docs/deployment.md) | 完整部署指南：环境、`uv sync`、MttVDD 手动安装/验证/回滚、OpenCode 项目级 MCP 配置、端到端验收清单与故障排查 |
+| [docs/deployment.md](docs/deployment.md) | 完整部署指南：环境、`uv sync`、MttVDD 驱动安装与配置（安装器 / Driver.Only 手动路线）/验证/回滚、受限 VDD 设备 helper 提权安装与卸载、OpenCode 项目级与用户级 MCP 配置、端到端验收清单与故障排查 |
 | [docs/implementation-plan.md](docs/implementation-plan.md) | 目标与验收、架构、模块落点、协议、工具面、借用/同步、里程碑、测试验收与风险 |
 | [docs/feasibility-analysis.md](docs/feasibility-analysis.md) | 调研与可行性分析（历史依据，个人环境信息已脱敏） |
 | [AGENTS.md](AGENTS.md) | 项目硬约束与工程约定（含公开推送约束） |

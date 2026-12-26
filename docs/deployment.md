@@ -80,24 +80,81 @@ uv run isolcua-mcp serve             # 手动启动 MCP stdio server（OpenCode 
 ### 3.1 下载与安装（管理员/UAC，由用户手动完成）
 
 1. 打开上游 [Virtual-Display-Driver Releases](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases)，
-   下载最新的**已签名**发行包（版本策略：选择带签名的稳定 Release；本机 Phase 0/3 实测基线为
-   `26.12.3` 发行线，实际以 Releases 页面最新签名为准）。
-2. 运行官方安装包或签名驱动安装脚本/`VirtualDriverControl`，按向导授予管理员权限（UAC）。
-   本项目**不会**代替你安装、不会提权、不会关闭驱动签名强制。
-3. 在“设备管理器 → 显示适配器”中确认 `Virtual Display Driver`（`Root\MttVDD`）在线，且没有黄色感叹号/未签名错误。
-4. 如使用便携版 `VirtualDriverControl`：用其界面/托盘设置虚拟显示器**数量 = 1**、分辨率
-   **1920×1080**、刷新率 **60 Hz**、缩放 **100%**；不需要额外常驻服务（除非你主动保留控制面板）。
-5. 在 Windows“设置 → 系统 → 显示”中：
+   下载稳定 **Release**（实测基线为 `26.12.3` 发行线，驱动版本 `26.12.3.103`；实际以 Releases 页面最新签名为准）。
+   x64 机器常见资产：
+   - `VirtualDriverControl-2.0.1-x64.exe`：官方安装器/控制面板（带签名）；
+   - `VirtualDisplayDriver-x64.Driver.Only.zip`：仅驱动包（`MttVDD.cat`、`MttVDD.dll`、`MttVDD.inf`、`vdd_settings.xml`）；
+   - ARM64 机器选对应的 `VirtualDisplayDriver-ARM64.Driver.Only.zip`。
+2. 按下面**任选一条路线**安装。本项目**不会**代替你安装、不会自动提权、不会关闭驱动签名强制；所有安装命令都在
+   你自己的**管理员 PowerShell**中执行（UAC 由你确认）。
+
+#### 路线 A：`VirtualDriverControl` / 官方安装器（推荐新手）
+
+1. 直接运行 `VirtualDriverControl-2.0.1-x64.exe`（若提示缺少 `VCRUNTIME140.dll`，先安装 Microsoft Visual C++
+   Redistributable x64），在 **Display driver lifecycle** 中执行 **Download & install** 并按向导授予管理员权限（UAC）。
+2. 在应用界面/托盘中设置虚拟显示器**数量 = 1**、分辨率 **1920×1080**、刷新率 **60 Hz**、缩放 **100%**；不需要额外常驻服务
+   （除非你主动保留控制面板）。
+3. 在“设备管理器 → 显示适配器”确认出现 `Virtual Display Driver`；随后按下方**路线 B 第 4、5 步**配置 Windows 显示设置并验证设备身份（两条路线通用）。
+
+#### 路线 B：`Driver.Only` 手动安装（本机实测路线，无安装器入口）
+
+1. 解压 `VirtualDisplayDriver-x64.Driver.Only.zip`，把其中全部文件复制到固定目录 `C:\VirtualDisplayDriver\`。
+   注意：**zip 归档本身没有 Authenticode 签名**（`Get-AuthenticodeSignature` 对 zip 可能显示 `UnknownError` 属正常），
+   签名在包内 `MttVDD.cat` 与 `MttVDD.dll` 上，先校验再安装：
+
+   ```powershell
+   Get-AuthenticodeSignature C:\VirtualDisplayDriver\MttVDD.cat, C:\VirtualDisplayDriver\MttVDD.dll |
+     Select-Object Path, Status, @{n='Signer';e={$_.SignerCertificate.Subject}}
+   # 两项 Status 均应为 Valid（实测签名者：SignPath Foundation）
+   ```
+
+2. （可选）按需编辑 `C:\VirtualDisplayDriver\vdd_settings.xml`：`<monitors><count>1</count></monitors>` 控制虚拟屏数量，
+   `<resolutions><resolution>` 列表包含所需分辨率/刷新率（默认自带 `1920×1080@60`）；修改后需重启设备才生效。
+   不使用 `VirtualDriverControl` 时该 XML 就是驱动配置源。
+3. 以**管理员身份**打开 PowerShell，安装驱动。上游同时支持在设备管理器“添加过时硬件 → 显示适配器 → 从磁盘安装”
+   指向 `C:\VirtualDisplayDriver\MttVDD.inf`；命令行实测路线如下（`26.12.3` Driver.Only 验证）：
+
+   ```powershell
+   # 注册并安装驱动包（也可用上游社区脚本使用的 Nefcon：nefconw.exe --install-driver --inf-path ...）
+   pnputil /add-driver C:\VirtualDisplayDriver\MttVDD.inf /install
+   pnputil /scan-devices
+
+   # 确认 Display 类下只有一个 Virtual Display Driver(ROOT\DISPLAY\*)；
+   # 安装重试可能产生重复节点（如 ROOT\DISPLAY\0001），此时只保留一个：
+   pnputil /enum-devices /class Display
+   pnputil /remove-device 'ROOT\DISPLAY\0001'   # 仅当输出中确实存在该重复节点时执行
+   pnputil /restart-device 'ROOT\DISPLAY\0000'
+   ```
+
+4. 在 Windows“设置 → 系统 → 显示”中让虚拟屏进入活动拓扑（可执行 Win+P → 扩展，或命令行等价
+   `DisplaySwitch.exe /extend`）：
    - 物理屏（如 `\\.\DISPLAY1`）保持为**主显示器**；
    - 虚拟屏设为**扩展这些显示器**、**非主屏**、与物理屏**不重叠**（推荐位于物理屏右侧，如 `2560,0`）；
    - 若驱动默认与物理屏重叠，请先手动调整为扩展排列；`probe_virtual_display` 会拒绝主屏/重叠/过小的虚拟屏。
+5. 验证设备身份（普通 PowerShell 即可）：
+
+   ```powershell
+   Get-PnpDevice -Class Display -PresentOnly |
+     Where-Object { $_.InstanceId -like 'ROOT\DISPLAY\*' } |
+     Select-Object InstanceId, FriendlyName, Status, Problem
+   (Get-PnpDeviceProperty -InstanceId 'ROOT\DISPLAY\0000' -KeyName 'DEVPKEY_Device_HardwareIds').Data
+   ```
+
+   正常应只有一条 `ROOT\DISPLAY\0000`、`FriendlyName="Virtual Display Driver"`、`Status="OK"`、`Problem=0`，
+   硬件 ID 为 `Root\MttVDD`。若 `FriendlyName` 为空或状态为 Stopped，执行
+   `pnputil /restart-device 'ROOT\DISPLAY\0000'` 后再查。
 
 > 日常使用时无需手动开关虚拟显示器：`WMIS_VDD_LIFECYCLE=monitor`（默认）会在 IsolCUA 监控
 > 启动时通过 Windows 显示拓扑 API（`SetDisplayConfig`，**非管理员**）自动把 MttVDD 目标挂载为
 > 1920×1080 非主屏扩展，并在监控退出/停止/崩溃恢复时移除。若希望保留驱动常驻显示不
-> 改拓扑，可设 `WMIS_VDD_LIFECYCLE=always`。
+> 改拓扑，可设 `WMIS_VDD_LIFECYCLE=always`。安装 §3.3 的受限 helper 后，空闲时设备会被有意禁用，
+> 此时虚拟屏从设备管理器/显示设置中消失属正常（见 §3.2、§3.3）。
 
 ### 3.2 验证驱动与部署
+
+> 下面的 `vdd.available=true` 等检查针对**刚安装驱动、尚未安装 §3.3 受限 helper** 的阶段（此时设备保持启用，
+> 虚拟屏可通过 `DisplaySwitch.exe /extend` / Win+P → 扩展加入拓扑）。安装 helper 之后空闲期设备会被有意禁用，
+> `vdd.available=false` 属预期，应以 `vdd.device_gate.disabled=true` 为准。
 
 ```powershell
 uv run isolcua-mcp doctor
@@ -105,7 +162,7 @@ uv run isolcua-mcp doctor
 
 确认输出 JSON 中：
 
-- `vdd.available=true`（当前活动拓扑里存在安全虚拟显示器；若监控尚未运行且 VDD 被按需移除，可能为 `false` 属正常，见下）；
+- `vdd.available=true`（当前活动拓扑里存在安全虚拟显示器；若监控尚未运行且 VDD 被按需移除，或已安装 §3.3 helper 且当前空闲（设备被有意禁用），可能为 `false` 属正常，见下）；
 - `vdd.selected.device`（例如 `\\.\DISPLAY5`）、`vdd.selected.rect`（`1920×1080` 非主屏、不与物理屏重叠）；
 - `vdd.lifecycle_mode="monitor"`、`vdd.attach_supported=true`、`vdd.detach_supported=true`；
 - `vdd.lifecycle.attached` 反映当前活动拓扑是否挂载了 VDD；
@@ -181,6 +238,63 @@ uv run isolcua-mcp doctor --probe
 
 7. Route 3 正流程验收：`VirtualDesktop(action='request', scope='interact')` → 用户批准 → `doctor`/`IsolationStatus.vdd.device_gate` 显示 `enabled=true`、`status="OK"`，虚拟屏出现（注意：每次重新启用设备后 Windows 可能分配新的显示编号，如 `\\.\DISPLAY6`/`DISPLAY7`，IsolCUA 会自动重建 `vdd_config/target`，不要在其他脚本里写死 `DISPLAY5`）→ `Screenshot(target='vdd')` 成功 → `release` 或监控「收回虚拟桌面」→ 窗口还原、拓扑 detach、设备重新 `disabled=true`；再次 `Win+P → 扩展` 仍只单屏。重启 Windows 后重复第 5、6 步：helper 计划任务应随登录自动 `Running`，设备保持 Disabled，Route 3 仍可再次启用并 attach。
 
+**自动化 / Agent 会话中触发提权（可选）**：
+
+- 人手操作直接以管理员身份打开 PowerShell 运行上面的安装命令即可。
+- 若当前 shell 是**普通用户**（例如 OpenCode 里的 AI Agent 自己调用 `shell`），可以让脚本通过 UAC 提权，但**必须由用户在 UAC 弹窗中点“是”**，
+  Agent 不能也不应自行批准或绕过 UAC。做法：在**不提交**的本地目录（如 `.runtime\`）放一个包装脚本，由 `Start-Process -Verb RunAs` 启动它；
+  不要直接把 `-Verb RunAs` 与 `-RedirectStandardOutput`/`-RedirectStandardError` 组合使用（参数集冲突，会报
+  `Parameter set cannot be resolved using the specified named parameter`），改由包装脚本把输出和退出码写入临时文件。
+- 包装脚本示例（`<repo>\.runtime\elevated-run.ps1`，仅本地会话临时使用，`.runtime/` 已被 `.gitignore` 忽略）：
+
+  ```powershell
+  param(
+      [Parameter(Mandatory = $true)][string]$Script,
+      [Parameter(Mandatory = $true)][string]$OutFile,
+      [Parameter(Mandatory = $true)][string]$ExitFile,
+      [string]$Arguments = ''
+  )
+  $ErrorActionPreference = 'Continue'
+  try {
+      if ($Arguments) {
+          $argList = $Arguments.Split(' ')
+          & $Script @argList *> $OutFile
+      } else {
+          & $Script *> $OutFile
+      }
+      $code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+  } catch {
+      $_ | Out-String | Add-Content -LiteralPath $OutFile -Encoding UTF8
+      $code = 1
+  }
+  Set-Content -LiteralPath $ExitFile -Value $code -Encoding ASCII
+  exit $code
+  ```
+
+- 普通 PowerShell 中调用（在项目根目录执行；UAC 弹窗需用户确认）：
+
+  ```powershell
+  $repo = (Resolve-Path '.').Path
+  $wrapper = Join-Path $repo '.runtime\elevated-run.ps1'
+  $script = Join-Path $repo 'scripts\install-vdd-device-helper.ps1'
+  $out = Join-Path $env:TEMP 'isolcua-vdd-install-out.txt'
+  $exitFile = Join-Path $env:TEMP 'isolcua-vdd-install-exit.txt'
+  Remove-Item -LiteralPath $out, $exitFile -Force -ErrorAction SilentlyContinue
+  $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$wrapper`" -Script `"$script`" -OutFile `"$out`" -ExitFile `"$exitFile`""
+  try {
+      $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -Verb RunAs -PassThru -Wait -ErrorAction Stop
+      "process_exit=$($p.ExitCode)"
+  } catch {
+      "ELEVATION_FAILED: $($_.Exception.Message)"   # 用户在 UAC 点“否”/取消时走到这里
+  }
+  if (Test-Path $exitFile) { "script_exit=" + (Get-Content -LiteralPath $exitFile -Raw).Trim() }
+  if (Test-Path $out) { Get-Content -LiteralPath $out -Raw -Encoding UTF8 }
+  ```
+
+- 成功标准与手动安装相同：`process_exit=0`、`script_exit=0`、输出 JSON 中 `task_state="Running"`、`ping.ok=true`、
+  `device_status.ok=true` 且 `identity_ok=true`。`.runtime/` 与 `%TEMP%` 下的包装/输出文件属于本地会话产物，不要提交到公开仓库。
+  卸载脚本同样可通过该包装方式提权执行（需要参数时用 `-Arguments '-KeepDisabled'`）。
+
 **helper 权限与协议**：
 - 命名管道 DACL 仅当前用户 SID（ReadWrite）+ `SYSTEM`/`Administrators`（FullControl），无 Everyone/Anonymous 授权；服务端用 `GetNamedPipeClientProcessId` + 进程令牌 SID 校验客户端必须是同一当前用户的本机进程，拒绝远程/未知客户端；
 - 单行 JSON 协议 `{"version":1,"cmd":"ping|status|enable|disable"}`；无任意 PowerShell/路径/参数；每次 enable/disable 先校验白名单 InstanceId、`ROOT\DISPLAY\` 前缀、Display 类 GUID、`Virtual Display Driver` 设备描述与 `Root\MttVDD` 硬件 ID，再走 CfgMgr32 原生 `CM_Enable_DevNode`/`CM_Disable_DevNode` 并轮询回读 `CM_Get_DevNode_Status`；CfgMgr32 查询极快（毫秒级），不依赖缓慢的 `Get-PnpDevice` 轮询；
@@ -220,7 +334,16 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall-vdd-device-helper.ps1
 1. 先把 `WMIS_VDD_MODE=off`（或项目级 `opencode.json` 中设置 `"WMIS_VDD_MODE": "off"`），
    只用路线 2 `ShareWindow`，确认 MCP 功能正常；
 2. 如安装了设备 helper，先运行 `scripts\uninstall-vdd-device-helper.ps1`（默认恢复设备 Enabled 并删除计划任务/目录）；
-3. 通过 `VirtualDriverControl` / Windows“设置 → 应用”/设备管理器卸载 Virtual Display Driver；
+3. 卸载 Virtual Display Driver：
+   - `VirtualDriverControl` / 官方安装器安装的：用其卸载入口，或 Windows“设置 → 应用”/设备管理器卸载；
+   - `Driver.Only` 手动安装的（无安装器卸载项）：在**管理员 PowerShell** 中查询发布名并删除驱动包，再视需要删除
+     `C:\VirtualDisplayDriver` 目录（`oemNN.inf` 以 `pnputil /enum-drivers` 输出为准，不要照抄示例编号）：
+
+     ```powershell
+     pnputil /enum-drivers | Select-String -Pattern 'mttvdd' -Context 3,3
+     pnputil /delete-driver oemNN.inf /uninstall /force
+     Remove-Item -LiteralPath C:\VirtualDisplayDriver -Recurse -Force -ErrorAction SilentlyContinue
+     ```
 4. 删除 `.runtime/vdd-topology.json`（可选，监控下次启动会按新拓扑重建）；
 5. 本项目不会写系统显示策略；若 Windows 显示排列残留虚拟屏位置，在“设置 → 显示”里重新排列物理屏即可。
 
@@ -357,6 +480,7 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall-vdd-device-helper.ps1
 
 - [ ] `uv run pytest -q` 全绿（无 VDD/Edge 的环境对应集成测试会跳过）。
 - [ ] `uv build` 成功生成 sdist/wheel。
+- [ ] 驱动安装与身份（`Driver.Only` 路线）：`Get-AuthenticodeSignature C:\VirtualDisplayDriver\MttVDD.cat, C:\VirtualDisplayDriver\MttVDD.dll` 两项均 `Valid`；`Get-PnpDevice -Class Display -PresentOnly` 中 `ROOT\DISPLAY\*` 只有一条 `Virtual Display Driver`、`Status="OK"`、`Problem=0`、`HardwareID` 含 `Root\MttVDD`；如已安装 §3.3 helper，空闲时设备为 Disabled/Problem 22 属预期。
 - [ ] `uv run isolcua-mcp doctor --probe` 输出正常（`vdd.available`/`vdd.lifecycle_mode="monitor"`/`vdd.device_gate`/`wgc.available=true`；可选 `--vdd-attach-probe` 验证可恢复挂载/移除且探测后设备启用状态恢复原状）。
 - [ ] VDD 设备门控（已安装受限 helper）：`uninstall-vdd-device-helper.ps1 -Status` 显示 `task_registered=true`、`ping.ok=true`、`device_status.ok=true`；空闲且无 VDD 会话时 `Get-PnpDevice -InstanceId 'ROOT\DISPLAY\0000'` 为 Disabled/`Problem=CM_PROB_DISABLED`，`Win+P → 扩展/复制` 后显示设置与 `Win32_DesktopMonitor`/`DisplayInventory` 仍只有 1 块物理屏、鼠标不能滑出主屏右缘；`IsolationStatus.vdd.device_gate.gate_mode="helper"` 且 `disabled=true`。Route 3 请求→批准→设备启用并出现 1920×1080 虚拟屏→释放→窗口还原、拓扑 detach、设备重新禁用→再次 `Win+P → 扩展` 仍只有 1 块屏；异常路径（强杀 `isolcua-mcp` 后重启 reconcile、杀监控进程、`shutdown`）后同样设备禁用；禁用态重启 Windows 不出现第二块屏，Route 3 仍可再次启用；`WMIS_VDD_DEVICE_GATE=topology` 或 helper 停止时 `auto` 退化可观测（`topology-fallback` + hint）；`restore_failed` 时 VDD 保持挂载/设备启用不 detach/不禁用。
 - [ ] 窗口交接增强：同 PID 两窗迁入 → 监控工具栏「返还窗口」下拉选择并点「返还所选窗口」或 AI `VirtualDesktop(action='detach_window', window_id=...)` → 仅该窗口回物理桌面、会话保持 active、同 PID 另一窗继续留在 VDD、返还的窗口不被自动重新采纳/不触发 `WINDOW_YIELDED` 且 `returned_windows` 记录；`attach_window` 显式重新迁入后标记清除；AI `launch` 的窗口或本就在 VDD 的窗口单窗返还报 `UNSUPPORTED_INTERACTION`；`request(window_ids=[...])` 一次批准迁入多窗（逐窗失败不阻断其他窗口）、`attach_window(window_ids=[...])` 与 `detach_window(window_ids=[...])` 批量返回逐窗结果；旧单 `window_id` 返回格式保持兼容。
@@ -385,8 +509,9 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall-vdd-device-helper.ps1
 
 | 现象 | 排查与处理 |
 |---|---|
-| `vdd.available=false` / `reason=no_virtual_display` | 驱动未安装/未签名/设备管理器报错；或 VDD 当前被按需移除（监控未运行属正常）。确认 `vdd.supported`/`detach_supported`；必要时先按 3.1 在 Windows 显示设置中手动配置扩展屏，再运行 `doctor --vdd-attach-probe`。 |
-| 虚拟显示器数量为 0 / 列表里看不到 | 在 `VirtualDriverControl` 中把显示器数量设为 1，确认驱动在线；检查 Windows 显示设置是否处于“扩展这些显示器”。 |
+| `vdd.available=false` / `reason=no_virtual_display` | 若已安装 §3.3 helper 且 `vdd.device_gate.disabled=true`、无活动 VDD 会话，这是空闲禁用设备的正常状态（Route 3 请求会自动启用设备并 attach）。否则检查驱动是否未安装/未签名/设备管理器报错、或 VDD 被按需移除（监控未运行属正常）。确认 `vdd.supported`/`detach_supported`；必要时按 §3.1 重新安装驱动，再运行 `doctor --vdd-attach-probe`。 |
+| 虚拟显示器数量为 0 / 列表里看不到 | 已安装 §3.3 helper 且处于空闲态（设备 `Disabled`/`Problem=22`）时属正常，发起 Route 3 请求后设备会被启用并出现 1920×1080 虚拟屏。驱动处于启用态仍看不到时：`VirtualDriverControl` 路线检查数量=1；`Driver.Only` 路线检查 `C:\VirtualDisplayDriver\vdd_settings.xml` 中 `<count>1</count>` 与分辨率列表并重启设备；并确认 Windows 显示设置已“扩展这些显示器”。 |
+| `Driver.Only` 安装后设备异常（`FriendlyName` 为空 / `Stopped` / 出现多个 `ROOT\DISPLAY\*`） | 在管理员 PowerShell 运行 `pnputil /enum-devices /class Display`：只保留一个 `Virtual Display Driver` 节点；重复节点（安装重试产生的如 `ROOT\DISPLAY\0001`）用 `pnputil /remove-device '<InstanceId>'` 删除，再执行 `pnputil /restart-device 'ROOT\DISPLAY\0000'` 与 `DisplaySwitch.exe /extend`（详见 §3.1 路线 B）。若 FriendlyName 一直为空，确认设备硬件 ID 为 `Root\MttVDD` 且 `MttVDD.cat`/`MttVDD.dll` 签名有效。 |
 | `overlaps_other_display` / `is_primary` / `too_small` | 虚拟屏必须非主屏、与物理屏不重叠、分辨率 ≥ 640×480（推荐 1920×1080）。在 Windows 显示设置里拖动虚拟屏到物理屏右侧（如 `2560,0`）并把物理屏设为主屏。 |
 | `VDD_UNAVAILABLE` 提示 WGC 不可用 | 重新执行 `uv sync` 安装 `windows-capture`；确认 Python 3.14 项目 `.venv` 完整；仍失败时可用 `WMIS_VDD_MODE=off` 走路线 2。 |
 | `VDD_UNAVAILABLE` 提示 attach 失败 | 查看 `.runtime/vdd-topology.json` 的 `last_error`、`details.device_gate` 与 `.runtime/logs/controller.log`；确认没有其他程序改动显示拓扑；确认当前是交互式桌面会话且非远程无头会话；不要用管理员强改系统显示策略。 |
@@ -396,7 +521,7 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall-vdd-device-helper.ps1
 | 点击“允许使用虚拟桌面/允许共享”看起来没反应 | 监控 UI 点击后会立即禁用按钮并显示“正在共享…”/“正在准备共享…”；`/api/control` 记录 `received/finished/latency_ms`，审批记录 `source=user_click` 或 `auto_countdown`。若失败，工具栏红色错误条会保留错误信息（例如 WGC 建链失败），可按错误提示修复后让 AI 重新发起申请。 |
 | 端口/令牌错误 | 预览服务只绑定 `127.0.0.1`；`preview-url.txt` 位于 `.runtime/`，含临时 token；不要将端口暴露到公网。若端口被占用可设置 `WMIS_PREVIEW_PORT`（或让默认随机端口分配）。 |
 | 驱动未签名/测试签名/安全启动 | 本项目和 `doctor` 不会修改 Test Signing/Secure Boot 或驱动签名策略；请安装官方签名版本或改用路线 2。 |
-| 权限/杀软/防火墙 | 不需要管理员权限（除手动安装驱动外）；不需要入站防火墙规则（仅 loopback）。杀软拦截 `pythonw.exe`/子进程时请放行项目 `.venv` 与 `.runtime/`。 |
+| 权限/杀软/防火墙 | 日常运行不需要管理员权限；只有手动安装驱动（§3.1）与一次性安装/卸载受限 VDD 设备 helper（§3.3）需要管理员/UAC，且均由用户确认。不需要入站防火墙规则（仅 loopback）。杀软拦截 `pythonw.exe`/子进程时请放行项目 `.venv` 与 `.runtime/`。 |
 | Windows 显示拓扑被用户/其他程序改动 | 控制器只管理 VDD target，不覆盖物理屏设置；若拓扑变化导致无法安全恢复/attach 校验失败会回滚并保留 `last_error`，请先恢复显示设置后重试。 |
 | `VDD_RESTORE_FAILED` / 会话 `state="restore_failed"` | 收回/释放时某个迁移窗口无法验证回到原显示器/原 rect（应用自身改尺寸、窗口已销毁、进程不响应等）。会话与 `.runtime/vdd-journal.json` 会保留，且**虚拟显示器与 VDD 设备保持挂载/启用不 detach/不禁用**；查看 `VirtualDesktop(action='status')` 的 `sessions[].state_reason` 与 `restores[].failed_windows`，关闭阻塞的弹窗/恢复应用响应后再次 `release`/`revoke` 重试；journal 仍有未还原失败条目时下次启动 `reconcile_startup` 不会静默 detach/禁用设备并暴露 `journal_restore_failed`/`last_error`，重试成功后自动清理。 |
 | `VirtualDesktop(action='detach_window')` 报 `UNSUPPORTED_INTERACTION` | 单窗/批量返还只接受 `moved_windows` 中由 `attach_window`/`request` 从物理桌面迁入的窗口；AI `launch` 的窗口请在 `status.launched_windows` 查看并用 `close_window` 关闭，本就在 VDD 的窗口用 `close_window` 或整收回。同 PID 其余窗口仍在 VDD 时，已返还窗口会记入 `returned_windows` 不再被自动拉回；需要再次接管时调用 `attach_window` 显式迁入即可。 |

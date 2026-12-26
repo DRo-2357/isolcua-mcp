@@ -963,3 +963,250 @@ def test_virtual_desktop_launch_restore_failed_session_and_close_window_cleanup(
     with pytest.raises(WMISError) as excinfo:
         manager.launch(executable="C:\\Tools\\notepad.exe")
     assert excinfo.value.code == WINDOW_NOT_SHARED
+
+
+def _setup_two_same_pid(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    """Two migrated windows from the same PID (555 + 556, both pid 4242)."""
+    manager, moved, restored_calls, display = _setup_manager(tmp_path, monkeypatch)
+    positions = {555: "physical", 556: "physical"}
+    vdd_rect = _Rect(1920, 0, 3840, 1080)
+    phys_rect = _Rect(100, 100, 400, 300)
+    move_calls: list[int] = []
+    restored_hwnds: list[int] = []
+
+    def fake_save(hwnd: int) -> dict:
+        return {
+            "hwnd": int(hwnd),
+            "pid": 4242,
+            "monitor_device": "\\\\.\\DISPLAY1",
+            "placement": {"showCmd": 1},
+            "rect": phys_rect.to_dict(),
+        }
+
+    def fake_move(hwnd, disp, **kw):
+        move_calls.append(int(hwnd))
+        positions[int(hwnd)] = "vdd"
+        return {"ok": True, "saved": fake_save(hwnd), "target_placement": {}, "result_rect": vdd_rect.to_dict()}
+
+    def fake_restore(hwnd, saved, **kw):
+        restored_hwnds.append(int(hwnd))
+        positions[int(hwnd)] = "physical"
+        restored_calls["count"] += 1
+        return {"restored": True, "reason": "", "result_rect": saved.get("rect", {})}
+
+    monkeypatch.setattr(vdm, "save_window_state", fake_save)
+    monkeypatch.setattr(vdm, "move_window_to_display", fake_move)
+    monkeypatch.setattr(vdm, "restore_window", fake_restore)
+    monkeypatch.setattr(vdm.api, "enum_windows", lambda: [555, 556])
+    monkeypatch.setattr(vdm.api, "get_window_pid", lambda hwnd: 4242)
+    monkeypatch.setattr(vdm.api, "get_window_rect", lambda hwnd: vdd_rect if positions.get(int(hwnd)) == "vdd" else phys_rect)
+    monkeypatch.setattr(vdm.api, "get_window_text", lambda hwnd: {555: "First Window", 556: "Second Window"}.get(int(hwnd), ""))
+    monkeypatch.setattr(vdm.api, "is_window", lambda hwnd: True)
+    monkeypatch.setattr(vdm.api, "is_window_visible", lambda hwnd: True)
+    monkeypatch.setattr(vdm.api, "is_window_cloaked", lambda hwnd: False)
+    monkeypatch.setattr(vdm.api, "is_iconic", lambda hwnd: False)
+    manager._candidates = {
+        "win-22b": _cand(555, 4242, "First Window"),
+        "win-22c": _cand(556, 4242, "Second Window"),
+    }
+    return manager, positions, move_calls, restored_hwnds, restored_calls
+
+
+def test_detach_window_same_pid_multi_window_not_readopted_or_yielded(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, positions, move_calls, restored_hwnds, restored_calls = _setup_two_same_pid(tmp_path, monkeypatch)
+    requested = manager.request_virtual_desktop(scope="interact")
+    approved = _approve_and_wait(manager, requested["request"]["id"])
+    sid = approved["session"]["session_id"]
+    assert manager.attach_window("win-22b")["status"] == "approved"
+    assert manager.attach_window("win-22c")["status"] == "approved"
+    session = manager._get_session(sid)
+    assert session.allowed_pids == {4242}
+    assert sorted(item["hwnd"] for item in session.moved_windows) == [555, 556]
+    assert sorted(move_calls) == [555, 556]
+
+    detached = manager.detach_window("win-22b")
+    assert detached["status"] == "detached" and detached["hwnd"] == 555
+    assert detached["source"] == "ai"
+    assert positions[555] == "physical" and positions[556] == "vdd"
+    assert 555 in session.user_returned_hwnds
+    assert detached["session"]["returned_windows"] == [555]
+    assert "win-22b" in detached["session"]["returned_window_ids"]
+    assert [item["hwnd"] for item in detached["session"]["moved_windows"]] == [556]
+    assert 555 not in session.allowed_windows and 555 not in session.root_windows
+    assert session.allowed_pids == {4242}  # same PID still has window 556 on the VDD
+    assert len(session.moved_windows) == 1
+
+    # Evaluation / preview-style re-evaluation must not auto-adopt the returned window or yield.
+    moves_before = len(move_calls)
+    reasons = manager._evaluate(session)
+    assert reasons == [] and session.state == "active"
+    assert positions[555] == "physical"
+    assert len(move_calls) == moves_before
+    assert 555 not in session.allowed_windows
+
+    # Explicit re-attach clears the returned marker and moves the window again.
+    reattached = manager.attach_window("win-22b")
+    assert reattached["status"] == "approved" and positions[555] == "vdd"
+    assert 555 not in session.user_returned_hwnds
+    assert manager._evaluate(session) == []
+    assert any(item["hwnd"] == 555 and item.get("title") == "First Window" for item in session.public()["moved_windows"])
+
+    released = manager.release_session(sid)
+    assert released["restored"] is True
+    assert sorted(restored_hwnds) == [555, 555, 556]
+    assert restored_calls["count"] == 3
+    assert not (tmp_path / "vdd-journal.json").exists()
+
+
+def test_detach_window_rejects_launched_and_native_vdd_windows(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from windows_mcp_isolated.controller import vdd_launcher
+    from windows_mcp_isolated.errors import UNSUPPORTED_INTERACTION, WMISError
+
+    manager, moved, restored_calls, _ = _setup_manager(tmp_path, monkeypatch)
+    requested = manager.request_virtual_desktop(scope="interact")
+    approved = _approve_and_wait(manager, requested["request"]["id"])
+    session = manager._get_session(approved["session"]["session_id"])
+    monkeypatch.setattr(
+        vdd_launcher,
+        "resolve_launch_target",
+        lambda **kw: vdd_launcher.LaunchTarget(executable=__import__("pathlib").Path("C:/Tools/notepad.exe"), argv=[], cwd=None),
+    )
+    monkeypatch.setattr(vdd_launcher, "launch_on_virtual_desktop", lambda target, display, *, wait_timeout=10.0: _fake_launch_result())
+    manager.launch(executable="C:\\Tools\\notepad.exe")
+    assert any(int(item["hwnd"]) == 7000 for item in session.launched_windows)
+    with pytest.raises(WMISError) as exc_launched:
+        manager.detach_window("win-1b58")
+    assert exc_launched.value.code == UNSUPPORTED_INTERACTION
+    assert "close_window" in (exc_launched.value.hint or "")
+    assert (exc_launched.value.details or {}).get("reason") == "launched_window"
+    assert 7000 in session.allowed_windows
+    assert any(int(item["hwnd"]) == 7000 for item in session.launched_windows)
+
+    # A window that already lives on the VDD (not migrated from the physical desktop) is also rejected.
+    native_rect = _Rect(2000, 100, 2300, 300)
+    monkeypatch.setattr(vdm.api, "enum_windows", lambda: [8000])
+    monkeypatch.setattr(vdm.api, "get_window_pid", lambda hwnd: 9999)
+    monkeypatch.setattr(vdm.api, "get_class_name", lambda hwnd: "Notepad")
+    monkeypatch.setattr(vdm.api, "get_window_text", lambda hwnd: "Native On VDD")
+    monkeypatch.setattr(vdm.api, "get_window_rect", lambda hwnd: native_rect)
+    allowed = manager._allowed_display_windows(session)
+    assert any(int(item["hwnd"]) == 8000 for item in allowed)
+    with pytest.raises(WMISError) as exc_native:
+        manager.detach_window("win-1f40")
+    assert exc_native.value.code == UNSUPPORTED_INTERACTION
+    assert (exc_native.value.details or {}).get("reason") == "not_migrated"
+    assert 8000 in session.allowed_windows
+    assert restored_calls["count"] == 0
+
+
+def test_request_attach_detach_window_ids_batch(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from windows_mcp_isolated.errors import WINDOW_NOT_FOUND, WMISError
+
+    manager, moved, restored_calls, _ = _setup_manager(tmp_path, monkeypatch)
+    requested = manager.request_virtual_desktop(scope="interact", window_ids=["win-22b", "win-22c"])
+    req = requested["request"]
+    assert req["window_count"] == 2 and req["will_move_window"] is True
+    assert [item["window_id"] for item in req["windows"]] == ["win-22b", "win-22c"]
+    assert [item["hwnd"] for item in req["windows"]] == [555, 556]
+    assert req["window_id"] == "win-22b" and req["title"] == "Shared Test"
+    assert "_batch" not in req
+    approved = _approve_and_wait(manager, req["id"])
+    session = approved["session"]
+    assert sorted(item["hwnd"] for item in session["moved_windows"]) == [555, 556]
+    assert approved["approval"]["state"] == "approved"
+    assert manager.release_session(session["session_id"])["restored"] is True
+    assert not (tmp_path / "vdd-journal.json").exists()
+
+    # Empty approved desktop; batch attach accepts a JSON-encoded list too.
+    empty_req = manager.request_virtual_desktop(scope="interact")
+    _approve_and_wait(manager, empty_req["request"]["id"])
+    attached = manager.attach_window(window_ids=json.dumps(["win-22b", "win-22c"]))
+    assert attached["status"] == "approved" and attached["ok"] is True
+    assert attached["attached_count"] == 2 and attached["failed_count"] == 0
+    assert [item["window_id"] for item in attached["windows"]] == ["win-22b", "win-22c"]
+    assert [item["hwnd"] for item in attached["windows"]] == [555, 556]
+    assert all(item["ok"] and item["status"] == "approved" for item in attached["windows"])
+    again = manager.attach_window(window_ids=["win-22b", "win-22c"])
+    assert again["status"] == "already_allowed" and again["already_allowed_count"] == 2
+    assert all(item["ok"] and item["status"] == "already_allowed" for item in again["windows"])
+
+    # Batch detach: valid windows are returned even when another id fails.
+    detached = manager.detach_window(window_ids=["win-22b", "win-999", "win-22c"], source="user_click")
+    assert detached["status"] == "partial" and detached["ok"] is False
+    assert detached["detached_count"] == 2 and detached["failed_count"] == 1
+    by_id = {item["window_id"]: item for item in detached["windows"]}
+    assert by_id["win-22b"]["ok"] is True and by_id["win-22b"]["status"] == "detached"
+    assert by_id["win-22c"]["ok"] is True and by_id["win-22c"]["status"] == "detached"
+    assert by_id["win-999"]["ok"] is False and by_id["win-999"]["code"] == WINDOW_NOT_FOUND
+    assert detached["source"] == "user_click"
+    assert detached["session"]["moved_windows"] == []
+    assert detached["session"]["returned_windows"] == [555, 556]
+    assert restored_calls["count"] == 4  # 2 from the first release + 2 from this batch detach
+    assert not (tmp_path / "vdd-journal.json").exists()
+
+    # Input validation: window_id + window_ids together and empty window_ids are rejected.
+    with pytest.raises(ValueError):
+        manager.attach_window("win-22b", window_ids=["win-22c"])
+    with pytest.raises(ValueError):
+        manager.detach_window("win-22b", window_ids=["win-22c"])
+    with pytest.raises(ValueError):
+        manager.detach_window(window_ids=[])
+    with pytest.raises(ValueError):
+        manager.request_virtual_desktop(scope="interact", window_id="win-22b", window_ids=["win-22c"])
+
+    # All candidates are validated before any pending state is created.
+    manager.release_all()  # drop the still-active empty VDD session first
+    with pytest.raises(WMISError) as exc_missing:
+        manager.request_virtual_desktop(scope="interact", window_ids=["win-22b", "win-999"])
+    assert exc_missing.value.code == WINDOW_NOT_FOUND
+    assert manager._pending is None
+    status = manager.status_snapshot()
+    assert status["pending_request"] is None
+
+
+def test_request_window_ids_partial_migration_failure_keeps_attached_windows(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, moved, restored_calls, _ = _setup_manager(tmp_path, monkeypatch)
+    original_move = vdm.move_window_to_display
+
+    def flaky_move(hwnd, disp, **kw):
+        if int(hwnd) == 556:
+            raise vdm.WindowMoveError("move failed", reason="move_timeout", result={})
+        return original_move(hwnd, disp, **kw)
+
+    monkeypatch.setattr(vdm, "move_window_to_display", flaky_move)
+    requested = manager.request_virtual_desktop(scope="interact", window_ids=["win-22b", "win-22c"])
+    approved = _approve_and_wait(manager, requested["request"]["id"])
+    session = approved["session"]
+    assert approved["approval"]["state"] == "approved"
+    assert [item["hwnd"] for item in session["moved_windows"]] == [555]
+    live = manager._get_session(session["session_id"])
+    assert 555 in live.allowed_windows and 556 not in live.allowed_windows
+    assert not any(int(item.get("hwnd", 0)) == 556 for item in live.moved_windows)
+    assert restored_calls["count"] == 0
+    assert manager.release_session(session["session_id"])["restored"] is True
+    assert restored_calls["count"] == 1
+    assert not (tmp_path / "vdd-journal.json").exists()
+
+
+def test_attach_window_batch_reports_individual_failures(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, moved, restored_calls, _ = _setup_manager(tmp_path, monkeypatch)
+    requested = manager.request_virtual_desktop(scope="interact")
+    _approve_and_wait(manager, requested["request"]["id"])
+    original_move = vdm.move_window_to_display
+
+    def flaky_move(hwnd, disp, **kw):
+        if int(hwnd) == 556:
+            raise vdm.WindowMoveError("move failed", reason="move_timeout", result={})
+        return original_move(hwnd, disp, **kw)
+
+    monkeypatch.setattr(vdm, "move_window_to_display", flaky_move)
+    result = manager.attach_window(window_ids=["win-22b", "win-22c"])
+    assert result["status"] == "partial" and result["ok"] is False
+    assert result["attached_count"] == 1 and result["failed_count"] == 1
+    by_id = {item["window_id"]: item for item in result["windows"]}
+    assert by_id["win-22b"]["ok"] is True and by_id["win-22b"]["status"] == "approved"
+    assert by_id["win-22c"]["ok"] is False and by_id["win-22c"]["status"] == "failed"
+    assert "move failed" in by_id["win-22c"]["error"]
+    session = manager._get_session("vdd1")
+    assert 555 in session.allowed_windows and 556 not in session.allowed_windows
+    assert [item["hwnd"] for item in session.moved_windows] == [555]

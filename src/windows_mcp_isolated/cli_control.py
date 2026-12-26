@@ -397,6 +397,38 @@ def _session_count(value: Any) -> int:
     return 0
 
 
+def _vdd_device_gate(status: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract the VDD PnP device-gate summary from a status payload."""
+    data = _as_dict(status)
+    candidates: list[Any] = []
+    vdd = _as_dict(data.get("vdd"))
+    candidates.append(vdd.get("device_gate"))
+    virtual_desktop = _as_dict(data.get("virtual_desktop"))
+    if virtual_desktop:
+        candidates.append(_as_dict(virtual_desktop.get("vdd")).get("device_gate"))
+        candidates.append(_as_dict(virtual_desktop.get("lifecycle")).get("device_gate"))
+    gate: dict[str, Any] = {}
+    for candidate in candidates:
+        if isinstance(candidate, dict) and candidate:
+            gate = candidate
+            break
+    if not gate:
+        return None
+    disabled = gate.get("disabled")
+    enabled = gate.get("enabled")
+    return {
+        "configured_mode": str(gate.get("configured_mode") or gate.get("gate_mode") or ""),
+        "gate_mode": str(gate.get("gate_mode") or gate.get("configured_mode") or ""),
+        "operational": bool(gate.get("operational")),
+        "fallback": bool(gate.get("fallback")),
+        "helper_online": bool(gate.get("helper_online")),
+        "disabled": disabled if isinstance(disabled, bool) else None,
+        "enabled": enabled if isinstance(enabled, bool) else None,
+        "status": str(gate.get("status") or ""),
+        "last_error": str(gate.get("last_error") or ""),
+    }
+
+
 def status_summary(status: dict[str, Any] | None) -> dict[str, Any]:
     """Compact, token-free status summary used by JSON output and error details."""
     data = _as_dict(status)
@@ -417,6 +449,7 @@ def status_summary(status: dict[str, Any] | None) -> dict[str, Any]:
         "pending_requests": pending,
         "vdd_attached": bool(attached) if attached is not None else False,
         "monitor_running": monitor_running,
+        "vdd_device": _vdd_device_gate(data),
     }
 
 
@@ -443,11 +476,20 @@ def is_terminal_status(status: dict[str, Any] | None, *, require_stopped: bool =
         return False
     if str(vdd_approval.get("state") or "") == "approving":
         return False
-    # In "monitor" lifecycle mode the virtual display must be detached before the
-    # runtime counts as stopped; non-monitor modes (e.g. "always") skip this check.
+    # In "monitor" lifecycle mode the virtual display must be detached and, when the
+    # VDD PnP device gate is active through the helper, the device must be disabled too.
+    # topology / off / topology-fallback modes have no device to wait for.
     if _vdd_lifecycle_mode(data) == "monitor":
         attached = _vdd_attached(data)
         if attached is not None and attached is not False:
+            return False
+        device = _vdd_device_gate(data)
+        if (
+            isinstance(device, dict)
+            and device.get("gate_mode") == "helper"
+            and device.get("helper_online")
+            and device.get("disabled") is False
+        ):
             return False
     monitor = _as_dict(data.get("monitor"))
     if "running" in monitor and bool(monitor.get("running")):

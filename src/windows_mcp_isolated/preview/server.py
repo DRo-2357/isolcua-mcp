@@ -163,7 +163,9 @@ class PreviewServer:
         # Crash recovery + on-demand VDD lifecycle: no monitor runs yet at server start,
         # so any leftover virtual display from a previous crash is detached first.
         try:
-            self.session.display_lifecycle.reconcile_startup()
+            reconcile_result = self.session.display_lifecycle.reconcile_startup()
+            if isinstance(reconcile_result, dict) and reconcile_result.get("ok") is False:
+                logger.warning("VDD startup reconcile incomplete: %s", reconcile_result.get("error") or reconcile_result)
         except Exception as exc:  # noqa: BLE001
             logger.warning("VDD startup reconcile failed: %s", exc)
         try:
@@ -349,20 +351,21 @@ class PreviewServer:
                 lambda: self.session.virtual_desktop.request_virtual_desktop(
                     scope=str(payload.get("scope") or "observe"),
                     reason=str(payload.get("reason") or ""),
-                    window_id=(str(payload.get("window_id")) if payload.get("window_id") else None),
+                    **self._window_selection_kwargs(payload),
                 )
             ),
             "attach_vdd_window": _share_action(
                 lambda: self.session.virtual_desktop.attach_window(
-                    str(payload.get("window_id") or ""),
                     scope=str(payload.get("scope") or "observe"),
                     reason=str(payload.get("reason") or ""),
+                    **self._window_selection_kwargs(payload),
                 )
             ),
             "detach_vdd_window": _share_action(
                 lambda: self.session.virtual_desktop.detach_window(
-                    str(payload.get("window_id") or ""),
                     session_id=(str(payload.get("session_id")) if payload.get("session_id") else None),
+                    source=approval_source,
+                    **self._window_selection_kwargs(payload),
                 )
             ),
             # Request only (does not approve): lets local automation ask the user for a share;
@@ -418,6 +421,16 @@ class PreviewServer:
             if details:
                 error_response["details"] = details
             return JSONResponse(error_response, status_code=409)
+
+    @staticmethod
+    def _window_selection_kwargs(payload: dict[str, Any]) -> dict[str, Any]:
+        """Pass through legacy window_id and/or batch window_ids to VirtualDesktopManager."""
+        kwargs: dict[str, Any] = {}
+        if payload.get("window_id"):
+            kwargs["window_id"] = str(payload.get("window_id"))
+        if payload.get("window_ids") is not None:
+            kwargs["window_ids"] = payload.get("window_ids")
+        return kwargs
 
     def _revoke_vdd(self, session_id: str | None) -> Any:
         result = self.session.virtual_desktop.revoke(session_id)
@@ -824,11 +837,22 @@ class PreviewServer:
         if not running:
             if not force_detach and not self._vdd_monitor_running:
                 return
-            self._vdd_monitor_running = False
             try:
-                self.session.on_monitor_exited()
+                result = self.session.on_monitor_exited()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("VDD detach on monitor exit failed: %s", exc)
+                self._vdd_monitor_running = False
+                return
+            if isinstance(result, dict) and result.get("restore_failed"):
+                # Do not detach/disable the VDD while migrated windows failed to restore;
+                # keep the display and device mounted so the session remains retryable.
+                self._vdd_monitor_running = True
+                logger.warning(
+                    "VDD monitor exit kept display attached: restore_failed (%s)",
+                    (result.get("last_release") or {}).get("error", ""),
+                )
+            else:
+                self._vdd_monitor_running = False
             return
         self._vdd_monitor_running = True
         try:
@@ -902,12 +926,13 @@ class PreviewServer:
         vdd_approval = vdd.get("approval") if isinstance(vdd.get("approval"), dict) else None
         vdd_pending = bool(vdd.get("pending_request"))
         vdd_approving = bool(vdd_approval and vdd_approval.get("state") == "approving")
-        # restore_failed sessions need a retry entry (keep the monitor) but must not
-        # keep the virtual display mounted (detach happens right after the failed restore).
+        # restore_failed sessions must keep the virtual display mounted and the VDD PnP
+        # device enabled so migrated windows can be restored on retry (detaching/disabling
+        # before windows are restored would lose their original placement).
         vdd_active_sessions = [
             session
             for session in vdd_sessions
-            if str(session.get("state") or "") not in {"restore_failed", "released"}
+            if str(session.get("state") or "") not in {"released"}
         ]
         vdd_needs_display = vdd_pending or vdd_approving or bool(vdd_active_sessions)
         shared_approving = isinstance(shared.get("approval"), dict) and shared["approval"].get("state") == "approving"

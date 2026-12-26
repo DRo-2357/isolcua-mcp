@@ -182,6 +182,7 @@ def shutdown(timeout: float | None, no_wait: bool, as_json: bool) -> None:
             "pending_requests": summary["pending_requests"],
             "vdd_attached": summary["vdd_attached"],
             "monitor_running": summary["monitor_running"],
+            "device": summary.get("vdd_device"),
             "mcp_service": "running (not terminated)",
             "elapsed_ms": elapsed_ms(),
         }
@@ -189,6 +190,14 @@ def shutdown(timeout: float | None, no_wait: bool, as_json: bool) -> None:
             f"state={summary['state']}, shared={summary['shared_sessions']}, "
             f"vdd_sessions={summary['vdd_sessions']}, vdd_attached={_bool_text(summary['vdd_attached'])}"
         )
+        device_info = summary.get("vdd_device")
+        if (
+            isinstance(device_info, dict)
+            and device_info.get("gate_mode") == "helper"
+            and device_info.get("helper_online")
+            and isinstance(device_info.get("disabled"), bool)
+        ):
+            details += f", vdd_device={'disabled' if device_info['disabled'] else 'enabled'}"
         if already_stopped:
             text = f"IsolCUA runtime already stopped ({details}). MCP service remains running."
         elif not waited:
@@ -263,15 +272,23 @@ def doctor(probe: bool, vdd_attach_probe: bool) -> None:
             "browser_cdp": settings.browser_cdp,
             "vdd_mode": settings.vdd_mode,
             "vdd_lifecycle": settings.vdd_lifecycle,
+            "vdd_device_gate": settings.vdd_device_gate,
+            "vdd_device_enable_timeout": settings.vdd_device_enable_timeout,
+            "vdd_device_require_child": settings.vdd_device_require_child,
             "runtime_dir": str(settings.runtime_dir),
         },
     }
     try:
         from windows_mcp_isolated.controller.display_lifecycle import VddTopologyController
+        from windows_mcp_isolated.controller.vdd_device import PowerShellBackend, VddDeviceGate
         from windows_mcp_isolated.controller.virtual_display import probe_virtual_display
 
         probe_result = probe_virtual_display(settings)
-        controller = VddTopologyController(settings)
+        device_gate = VddDeviceGate(
+            settings,
+            status_backend=PowerShellBackend() if settings.vdd_device_gate in {"auto", "helper"} else None,
+        )
+        controller = VddTopologyController(settings, device_gate=device_gate)
         lifecycle = controller.status()
         probe_result["lifecycle_mode"] = lifecycle.get("lifecycle_mode")
         probe_result["attached"] = lifecycle.get("attached")
@@ -279,6 +296,7 @@ def doctor(probe: bool, vdd_attach_probe: bool) -> None:
         probe_result["detach_supported"] = lifecycle.get("detached_supported")
         probe_result["last_error"] = lifecycle.get("last_error")
         probe_result["topology_snapshot"] = lifecycle.get("topology_snapshot")
+        probe_result["device_gate"] = lifecycle.get("device_gate")
         probe_result["lifecycle"] = lifecycle
         base["vdd"] = probe_result
         if vdd_attach_probe:

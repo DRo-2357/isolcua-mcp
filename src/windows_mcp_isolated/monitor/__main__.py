@@ -107,8 +107,11 @@ def main(argv: list[str] | None = None) -> int:
         return int(app.exec())
     finally:
         # Local fallback: if the controller/preview server crashed or never detached the
-        # virtual display, the monitor process removes it when it exits (same user, no
-        # elevation). On a normal tray Exit the server already detached it first.
+        # virtual display, the monitor process removes it (and disables the VDD PnP device
+        # through the restricted helper when gate mode is active) when it exits.  It never
+        # self-elevates; detach() also refuses while the VDD journal has unresolved restore
+        # failures so retryable sessions keep their virtual display.  On a normal tray Exit
+        # the server already detached/disabled first.
         _detach_vdd_on_exit(runtime_dir)
 
 

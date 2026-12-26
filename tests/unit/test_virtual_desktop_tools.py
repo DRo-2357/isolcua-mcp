@@ -23,17 +23,17 @@ class _FakeVdd:
         self.calls.append(("request", kwargs))
         return {"status": "pending_user_approval", "request": {"id": 1, **kwargs}}
 
-    def attach_window(self, window_id, **kwargs):
+    def attach_window(self, window_id=None, **kwargs):
         self.calls.append(("attach", window_id, kwargs))
-        return {"status": "approved", "attached": True, "session_id": "vdd1", "window_id": window_id}
+        return {"status": "approved", "attached": True, "session_id": "vdd1", "window_id": window_id, "windows": []}
 
     def window_action(self, session_id, action, window_id):
         self.calls.append(("window_action", session_id, action, window_id))
         return {"ok": True, "action": action, "window_id": window_id}
 
-    def detach_window(self, window_id, session_id=None):
-        self.calls.append(("detach", window_id, session_id))
-        return {"status": "detached"}
+    def detach_window(self, window_id=None, session_id=None, **kwargs):
+        self.calls.append(("detach", window_id, session_id, kwargs))
+        return {"status": "detached", "windows": []}
 
     def release_session(self, session_id=None):
         self.calls.append(("release", session_id))
@@ -194,5 +194,30 @@ def test_virtual_desktop_and_vdd_target_tools_routing(monkeypatch: pytest.Monkey
             assert ("launch", {"executable": "C:\\Tools\\notepad.exe", "name": None, "args": ["--demo"], "cwd": None, "folder_path": None, "wait_timeout": 4.5, "session_id": None}) in fake.calls
             await client.call_tool("VirtualDesktop", {"action": "launch", "folder_path": "C:\\Temp", "session_id": "vdd2"})
             assert ("launch", {"executable": None, "name": None, "args": None, "cwd": None, "folder_path": "C:\\Temp", "wait_timeout": 10.0, "session_id": "vdd2"}) in fake.calls
+
+            # Batch window_ids routing (request / attach_window / detach_window), list or JSON string.
+            batch_req = await client.call_tool(
+                "VirtualDesktop",
+                {"action": "request", "scope": "interact", "window_ids": ["win-1", "win-2"]},
+            )
+            assert (batch_req.structured_content or {}).get("status") == "pending_user_approval"
+            assert fake.calls[-1] == ("request", {"scope": "interact", "reason": "", "window_id": None, "window_ids": ["win-1", "win-2"]})
+            await client.call_tool(
+                "VirtualDesktop",
+                {"action": "attach_window", "window_ids": ["win-2", "win-3"], "scope": "interact"},
+            )
+            assert fake.calls[-1] == ("attach", None, {"window_ids": ["win-2", "win-3"], "scope": "interact", "reason": ""})
+            await client.call_tool(
+                "VirtualDesktop",
+                {"action": "attach_window", "window_ids": "[\"win-2\"]"},
+            )
+            assert fake.calls[-1] == ("attach", None, {"window_ids": "[\"win-2\"]", "scope": "observe", "reason": ""})
+            await client.call_tool(
+                "VirtualDesktop",
+                {"action": "detach_window", "window_ids": ["win-2", "win-3"], "session_id": "vdd1"},
+            )
+            assert fake.calls[-1] == ("detach", None, "vdd1", {"window_ids": ["win-2", "win-3"], "source": "ai"})
+            await client.call_tool("VirtualDesktop", {"action": "detach_window", "window_id": "win-2"})
+            assert fake.calls[-1] == ("detach", "win-2", None, {})
 
     asyncio.run(scenario())

@@ -16,6 +16,7 @@ window and clear the journal.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from dataclasses import dataclass, field
@@ -83,6 +84,44 @@ def _route_name(route: str) -> str:
     return ROUTE_NAMES.get(route, ROUTE_NAMES[ROUTE_SHARED_VDD])
 
 
+def normalize_window_ids(window_id: Any = None, window_ids: Any = None) -> list[str]:
+    """Normalize legacy ``window_id`` and new ``window_ids`` into a deduplicated list.
+
+    Passing both forms at once is rejected.  ``window_ids`` accepts a list/tuple of
+    strings or a JSON-encoded list string (MCP clients occasionally send JSON text).
+    """
+    single = str(window_id).strip() if window_id is not None else ""
+    if window_ids is not None and single:
+        raise ValueError("Provide either window_id or window_ids, not both.")
+    if window_ids is None:
+        return [single] if single else []
+    items: Any = window_ids
+    if isinstance(items, str):
+        text = items.strip()
+        if not text:
+            raise ValueError("window_ids must not be empty.")
+        try:
+            items = json.loads(text)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError("window_ids must be a JSON list of window_id strings.") from exc
+    if not isinstance(items, (list, tuple)):
+        raise ValueError("window_ids must be a list of window_id strings.")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError("window_ids must contain only window_id strings.")
+        wid = item.strip()
+        if not wid:
+            raise ValueError("window_ids must not contain empty window_id values.")
+        if wid not in seen:
+            seen.add(wid)
+            out.append(wid)
+    if not out:
+        raise ValueError("window_ids must not be empty.")
+    return out
+
+
 @dataclass
 class VirtualDesktopSession:
     session_id: str
@@ -106,6 +145,7 @@ class VirtualDesktopSession:
     launched_pids: set[int] = field(default_factory=set)
     launched_jobs: list[dict[str, Any]] = field(default_factory=list)
     adopt_failed: set[int] = field(default_factory=set)
+    user_returned_hwnds: set[int] = field(default_factory=set)
     focus_hwnd: int = 0
     pressed_keys: set[str] = field(default_factory=set)
     clipboard_text: str = ""
@@ -168,13 +208,17 @@ class VirtualDesktopSession:
             "moved_windows": [
                 {
                     "hwnd": int(item.get("hwnd", 0)),
+                    "window_id": str(item.get("window_id") or f"win-{int(item.get('hwnd', 0) or 0):x}"),
                     "pid": int(item.get("pid") or 0),
                     "class_name": str(item.get("class_name") or ""),
+                    "title": str(item.get("title") or ""),
                     "added_by": str(item.get("added_by") or ""),
                     "auto_adopted": bool(item.get("auto_adopted", False)),
                 }
                 for item in self.moved_windows
             ],
+            "returned_windows": sorted(int(hwnd) for hwnd in self.user_returned_hwnds),
+            "returned_window_ids": sorted(f"win-{int(hwnd):x}" for hwnd in self.user_returned_hwnds),
             "launched_windows": [dict(item) for item in self.launched_windows],
             "launched_pids": sorted(int(pid) for pid in self.launched_pids),
             "pressed_keys": sorted(str(key) for key in self.pressed_keys),
@@ -233,6 +277,35 @@ class VirtualDesktopManager:
             callback(kind, payload)
         except Exception:
             pass
+
+    def has_unreleased_work(self) -> bool:
+        """True when a pending/approving request or any session (incl. restore_failed) remains."""
+        with self._lock:
+            if self._pending is not None:
+                return True
+            if any(record.get("state") == "approving" for record in self._approvals_active.values()):
+                return True
+            return bool(self._sessions)
+
+    def journal_restore_failures(self) -> list[str]:
+        """Session ids whose journal entries still contain unresolved window restore failures."""
+        entries = self._journal().load()
+        failed: list[str] = []
+        for entry in entries:
+            session_id = str(entry.get("session_id") or entry.get("share_id") or "?")
+            bad = bool(entry.get("reconcile_failure")) or str(entry.get("phase") or "") == "restore_failed"
+            if not bad:
+                for record in VddJournal.window_records(entry):
+                    if (
+                        record.get("reconcile_failure")
+                        or record.get("restore_failure")
+                        or str(record.get("phase") or "") == "restore_failed"
+                    ):
+                        bad = True
+                        break
+            if bad:
+                failed.append(session_id)
+        return failed
 
     def _reconcile_vdd_journal(self) -> None:
         journal = self._vdd_journal
@@ -400,18 +473,25 @@ class VirtualDesktopManager:
         scope: str = "observe",
         reason: str = "",
         window_id: str | None = None,
+        window_ids: Any = None,
     ) -> dict[str, Any]:
         scope = (scope or "observe").strip().lower()
         if scope not in {"observe", "interact"}:
             raise ValueError("scope must be 'observe' or 'interact'")
+        ids = normalize_window_ids(window_id, window_ids)
+        batch = window_ids is not None
         with self._lock:
             existing = next(iter(self._sessions.values()), None)
         if existing is not None:
-            if window_id:
-                return self.attach_window(window_id, scope=scope, reason=reason)
+            if ids:
+                if batch:
+                    return self.attach_window(window_ids=ids, scope=scope, reason=reason)
+                return self.attach_window(ids[0], scope=scope, reason=reason)
             return {"status": "already_active", "session": existing.public()}
         probe, display, monitor_index = self._preflight_display()
-        cand = self._candidate(window_id) if window_id else None
+        # Validate every candidate before creating any pending state (all-or-nothing).
+        candidates = [self._candidate(wid) for wid in ids]
+        first = candidates[0] if candidates else None
         countdown = max(0.0, float(self.settings.shared_consent_countdown_seconds))
         with self._lock:
             self._request_counter += 1
@@ -421,19 +501,32 @@ class VirtualDesktopManager:
                 "id": self._request_counter,
                 "kind": "virtual_desktop",
                 "scope": scope,
-                "window_id": cand["window_id"] if cand else "",
-                "hwnd": int(cand["hwnd"]) if cand else 0,
-                "pid": int(cand["pid"]) if cand else 0,
-                "exe": cand["exe"] if cand else "",
-                "title": cand["title"] if cand else "",
-                "class_name": cand["class_name"] if cand else "",
+                "window_id": first["window_id"] if first else "",
+                "hwnd": int(first["hwnd"]) if first else 0,
+                "pid": int(first["pid"]) if first else 0,
+                "exe": first["exe"] if first else "",
+                "title": first["title"] if first else "",
+                "class_name": first["class_name"] if first else "",
+                "windows": [
+                    {
+                        "window_id": str(c.get("window_id") or ""),
+                        "hwnd": int(c.get("hwnd") or 0),
+                        "pid": int(c.get("pid") or 0),
+                        "exe": str(c.get("exe") or ""),
+                        "title": str(c.get("title") or ""),
+                        "class_name": str(c.get("class_name") or ""),
+                    }
+                    for c in candidates
+                ],
+                "window_count": len(candidates),
+                "_batch": bool(batch),
                 "route": ROUTE_SHARED_VDD,
                 "route_name": _route_name(ROUTE_SHARED_VDD),
                 "share_mode": "virtual-display",
                 "display_device": str(display.get("device", "")),
                 "display_rect": dict(display.get("rect") or {}),
                 "monitor_index": int(monitor_index),
-                "will_move_window": bool(cand),
+                "will_move_window": bool(candidates),
                 "will_share_full_display": True,
                 "limitations": list(SHARED_VDD_LIMITATIONS),
                 "fallback_reason": "",
@@ -457,21 +550,111 @@ class VirtualDesktopManager:
                 "Waiting for the user to approve virtual desktop (VDD) permission in the monitor window; "
                 "if nobody answers, it is approved automatically after the countdown. AI cannot approve its own request. "
                 "The whole virtual display is shared (full-screen WGC capture, including same-app popups/menus/dialogs); "
-                "any specified window is moved onto it and restored on release/revoke."
+                "any specified window(s) are moved onto it and restored on release/revoke."
             ),
         }
 
-    def attach_window(self, window_id: str, *, scope: str = "observe", reason: str = "") -> dict[str, Any]:
-        """Immediately migrate/authorize a user window inside the already approved VDD session.
+    def attach_window(
+        self,
+        window_id: str | None = None,
+        *,
+        window_ids: Any = None,
+        scope: str = "observe",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Attach one window (legacy ``window_id``) or several windows (``window_ids``).
 
-        Whole-virtual-desktop permission means no per-window confirmation is needed after
-        the initial VirtualDesktop approval: any window (any PID) can be migrated now.
-        Minimized/hidden windows are restored directly onto the virtual display; the
-        original minimized/hidden placement is kept in the journal for restore on release.
+        Single-window calls keep the historical response shape.  ``window_ids`` returns
+        a per-window ``windows`` result list and continues with the remaining windows
+        when one fails (individual failures never roll back already-attached windows).
         """
         scope = (scope or "observe").strip().lower()
         if scope not in {"observe", "interact"}:
             raise ValueError("scope must be 'observe' or 'interact'")
+        if window_ids is None:
+            single = str(window_id or "").strip()
+            if not single:
+                raise ValueError("window_id is required for attach_window")
+            return self._attach_single_window(single, scope=scope, reason=reason)
+        ids = normalize_window_ids(window_id, window_ids)
+        with self._op_lock:
+            with self._lock:
+                session = next(iter(self._sessions.values()), None)
+            if session is None:
+                raise WMISError(
+                    WINDOW_NOT_SHARED,
+                    "No active virtual desktop session; request virtual desktop permission first.",
+                    hint="Call VirtualDesktop(action='request', scope=...) and wait for approval.",
+                )
+            if scope == "interact" and session.scope != "interact":
+                raise WMISError(
+                    SHARE_READ_ONLY,
+                    "This virtual desktop was authorized for observation only; attaching does not upgrade the scope.",
+                    hint="Ask the user to approve VirtualDesktop(action='request', scope='interact').",
+                )
+            results: list[dict[str, Any]] = []
+            for wid in ids:
+                try:
+                    res = self._attach_single_window(wid, scope=scope, reason=reason)
+                    if res.get("status") == "already_allowed":
+                        with self._lock:
+                            hwnd = self._window_id_to_hwnd_locked(session, wid)
+                        results.append({"window_id": wid, "hwnd": hwnd, "ok": True, "status": "already_allowed", "error": "", "code": ""})
+                    else:
+                        results.append(
+                            {
+                                "window_id": wid,
+                                "hwnd": int(res.get("hwnd") or 0),
+                                "ok": True,
+                                "status": "approved",
+                                "error": "",
+                                "code": "",
+                                "duration_ms": res.get("duration_ms"),
+                                "stages": res.get("stages") or {},
+                            }
+                        )
+                except WMISError as exc:
+                    results.append(
+                        {
+                            "window_id": wid,
+                            "hwnd": int((exc.details or {}).get("hwnd") or 0),
+                            "ok": False,
+                            "status": "failed",
+                            "error": str(exc),
+                            "code": exc.code,
+                        }
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    results.append({"window_id": wid, "hwnd": 0, "ok": False, "status": "failed", "error": str(exc), "code": "ERROR"})
+            with self._lock:
+                session = next(iter(self._sessions.values()), None)
+                public = session.public() if session is not None else {}
+                session_id = session.session_id if session is not None else ""
+            attached_count = sum(1 for item in results if item.get("status") == "approved")
+            already_count = sum(1 for item in results if item.get("status") == "already_allowed")
+            failed_count = sum(1 for item in results if not item.get("ok"))
+            if failed_count == 0:
+                status = "approved" if attached_count else "already_allowed"
+            elif attached_count or already_count:
+                status = "partial"
+            else:
+                status = "failed"
+            return {
+                "status": status,
+                "ok": failed_count == 0,
+                "attached": attached_count > 0,
+                "attached_count": attached_count,
+                "already_allowed_count": already_count,
+                "failed_count": failed_count,
+                "session_id": session_id,
+                "session": public,
+                "windows": results,
+                "scope": scope,
+                "reason": str(reason or ""),
+            }
+
+    def _attach_single_window(self, window_id: str, *, scope: str = "observe", reason: str = "") -> dict[str, Any]:
+        """Immediately migrate/authorize one user window inside the approved VDD session."""
         with self._op_lock:
             with self._lock:
                 session = next(iter(self._sessions.values()), None)
@@ -490,7 +673,7 @@ class VirtualDesktopManager:
             cand = self._candidate(window_id)
             hwnd = int(cand["hwnd"])
             if hwnd in session.allowed_windows or any(int(item.get("hwnd", 0) or 0) == hwnd for item in session.moved_windows):
-                return {"status": "already_allowed", "session": session.public()}
+                return {"status": "already_allowed", "hwnd": hwnd, "session": session.public()}
             stages: dict[str, float] = {}
             t0 = time.perf_counter()
             self._attach_window_to_session(
@@ -543,6 +726,18 @@ class VirtualDesktopManager:
                 "duration_ms": duration_ms,
                 "stages": stages,
             }
+
+    def _window_id_to_hwnd_locked(self, session: VirtualDesktopSession, window_id: str) -> int:
+        raw = str(window_id or "").strip()
+        for hwnd, meta in session.allowed_windows.items():
+            if str(meta.get("window_id") or "") == raw:
+                return int(hwnd)
+        if raw.startswith("win-"):
+            try:
+                return int(raw.split("-", 1)[1], 16)
+            except Exception:
+                return 0
+        return 0
 
     def launch(
         self,
@@ -669,7 +864,7 @@ class VirtualDesktopManager:
     @staticmethod
     def _public_pending_locked(request: dict[str, Any]) -> dict[str, Any]:
         remaining = max(0.0, float(request["expires_mono"]) - time.monotonic())
-        public = {k: v for k, v in request.items() if k not in {"hwnd", "expires_mono"}}
+        public = {k: v for k, v in request.items() if k not in {"hwnd", "expires_mono"} and not str(k).startswith("_")}
         public["remaining_seconds"] = round(remaining, 3)
         public["expires_at"] = round(time.time() + remaining, 3)
         public["auto_approve"] = True
@@ -1074,6 +1269,8 @@ class VirtualDesktopManager:
                     item.update({"saved": saved_final, "phase": "placed", "placed_rect": _rect_dict(hwnd)})
             session.allowed_pids.add(pid)
             session.root_windows.add(hwnd)
+            session.user_returned_hwnds.discard(hwnd)
+            session.adopt_failed.discard(hwnd)
             session.allowed_windows[hwnd] = {
                 "hwnd": hwnd,
                 "window_id": record["window_id"],
@@ -1093,6 +1290,52 @@ class VirtualDesktopManager:
             self._sync_session_journal(session, phase="placed")
             _add_stage(stages, "journal", (time.perf_counter() - t0) * 1000)
 
+    @staticmethod
+    def _pending_windows(pending: dict[str, Any]) -> list[dict[str, Any]]:
+        raw = pending.get("windows")
+        if isinstance(raw, list) and raw:
+            return [dict(item) for item in raw if isinstance(item, dict) and int(item.get("hwnd") or 0)]
+        hwnd = int(pending.get("hwnd") or 0)
+        if not hwnd:
+            return []
+        return [
+            {
+                "hwnd": hwnd,
+                "window_id": str(pending.get("window_id") or f"win-{hwnd:x}"),
+                "pid": int(pending.get("pid") or 0),
+                "class_name": str(pending.get("class_name") or ""),
+                "title": str(pending.get("title") or ""),
+                "scope": str(pending.get("scope") or ""),
+            }
+        ]
+
+    def _attach_pending_batch(
+        self,
+        session: VirtualDesktopSession,
+        windows: list[dict[str, Any]],
+        *,
+        added_by: str,
+        stages: dict[str, float] | None,
+    ) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        for item in windows:
+            hwnd = int(item.get("hwnd") or 0)
+            wid = str(item.get("window_id") or f"win-{hwnd:x}")
+            if hwnd <= 0:
+                results.append({"window_id": wid, "hwnd": 0, "ok": False, "status": "failed", "error": "Invalid window handle.", "code": WINDOW_NOT_FOUND})
+                continue
+            if hwnd in session.allowed_windows or any(int(m.get("hwnd", 0) or 0) == hwnd for m in session.moved_windows):
+                results.append({"window_id": wid, "hwnd": hwnd, "ok": True, "status": "already_allowed", "error": "", "code": ""})
+                continue
+            try:
+                self._attach_window_to_session(session, item, added_by=added_by, stages=stages)
+                results.append({"window_id": wid, "hwnd": hwnd, "ok": True, "status": "approved", "error": "", "code": ""})
+            except WMISError as exc:
+                results.append({"window_id": wid, "hwnd": hwnd, "ok": False, "status": "failed", "error": str(exc), "code": exc.code})
+            except Exception as exc:  # noqa: BLE001
+                results.append({"window_id": wid, "hwnd": hwnd, "ok": False, "status": "failed", "error": str(exc), "code": "ERROR"})
+        return results
+
     def _execute_request(self, pending: dict[str, Any], *, approval: dict[str, Any]) -> dict[str, Any]:
         stages: dict[str, float] | None = approval.get("stages")
         source = str(approval.get("source") or "")
@@ -1111,6 +1354,11 @@ class VirtualDesktopManager:
                     session.state_reason = ""
                     public = session.public()
                 return {"status": "approved", "session": public, "joined_session_id": session.session_id}
+
+            windows = self._pending_windows(pending)
+            for item in windows:
+                item.setdefault("scope", str(pending.get("scope") or ""))
+            batch = bool(pending.get("_batch")) or len(windows) > 1
 
             # New virtual desktop session: probe again, then establish WGC monitor capture
             # first (fail fast without migrating anything if capture is unavailable).
@@ -1135,15 +1383,32 @@ class VirtualDesktopManager:
                     None,
                 )
             if existing is not None:
-                if int(pending.get("hwnd") or 0):
-                    self._attach_window_to_session(existing, pending, added_by="request", stages=stages)
+                if windows:
+                    if not batch:
+                        self._attach_window_to_session(existing, windows[0], added_by="request", stages=stages)
+                        with self._lock:
+                            if str(pending.get("scope") or "") == "interact":
+                                existing.scope = "interact"
+                            existing.state = "active"
+                            existing.state_reason = ""
+                            public = existing.public()
+                        return {"status": "approved", "session": public, "joined_session_id": existing.session_id}
+                    approval["stage"] = "migrating_windows"
+                    results = self._attach_pending_batch(existing, windows, added_by="request", stages=stages)
                     with self._lock:
                         if str(pending.get("scope") or "") == "interact":
                             existing.scope = "interact"
                         existing.state = "active"
                         existing.state_reason = ""
                         public = existing.public()
-                    return {"status": "approved", "session": public, "joined_session_id": existing.session_id}
+                    failed = [item for item in results if not item.get("ok")]
+                    return {
+                        "status": "approved" if not failed else "partial",
+                        "session": public,
+                        "joined_session_id": existing.session_id,
+                        "windows": results,
+                        "window_count": len(windows),
+                    }
                 with self._lock:
                     existing.approved_by = source
                     public = existing.public()
@@ -1175,10 +1440,15 @@ class VirtualDesktopManager:
                     details={"reason": "wgc_monitor_unavailable", "display": display},
                 )
             _add_stage(stages, "start_capture", (time.perf_counter() - t0) * 1000)
+            results: list[dict[str, Any]] = []
             try:
-                if int(pending.get("hwnd") or 0):
-                    approval["stage"] = "migrating_window"
-                    self._attach_window_to_session(session, pending, added_by="request", stages=stages)
+                if windows:
+                    if not batch:
+                        approval["stage"] = "migrating_window"
+                        self._attach_window_to_session(session, windows[0], added_by="request", stages=stages)
+                    else:
+                        approval["stage"] = "migrating_windows"
+                        results = self._attach_pending_batch(session, windows, added_by="request", stages=stages)
                 else:
                     with self._lock:
                         session.state = "active"
@@ -1191,6 +1461,14 @@ class VirtualDesktopManager:
             except Exception:
                 self._close_wgc(session)
                 raise
+            if windows and batch:
+                failed = [item for item in results if not item.get("ok")]
+                return {
+                    "status": "approved" if not failed else "partial",
+                    "session": public,
+                    "windows": results,
+                    "window_count": len(windows),
+                }
             return {"status": "approved", "session": public}
 
     # ------------------------------------------------------------------
@@ -1303,6 +1581,7 @@ class VirtualDesktopManager:
             session.allowed_windows.clear()
             session.allowed_pids.clear()
             session.root_windows.clear()
+            session.user_returned_hwnds.clear()
         else:
             reason = reason or "restore_failed"
             session.vdd_restore_status = f"failed:{reason}"
@@ -1566,7 +1845,7 @@ class VirtualDesktopManager:
             )
         return result
 
-    def detach_window(self, window_id: str, session_id: str | None = None) -> dict[str, Any]:
+    def _resolve_attached_hwnd_locked(self, session: VirtualDesktopSession, window_id: str) -> int:
         raw = str(window_id or "").strip()
         if not raw:
             raise ValueError("window_id is required for detach_window")
@@ -1576,6 +1855,104 @@ class VirtualDesktopManager:
                 hwnd = int(raw.split("-", 1)[1], 16)
             except Exception as exc:
                 raise ValueError(f"Invalid window_id: {window_id!r}") from exc
+        known: set[int] = set(session.allowed_windows.keys())
+        known.update(int(item.get("hwnd", 0) or 0) for item in session.moved_windows)
+        known.update(int(item.get("hwnd", 0) or 0) for item in session.launched_windows)
+        if hwnd and hwnd in known:
+            return hwnd
+        for h, meta in session.allowed_windows.items():
+            if str(meta.get("window_id") or "") == raw:
+                return int(h)
+        for item in session.moved_windows:
+            if str(item.get("window_id") or "") == raw:
+                return int(item.get("hwnd", 0) or 0)
+        for item in session.launched_windows:
+            if str(item.get("window_id") or "") == raw:
+                return int(item.get("hwnd", 0) or 0)
+        raise WMISError(WINDOW_NOT_FOUND, f"Window {window_id!r} is not attached to the virtual desktop.")
+
+    def _detach_one_locked(self, session: VirtualDesktopSession, window_id: str, *, source: str) -> dict[str, Any]:
+        raw = str(window_id or "").strip()
+        target_hwnd = self._resolve_attached_hwnd_locked(session, raw)
+        record = next((item for item in session.moved_windows if int(item.get("hwnd", 0) or 0) == int(target_hwnd)), None)
+        meta = session.allowed_windows.get(int(target_hwnd))
+        if record is None:
+            launched = any(int(item.get("hwnd", 0) or 0) == int(target_hwnd) for item in session.launched_windows) or (
+                isinstance(meta, dict) and (str(meta.get("added_by") or "") == "launched" or bool(meta.get("launched")))
+            )
+            if launched:
+                raise WMISError(
+                    UNSUPPORTED_INTERACTION,
+                    f"Window {raw!r} was launched by AI on the virtual desktop and cannot be returned individually.",
+                    details={"window_id": raw, "hwnd": int(target_hwnd), "reason": "launched_window"},
+                    hint="Use VirtualDesktop(action='close_window', window_id=...) to close it, or release/收回虚拟桌面 to return everything.",
+                )
+            raise WMISError(
+                UNSUPPORTED_INTERACTION,
+                f"Window {raw!r} was not migrated from the physical desktop and cannot be returned individually.",
+                details={"window_id": raw, "hwnd": int(target_hwnd), "reason": "not_migrated"},
+                hint="Only windows moved onto the virtual desktop by attach_window/request can be returned individually; use close_window or release/收回虚拟桌面.",
+            )
+        restored = restore_window(int(target_hwnd), record.get("saved") or {})
+        if not restored.get("restored"):
+            raise WMISError(
+                VDD_UNAVAILABLE,
+                f"Could not restore the window to its original placement: {restored.get('reason') or 'restore_failed'}",
+                details=restored,
+            )
+        session.moved_windows = [item for item in session.moved_windows if int(item.get("hwnd", 0) or 0) != int(target_hwnd)]
+        meta = session.allowed_windows.pop(int(target_hwnd), None)
+        session.root_windows.discard(int(target_hwnd))
+        session.launched_windows = [item for item in session.launched_windows if int(item.get("hwnd", 0) or 0) != int(target_hwnd)]
+        launched_pids_still = {int(item.get("pid") or 0) for item in session.launched_windows}
+        session.launched_pids = {pid for pid in session.launched_pids if pid in launched_pids_still}
+        pid = int((meta or {}).get("pid") or record.get("pid") or (api.get_window_pid(int(target_hwnd)) if api.is_window(int(target_hwnd)) else 0))
+        if pid and not any(int(m.get("pid") or 0) == pid for m in session.allowed_windows.values()):
+            session.allowed_pids.discard(pid)
+        # Remember explicitly returned windows so same-PID adoption/evaluation never pulls
+        # them back onto the virtual display or yields with app_window_opened.
+        session.user_returned_hwnds.add(int(target_hwnd))
+        session.adopt_failed.discard(int(target_hwnd))
+        session.labels.clear()
+        if session.moved_windows:
+            self._sync_session_journal(session, phase="placed")
+        else:
+            self._journal().remove(session.session_id)
+        session.state = "active"
+        session.state_reason = ""
+        logger.info(
+            "VirtualDesktop:detach_window session=%s window_id=%s hwnd=%s source=%s ok=True",
+            session.session_id,
+            raw,
+            int(target_hwnd),
+            source,
+        )
+        self._emit_event(
+            "vdd_detach_window",
+            {
+                "session_id": session.session_id,
+                "window_id": raw,
+                "hwnd": int(target_hwnd),
+                "source": source,
+                "ok": True,
+                "result_summary": f"window {raw} returned to the physical desktop; session {session.session_id} remains active",
+            },
+        )
+        return {"window_id": raw, "hwnd": int(target_hwnd), "ok": True, "status": "detached", "error": "", "code": "", "source": source}
+
+    def detach_window(
+        self,
+        window_id: str | None = None,
+        session_id: str | None = None,
+        *,
+        window_ids: Any = None,
+        source: str = "ai",
+    ) -> dict[str, Any]:
+        source_norm = str(source or "ai").strip()[:40] or "ai"
+        batch = window_ids is not None
+        ids = normalize_window_ids(window_id, window_ids)
+        if not ids:
+            raise ValueError("window_id is required for detach_window")
         with self._lock:
             if session_id:
                 session = self._sessions.get(str(session_id))
@@ -1583,41 +1960,70 @@ class VirtualDesktopManager:
                 session = next(iter(self._sessions.values()), None)
             if session is None:
                 raise WMISError(WINDOW_NOT_SHARED, "No active virtual desktop session.")
-            target_hwnd = hwnd
-            if not target_hwnd:
-                for h, meta in session.allowed_windows.items():
-                    if str(meta.get("window_id") or "") == raw:
-                        target_hwnd = int(h)
-                        break
-            if not target_hwnd:
-                raise WMISError(WINDOW_NOT_FOUND, f"Window {window_id!r} is not attached to the virtual desktop.")
-            record = next((item for item in session.moved_windows if int(item.get("hwnd", 0) or 0) == int(target_hwnd)), None)
-            if record is not None:
-                restored = restore_window(int(target_hwnd), record.get("saved") or {})
-                if not restored.get("restored"):
-                    raise WMISError(
-                        VDD_UNAVAILABLE,
-                        f"Could not restore the window to its original placement: {restored.get('reason') or 'restore_failed'}",
-                        details=restored,
+            if not batch:
+                raw = ids[0]
+                try:
+                    item = self._detach_one_locked(session, raw, source=source_norm)
+                except WMISError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    raise WMISError(VDD_UNAVAILABLE, f"Could not return the window to the physical desktop: {exc}") from exc
+                return {
+                    "status": "detached",
+                    "session_id": session.session_id,
+                    "window_id": raw,
+                    "hwnd": item["hwnd"],
+                    "source": source_norm,
+                    "session": session.public(),
+                }
+            results: list[dict[str, Any]] = []
+            for wid in ids:
+                try:
+                    item = self._detach_one_locked(session, wid, source=source_norm)
+                    results.append({**item, "ok": True, "status": "detached", "error": "", "code": ""})
+                except WMISError as exc:
+                    results.append(
+                        {
+                            "window_id": wid,
+                            "hwnd": int((exc.details or {}).get("hwnd") or 0),
+                            "ok": False,
+                            "status": "failed",
+                            "error": str(exc),
+                            "code": exc.code,
+                            "source": source_norm,
+                        }
                     )
-                session.moved_windows = [item for item in session.moved_windows if int(item.get("hwnd", 0) or 0) != int(target_hwnd)]
-            meta = session.allowed_windows.pop(int(target_hwnd), None)
-            session.root_windows.discard(int(target_hwnd))
-            session.launched_windows = [item for item in session.launched_windows if int(item.get("hwnd", 0) or 0) != int(target_hwnd)]
-            launched_pids_still = {int(item.get("pid") or 0) for item in session.launched_windows}
-            session.launched_pids = {pid for pid in session.launched_pids if pid in launched_pids_still}
-            pid = int((meta or {}).get("pid") or (api.get_window_pid(int(target_hwnd)) if api.is_window(int(target_hwnd)) else 0))
-            if pid and not any(int(m.get("pid") or 0) == pid for m in session.allowed_windows.values()):
-                session.allowed_pids.discard(pid)
-            session.labels.clear()
-            if session.moved_windows:
-                self._sync_session_journal(session, phase="placed")
+                except Exception as exc:  # noqa: BLE001
+                    results.append(
+                        {
+                            "window_id": wid,
+                            "hwnd": 0,
+                            "ok": False,
+                            "status": "failed",
+                            "error": f"Could not return the window to the physical desktop: {exc}",
+                            "code": VDD_UNAVAILABLE,
+                            "source": source_norm,
+                        }
+                    )
+            detached_count = sum(1 for item in results if item.get("ok"))
+            failed_count = sum(1 for item in results if not item.get("ok"))
+            if failed_count == 0:
+                status = "detached"
+            elif detached_count:
+                status = "partial"
             else:
-                self._journal().remove(session.session_id)
-            session.state = "active"
-            session.state_reason = ""
-            public = session.public()
-        return {"status": "detached", "session_id": session.session_id, "window_id": window_id, "session": public}
+                status = "failed"
+            return {
+                "status": status,
+                "ok": failed_count == 0,
+                "detached": detached_count > 0,
+                "detached_count": detached_count,
+                "failed_count": failed_count,
+                "session_id": session.session_id,
+                "windows": results,
+                "source": source_norm,
+                "session": session.public(),
+            }
 
     def active_sessions(self) -> list[VirtualDesktopSession]:
         with self._lock:
@@ -1754,6 +2160,8 @@ class VirtualDesktopManager:
                     continue
                 if self._window_intersects_display(rect, display_rect):
                     continue
+                if int(hwnd) in session.user_returned_hwnds:
+                    continue
                 if int(hwnd) in session.baseline_pid_windows:
                     continue
                 if int(hwnd) in session.root_windows or int(hwnd) in session.allowed_windows:
@@ -1775,6 +2183,8 @@ class VirtualDesktopManager:
         pending_by_hwnd: dict[int, dict[str, Any]] = {}
         for hwnd in list(api.enum_windows()):
             try:
+                if int(hwnd) in session.user_returned_hwnds:
+                    continue
                 if not api.is_window(hwnd) or not api.is_window_visible(hwnd):
                     continue
                 if api.is_iconic(hwnd) or api.is_window_cloaked(hwnd):
@@ -1972,6 +2382,12 @@ class VirtualDesktopManager:
                 status["vdd"] = probe_virtual_display(self.settings)
             except Exception:
                 pass
+        try:
+            failures = self.journal_restore_failures()
+        except Exception:
+            failures = []
+        if failures:
+            status["journal_restore_failures"] = failures
         return status
 
     def resume_session(self, session_id: str | None = None) -> dict[str, Any]:

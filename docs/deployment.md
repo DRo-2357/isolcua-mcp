@@ -8,12 +8,11 @@ MCP Server 方式接入的完整链路，以及端到端验收清单与故障排
 > - 开发/默认使用项目级虚拟环境（`uv sync` 生成 `.venv`）与项目级 `opencode.json`；
 >   也支持可选的用户级 OpenCode 全局配置：服务本体仍在项目目录，全局配置通过绝对路径调用
 >   `<repo>\.venv\Scripts\isolcua-mcp.exe serve` 并固定 `cwd`/`WMIS_RUNTIME_DIR`（见 §4.2）。
->   **不做 `uv tool` 全局安装、不写系统 PATH、不写系统计划任务/启动项**。
+>   **不做 `uv tool` 全局安装、不写系统 PATH**；唯一例外是用户**一次性手动**以管理员 PowerShell 安装的受限 VDD 设备 helper（见 §3.3：`C:\Program Files\IsolCUA\vdd-helper\`、计划任务 `IsolCUA VDD Device Helper`、仅当前用户可访问的命名管道、白名单只允许开关指定 VDD PnP 实例）。
 > - MttVDD 驱动由**用户手动下载签名版并以管理员/UAC 安装**；本项目不打包驱动、
->   不自动安装、不自动提权、不修改 Test Signing / Secure Boot。
-> - 虚拟显示器只在 IsolCUA 监控进程运行期间挂载（默认
->   `WMIS_VDD_LIFECYCLE=monitor`），监控退出/服务停止/崩溃恢复时从 Windows
->   显示拓扑移除，平时鼠标不会滑入虚拟桌面。
+>   不自动安装驱动、运行时不自动提权/弹 UAC、不修改 Test Signing / Secure Boot。
+> - 虚拟显示器只在 Route 3 需要时挂载（默认 `WMIS_VDD_LIFECYCLE=monitor`），并在最后一个 VDD 会话释放/监控退出/服务停止/崩溃恢复时按 **还原迁移窗口 → detach 显示拓扑 → 禁用 VDD PnP 设备** 的顺序清理（设备门控默认 `WMIS_VDD_DEVICE_GATE=auto`，需先一次性安装 §3.3 的受限 helper 才能禁用设备；未安装时退回 `topology-fallback` 并在状态暴露 hint，此时只 detach 拓扑，`Win+P` 仍可能复活虚拟显示器）。
+> - 提权边界：MCP 服务本体、监控进程与 `.venv` 始终以当前普通用户运行，绝不自我提权、绝不执行用户可写目录中的提权代码；只有管理员目录中一次性安装的受限 helper 以最高权限运行且只响应白名单命令。
 > - `WMIS_VDD_MODE=off` 可完全跳过虚拟桌面路径，只使用路线 2 窗口共享。
 
 ---
@@ -118,7 +117,7 @@ uv run isolcua-mcp doctor
 uv run isolcua-mcp doctor --vdd-attach-probe
 ```
 
-输出中 `vdd_attach_probe.was_attached` 为原状态，`attach_ok`/`detach_ok` 均为 `true`，且探测后恢复到原状态。
+输出中 `vdd_attach_probe.was_attached` 为原状态，`attach_ok`/`detach_ok` 均为 `true`，且探测后恢复到原状态（同时恢复探测前的设备启用状态：`was_device_enabled` / `restored_device_enabled` / `device_restore_ok`）。
 
 可选隐藏桌面探针（与 VDD 无关）：
 
@@ -126,13 +125,54 @@ uv run isolcua-mcp doctor --vdd-attach-probe
 uv run isolcua-mcp doctor --probe
 ```
 
-### 3.3 卸载 / 回滚
+### 3.3 VDD 设备门控（受限 helper，推荐一次性安装）
+
+**为什么需要**：MttVDD 驱动只要 PnP 设备 `ROOT\DISPLAY\0000`（`Virtual Display Driver`）处于启用状态，就会至少枚举 1 个虚拟显示器（驱动加载设置时把 count<1 强制回 1，命名管道也没有 unplug 命令）。仅用 `SetDisplayConfig` 把虚拟屏从当前活动拓扑移除，无法阻止用户按 `Win+P → 扩展` 或重启后 Windows 把仍然存在的虚拟屏重新加入拓扑。IsolCUA 的 device gate 在空闲时**禁用该 PnP 设备**，Route 3 需要时再启用，彻底消除 `Win+P` 复活与重启恢复。
+
+**一次性安装（用户手动，管理员 PowerShell；仅这一步需要 UAC）**：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-vdd-device-helper.ps1
+```
+
+安装脚本会：
+1. 在 `Get-PnpDevice -Class Display` 中确认唯一的 `Virtual Display Driver`（`ROOT\DISPLAY\*`，也支持 `-InstanceId` 显式指定并再次校验 Class/FriendlyName/HardwareID）；
+2. 复制 `scripts\vdd-helper.ps1` 到 `C:\Program Files\IsolCUA\vdd-helper\`，写入只读白名单 `allowed-devices.json`（仅该 InstanceId），并将目录 ACL 设为禁用继承：`Administrators`/`SYSTEM` 完全控制、`Users` 只读执行（普通用户不可改写 helper/白名单，避免提权后门）；不写 PATH；
+3. 注册计划任务 `IsolCUA VDD Device Helper`（当前用户、交互登录、最高权限 `RunLevel Highest`、登录自启、失败重启 3 次/每分钟、不设执行时限），动作只运行受保护目录中的 `vdd-helper.ps1`（`-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden`）；不注册系统服务；
+4. 启动 helper 并自检输出 JSON：`task_registered/task_state`、`ping/pong`、`device_status`、白名单与 ACL；助手就绪条件是 `\\.\pipe\wmis-vdd-device-helper` 返回 `ping.ok=true`。
+
+**helper 权限与协议**：
+- 命名管道 DACL 仅当前用户 SID（ReadWrite）+ `SYSTEM`/`Administrators`（FullControl），无 Everyone/Anonymous 授权；服务端用 `GetNamedPipeClientProcessId` + 进程令牌 SID 校验客户端必须是同一当前用户的本机进程，拒绝远程/未知客户端；
+- 单行 JSON 协议 `{"version":1,"cmd":"ping|status|enable|disable"}`；无任意 PowerShell/路径/参数；每次 enable/disable 先校验白名单 InstanceId、`ROOT\DISPLAY\` 前缀、Display 类 GUID、`Virtual Display Driver` 设备描述与 `Root\MttVDD` 硬件 ID，再走 CfgMgr32 原生 `CM_Enable_DevNode`/`CM_Disable_DevNode` 并轮询回读 `CM_Get_DevNode_Status`；CfgMgr32 查询极快（毫秒级），不依赖缓慢的 `Get-PnpDevice` 轮询；
+- 日志写受保护目录 `C:\Program Files\IsolCUA\vdd-helper\logs\helper.log`（>1MB 轮转 `.1`），只记录命令/结果/错误，无 token。
+
+**门控行为（`WMIS_VDD_DEVICE_GATE`）**：
+- `auto`（默认）：helper 在线则启用设备门控；未安装/不可达时退回旧行为（仅拓扑），`IsolationStatus.vdd.device_gate` / `VirtualDesktop(status|list)` 暴露 `gate_mode="topology-fallback"`、`helper_online=false`、`hint`（含安装脚本路径），`doctor` 还会用只读 PowerShell/注册表/CfgMgr32 路径显示当前设备状态；
+- `helper`：强制要求 helper，缺失时 `VirtualDesktop(request)` 以 `VDD_UNAVAILABLE` 失败并附 `details.device_gate` 与安装提示；
+- `topology` / `off`：不探测也不操作设备（旧行为，`Win+P` 仍可能复活）；`WMIS_VDD_LIFECYCLE=always` 或非托管（`monitor=off`/`vdd_mode=off`）同样不动设备；
+- 启用路径：`request` 前 `ensure_enabled`（默认超时 `WMIS_VDD_DEVICE_ENABLE_TIMEOUT=10` 秒，等到设备 `Status=OK` 且子显示器枚举就绪，`WMIS_VDD_DEVICE_REQUIRE_CHILD=true`）→ 处理启用后 Windows 自动激活 VDD（校验物理屏布局未变、probe safe）与目标 ID/LUID 变化（`_dynamic_vdd_config` 重建并写回新 `vdd_config/target`）→ `SetDisplayConfig` attach 校验；任一步失败回滚拓扑并 best-effort 禁用本次启用的设备，返回 `VDD_UNAVAILABLE` + `details.lifecycle/device_gate`；
+- 禁用路径严格顺序：**迁移窗口还原（`release_all`）→ 拓扑 detach 校验通过 → 禁用设备**；detach 失败/物理布局校验失败不禁用；`restore_failed` 或 `.runtime/vdd-journal.json` 存在未还原失败条目时不 detach/不禁用（保留 VDD 与设备启用可重试；启动 reconcile 也不静默处理）；`destroy`/`stop`/`shutdown`/托盘退出/监控进程退出看门狗/request 被拒清理都收敛到同一生命周期；
+- 可观测：`IsolationStatus.vdd.device_gate`（字段 `configured_mode/gate_mode/fallback/helper_online/helper_installed/helper_version/instance_id/friendly/status/problem/disabled/enabled/child_monitor_present/readonly_status/last_action/last_error/hint`）、`virtual_desktop.vdd.device_gate`、`doctor` 的 `vdd.device_gate`、`controller.log` 中 `VirtualDevice:enable|disable source=... ok=... changed=... duration_ms=...` / `VirtualDevice:gate mode=topology-fallback ...`；`isolcua-mcp shutdown --json` 等待 `vdd_attached=false` 且（helper 门控生效时）`device.disabled=true`，payload 含 `device` 摘要。
+
+**只读检查与卸载**：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\uninstall-vdd-device-helper.ps1 -Status
+# 管理员 PowerShell：默认先把白名单设备恢复 Enabled，再停任务/结束 helper 进程/删除任务与目录
+powershell -ExecutionPolicy Bypass -File scripts\uninstall-vdd-device-helper.ps1
+# 如确实希望卸载后保持禁用：加 -KeepDisabled
+```
+
+卸载脚本默认先通过 helper（或管理员会话中再次校验身份后的 `Enable-PnpDevice`）把设备恢复启用，避免卸载驱动前留下不可用设备；卸载后 `WMIS_VDD_DEVICE_GATE=auto` 会自动回到 `topology-fallback`。
+
+### 3.4 卸载 / 回滚
 
 1. 先把 `WMIS_VDD_MODE=off`（或项目级 `opencode.json` 中设置 `"WMIS_VDD_MODE": "off"`），
    只用路线 2 `ShareWindow`，确认 MCP 功能正常；
-2. 通过 `VirtualDriverControl` / Windows“设置 → 应用”/设备管理器卸载 Virtual Display Driver；
-3. 删除 `.runtime/vdd-topology.json`（可选，监控下次启动会按新拓扑重建）；
-4. 本项目不会写系统显示策略；若 Windows 显示排列残留虚拟屏位置，在“设置 → 显示”里重新排列物理屏即可。
+2. 如安装了设备 helper，先运行 `scripts\uninstall-vdd-device-helper.ps1`（默认恢复设备 Enabled 并删除计划任务/目录）；
+3. 通过 `VirtualDriverControl` / Windows“设置 → 应用”/设备管理器卸载 Virtual Display Driver；
+4. 删除 `.runtime/vdd-topology.json`（可选，监控下次启动会按新拓扑重建）；
+5. 本项目不会写系统显示策略；若 Windows 显示排列残留虚拟屏位置，在“设置 → 显示”里重新排列物理屏即可。
 
 ---
 
@@ -167,7 +207,8 @@ uv run isolcua-mcp doctor --probe
           "WMIS_SHARED_CONSENT_SECONDS": "10",
           "WMIS_SHARED_YIELD_IDLE_MS": "500",
           "WMIS_VDD_MODE": "prefer",
-          "WMIS_VDD_LIFECYCLE": "monitor"
+          "WMIS_VDD_LIFECYCLE": "monitor",
+          "WMIS_VDD_DEVICE_GATE": "auto"
         },
         "timeout": {
           "startup": 34000,
@@ -187,14 +228,15 @@ uv run isolcua-mcp doctor --probe
   - `WMIS_PREVIEW_FPS=10`、`WMIS_PREVIEW_RESOLUTION=1080p`：预览上限与分辨率框（工具栏可切 30/10/5、1080p/720p/480p）。
   - `WMIS_CONTROL_CONSENT_SECONDS=10`、`WMIS_SHARED_CONSENT_SECONDS=10`：隔离桌面控制申请 / 共享桌面或虚拟桌面VDD权限申请的同意倒计时（到期且未被拒绝自动同意；AI 不能自行批准）。
   - `WMIS_VDD_MODE`：`prefer`（默认；`VirtualDesktop` 在 VDD+WGC 可用时走路线 3，不可用时明确报错并提示路线 2）/ `off`（禁用路线 3，`ShareWindow` 路线 2 始终可用）/ `require`（同 prefer 的显式严格语义，不可用报 `VDD_UNAVAILABLE`）。
-  - `WMIS_VDD_LIFECYCLE`：`monitor`（默认；监控进程存活期间挂载 VDD，退出/停止/崩溃移除）、`always`（旧行为，不改拓扑，驱动常驻显示）、`visible`（仅监控窗口可见且未最小化时挂载）。
+  - `WMIS_VDD_LIFECYCLE`：`monitor`（默认；Route 3 需要时挂载 VDD，退出/停止/崩溃/最后会话释放移除）、`always`（旧行为，不改拓扑、不操作设备，驱动常驻显示）、`visible`（仅监控窗口可见且未最小化时挂载）。
+  - `WMIS_VDD_DEVICE_GATE`：`auto`（默认；受限 helper 在线则空闲禁用 VDD PnP 设备、Route 3 前启用，未安装则 `topology-fallback` + hint）、`helper`（强制要求 helper，缺失报 `VDD_UNAVAILABLE` + 安装提示）、`topology`/`off`（旧行为，不探测/不操作设备）；`WMIS_VDD_DEVICE_ENABLE_TIMEOUT=10`（启用就绪超时秒）、`WMIS_VDD_DEVICE_REQUIRE_CHILD=true`（是否等待子显示器枚举启动）。
 - 修改 `opencode.json` 或升级代码后，需要**重启 MCP**：在 OpenCode 中重启当前会话/重新打开 OpenCode（或重新加载 MCP servers），使新配置和新代码生效。
 - 启动验证：在 OpenCode 中打开本项目后，工具列表应出现 `isolcua` 提供的 **18 个工具**（含 `ShareWindow` 与 `VirtualDesktop`）。
   - 先调 `IsolationControl(action='start')` 启动隐藏桌面（监控窗口自动弹出，此时 VDD 按 `monitor` 策略挂载）；或直接调 `ShareWindow(action='list')` / `VirtualDesktop(action='list')`（会自动唤起监控）。
   - 调 `IsolationStatus` 查看：
     - `state`、`control`、`preview`、`capabilities.virtual_desktop=true`；
-    - `vdd.lifecycle_mode`、`vdd.attached`、`vdd.attach_supported`、`vdd.detach_supported`、`vdd.last_error`、`vdd.topology_snapshot`；
-    - `virtual_desktop.pending_request/approval/sessions` 与 `shared.pending_request/approval/sessions`。
+    - `vdd.lifecycle_mode`、`vdd.attached`、`vdd.attach_supported`、`vdd.detach_supported`、`vdd.last_error`、`vdd.topology_snapshot`、`vdd.device_gate`（`gate_mode/helper_online/helper_installed/disabled/enabled/status/hint` 等）；
+    - `virtual_desktop.pending_request/approval/sessions` 与 `shared.pending_request/approval/sessions`（`sessions[].moved_windows` 含 `window_id/title`，`returned_windows/returned_window_ids` 记录已单窗返还的窗口）。
 - 首次路径选择：
   - 路线 1 隔离桌面：`IsolationControl(action='start')` + 桌面工具（`Screenshot/Snapshot/Click/...`）。
   - 路线 2 共享桌面：`ShareWindow(action='list')` → `ShareWindow(action='start', window_id=..., scope='observe'|'interact', placement='keep')` → `target="shared:<share_id>"`。`placement='auto'|'virtual'` 会明确报错并提示改用 `VirtualDesktop`。
@@ -238,7 +280,8 @@ uv run isolcua-mcp doctor --probe
           "WMIS_SHARED_CONSENT_SECONDS": "10",
           "WMIS_SHARED_YIELD_IDLE_MS": "500",
           "WMIS_VDD_MODE": "prefer",
-          "WMIS_VDD_LIFECYCLE": "monitor"
+          "WMIS_VDD_LIFECYCLE": "monitor",
+          "WMIS_VDD_DEVICE_GATE": "auto"
         },
         "timeout": {
           "startup": 34000,
@@ -264,7 +307,9 @@ uv run isolcua-mcp doctor --probe
 
 - [ ] `uv run pytest -q` 全绿（无 VDD/Edge 的环境对应集成测试会跳过）。
 - [ ] `uv build` 成功生成 sdist/wheel。
-- [ ] `uv run isolcua-mcp doctor --probe` 输出正常（`vdd.available`/`vdd.lifecycle_mode="monitor"`/`wgc.available=true`；可选 `--vdd-attach-probe` 验证可恢复挂载/移除）。
+- [ ] `uv run isolcua-mcp doctor --probe` 输出正常（`vdd.available`/`vdd.lifecycle_mode="monitor"`/`vdd.device_gate`/`wgc.available=true`；可选 `--vdd-attach-probe` 验证可恢复挂载/移除且探测后设备启用状态恢复原状）。
+- [ ] VDD 设备门控（已安装受限 helper）：`uninstall-vdd-device-helper.ps1 -Status` 显示 `task_registered=true`、`ping.ok=true`、`device_status.ok=true`；空闲且无 VDD 会话时 `Get-PnpDevice -InstanceId 'ROOT\DISPLAY\0000'` 为 Disabled/`Problem=CM_PROB_DISABLED`，`Win+P → 扩展/复制` 后显示设置与 `Win32_DesktopMonitor`/`DisplayInventory` 仍只有 1 块物理屏、鼠标不能滑出主屏右缘；`IsolationStatus.vdd.device_gate.gate_mode="helper"` 且 `disabled=true`。Route 3 请求→批准→设备启用并出现 1920×1080 虚拟屏→释放→窗口还原、拓扑 detach、设备重新禁用→再次 `Win+P → 扩展` 仍只有 1 块屏；异常路径（强杀 `isolcua-mcp` 后重启 reconcile、杀监控进程、`shutdown`）后同样设备禁用；禁用态重启 Windows 不出现第二块屏，Route 3 仍可再次启用；`WMIS_VDD_DEVICE_GATE=topology` 或 helper 停止时 `auto` 退化可观测（`topology-fallback` + hint）；`restore_failed` 时 VDD 保持挂载/设备启用不 detach/不禁用。
+- [ ] 窗口交接增强：同 PID 两窗迁入 → 监控工具栏「返还窗口」下拉选择并点「返还所选窗口」或 AI `VirtualDesktop(action='detach_window', window_id=...)` → 仅该窗口回物理桌面、会话保持 active、同 PID 另一窗继续留在 VDD、返还的窗口不被自动重新采纳/不触发 `WINDOW_YIELDED` 且 `returned_windows` 记录；`attach_window` 显式重新迁入后标记清除；AI `launch` 的窗口或本就在 VDD 的窗口单窗返还报 `UNSUPPORTED_INTERACTION`；`request(window_ids=[...])` 一次批准迁入多窗（逐窗失败不阻断其他窗口）、`attach_window(window_ids=[...])` 与 `detach_window(window_ids=[...])` 批量返回逐窗结果；旧单 `window_id` 返回格式保持兼容。
 - [ ] 未启动监控时：`IsolationStatus.vdd.attached=false`，`Get-CimInstance Win32_DesktopMonitor` 或显示设置中不应出现被挂载的虚拟显示器（物理屏布局/分辨率不变；鼠标不能滑入虚拟桌面）。
   - 快速查看显示拓扑（PowerShell）：
 
@@ -294,14 +339,17 @@ uv run isolcua-mcp doctor --probe
 | 虚拟显示器数量为 0 / 列表里看不到 | 在 `VirtualDriverControl` 中把显示器数量设为 1，确认驱动在线；检查 Windows 显示设置是否处于“扩展这些显示器”。 |
 | `overlaps_other_display` / `is_primary` / `too_small` | 虚拟屏必须非主屏、与物理屏不重叠、分辨率 ≥ 640×480（推荐 1920×1080）。在 Windows 显示设置里拖动虚拟屏到物理屏右侧（如 `2560,0`）并把物理屏设为主屏。 |
 | `VDD_UNAVAILABLE` 提示 WGC 不可用 | 重新执行 `uv sync` 安装 `windows-capture`；确认 Python 3.14 项目 `.venv` 完整；仍失败时可用 `WMIS_VDD_MODE=off` 走路线 2。 |
-| `VDD_UNAVAILABLE` 提示 attach 失败 | 查看 `.runtime/vdd-topology.json` 的 `last_error` 与 `.runtime/logs/controller.log`；确认没有其他程序改动显示拓扑；确认当前是交互式桌面会话且非远程无头会话；不要用管理员强改系统显示策略。 |
+| `VDD_UNAVAILABLE` 提示 attach 失败 | 查看 `.runtime/vdd-topology.json` 的 `last_error`、`details.device_gate` 与 `.runtime/logs/controller.log`；确认没有其他程序改动显示拓扑；确认当前是交互式桌面会话且非远程无头会话；不要用管理员强改系统显示策略。 |
+| `VDD_UNAVAILABLE` 提示 VDD device helper 不可用 / `device_gate.gate_mode="topology-fallback"` | 尚未一次性安装 helper（管理员 PowerShell 运行 `scripts\install-vdd-device-helper.ps1`）、任务未运行或管道路径被安全软件拦截。先用 `scripts\uninstall-vdd-device-helper.ps1 -Status` 检查 `task_registered`/`ping`/`device_status`，再运行 `uv run isolcua-mcp doctor` 查看 `vdd.device_gate` 与 `hint`；helper 日志在 `C:\Program Files\IsolCUA\vdd-helper\logs\helper.log`。若 `WMIS_VDD_DEVICE_GATE=auto` 只是回退旧行为，`VirtualDesktop` 仍可用但 `Win+P` 可能复活 VDD；需要彻底禁用时安装 helper 或把门控设为 `helper` 以强制报错。 |
+| helper 在线但 `device_not_found`/`identity_ok=false`/`device_identity_mismatch` | helper 只会操作安装时白名单中的唯一 `ROOT\DISPLAY\*` 的 `Virtual Display Driver`，且运行时会重新校验 Display 类 GUID、设备描述与 `Root\MttVDD` 硬件 ID。确认 MttVDD 驱动仍正常安装且设备未换成其他虚拟显示驱动；必要时卸载 helper 后重新运行安装脚本以重新探测白名单。 |
 | 监控窗口没有弹出 | 检查 `WMIS_MONITOR=on`、当前会话为交互式桌面、托盘是否已有监控图标（窗口 X 只隐藏到托盘）；看 `.runtime/logs/monitor-<port>.log` 与 `PreviewServer` stderr；若 `pythonw.exe` 异常可检查 `.venv\Scripts\pythonw.exe` 是否存在。 |
 | 点击“允许使用虚拟桌面/允许共享”看起来没反应 | 监控 UI 点击后会立即禁用按钮并显示“正在共享…”/“正在准备共享…”；`/api/control` 记录 `received/finished/latency_ms`，审批记录 `source=user_click` 或 `auto_countdown`。若失败，工具栏红色错误条会保留错误信息（例如 WGC 建链失败），可按错误提示修复后让 AI 重新发起申请。 |
 | 端口/令牌错误 | 预览服务只绑定 `127.0.0.1`；`preview-url.txt` 位于 `.runtime/`，含临时 token；不要将端口暴露到公网。若端口被占用可设置 `WMIS_PREVIEW_PORT`（或让默认随机端口分配）。 |
 | 驱动未签名/测试签名/安全启动 | 本项目和 `doctor` 不会修改 Test Signing/Secure Boot 或驱动签名策略；请安装官方签名版本或改用路线 2。 |
 | 权限/杀软/防火墙 | 不需要管理员权限（除手动安装驱动外）；不需要入站防火墙规则（仅 loopback）。杀软拦截 `pythonw.exe`/子进程时请放行项目 `.venv` 与 `.runtime/`。 |
 | Windows 显示拓扑被用户/其他程序改动 | 控制器只管理 VDD target，不覆盖物理屏设置；若拓扑变化导致无法安全恢复/attach 校验失败会回滚并保留 `last_error`，请先恢复显示设置后重试。 |
-| `VDD_RESTORE_FAILED` / 会话 `state="restore_failed"` | 收回/释放时某个迁移窗口无法验证回到原显示器/原 rect（应用自身改尺寸、窗口已销毁、进程不响应等）。会话与 `.runtime/vdd-journal.json` 会保留，迁移窗口已尝试还原/交由 Windows 挪回；查看 `VirtualDesktop(action='status')` 的 `sessions[].state_reason` 与 `restores[].failed_windows`，关闭阻塞的弹窗/恢复应用响应后再次 `release`/`revoke` 重试；崩溃残留会在下次启动由 journal 自动 reconcile。 |
+| `VDD_RESTORE_FAILED` / 会话 `state="restore_failed"` | 收回/释放时某个迁移窗口无法验证回到原显示器/原 rect（应用自身改尺寸、窗口已销毁、进程不响应等）。会话与 `.runtime/vdd-journal.json` 会保留，且**虚拟显示器与 VDD 设备保持挂载/启用不 detach/不禁用**；查看 `VirtualDesktop(action='status')` 的 `sessions[].state_reason` 与 `restores[].failed_windows`，关闭阻塞的弹窗/恢复应用响应后再次 `release`/`revoke` 重试；journal 仍有未还原失败条目时下次启动 `reconcile_startup` 不会静默 detach/禁用设备并暴露 `journal_restore_failed`/`last_error`，重试成功后自动清理。 |
+| `VirtualDesktop(action='detach_window')` 报 `UNSUPPORTED_INTERACTION` | 单窗/批量返还只接受 `moved_windows` 中由 `attach_window`/`request` 从物理桌面迁入的窗口；AI `launch` 的窗口请在 `status.launched_windows` 查看并用 `close_window` 关闭，本就在 VDD 的窗口用 `close_window` 或整收回。同 PID 其余窗口仍在 VDD 时，已返还窗口会记入 `returned_windows` 不再被自动拉回；需要再次接管时调用 `attach_window` 显式迁入即可。 |
 | `VirtualDesktop(action='launch')` 返回 `TIMEOUT` / `APPLICATION_LAUNCH_FAILED` / `VDD_UNAVAILABLE` | 应用在 `wait_timeout` 内未创建顶层窗口（超时会用非 kill-on-close Job 仅清理本次新进程树）；确认可执行路径/名称可解析、未被 Store/别名/reparse 拒绝；`folder_path` 仅用于 Explorer 目录。若结果含 `flash_observed=true`，表示应用无视隐藏自行在主屏闪现（Explorer 复用 shell 常见），属如实标注；`VDD_UNAVAILABLE` 表示新窗口无法放到虚拟屏，已回滚关闭该窗口/进程，不会返回“已启动但窗口在主屏”。 |
 | posted 输入在 VDD 窗口无效（`unverified`/应用无响应） | 路线 3 的鼠标/键盘/文本只通过 posted/sent 窗口消息：标准 Win32 EDIT/RichEdit 直接键入有 `readback` 校验；Chromium/自绘控件/游戏可能忽略 posted 消息（`unverified` 或 `unverified` 限制说明），请用 `Snapshot(target='vdd')` 复核，必要时用鼠标坐标点击/粘贴或改用应用自身支持的菜单；DirectInput/Raw Input/反作弊游戏不支持，绝不回退物理输入。Win11 Explorer 桌面右键菜单（`Microsoft.UI.Content.PopupWindowSiteBridge`）不支持 posted 鼠标，见工具结果 `limitations`，可尝试 `Shortcut(target='vdd', shortcut='shift+f10')`（修饰键可能受 posted `GetKeyState` 限制）或改用其它工具；Edge/浏览器右键菜单保持支持且不影响普通鼠标点击。posted 键盘消息不更新目标线程 `GetKeyState`，修改键组合快捷键可能被忽略或当作普通键，已通过 fixture/真实 Notepad 记录限制。 |
 | VDD 私有剪贴板与系统剪贴板 | 默认 `Clipboard(target='vdd', mode='set'|'get'|'paste')` 只读写会话私有内存剪贴板，绝不调用 Win32 剪贴板 API；仅显式 `Clipboard(target='vdd', mode='paste', use_system_clipboard=True)` 临时保存/写入/恢复系统剪贴板**文本**（非文本格式不保留、恢复失败返回 `restored=false` 告警），不要用它处理敏感剪贴板内容。`shutdown` 报 `CONTROL_UNAVAILABLE`：`serve --no-preview` 未启动本地控制接口，需不用 `--no-preview` 或改用托盘退出；`SHUTDOWN_TIMEOUT` 时用 `/api/status` 查看残留会话/审批/监控状态。 |
@@ -311,8 +359,8 @@ uv run isolcua-mcp doctor --probe
 ## 7. 升级 / 卸载 / 安全说明
 
 - **升级代码**：`git pull` → `uv sync` → 在 OpenCode 中重启 MCP（重启会话或重新打开 OpenCode）。不全局安装。
-- **不自动提权**：除用户手动安装签名版 MttVDD 驱动外，项目所有操作以当前用户权限运行（显示拓扑 `SetDisplayConfig` 已实测非管理员可用）。
-- **不修改系统策略**：不修改 Test Signing / Secure Boot / 驱动签名强制；不安装/卸载驱动。
+- **运行时不自动提权**：除用户手动安装签名版 MttVDD 驱动和一次性安装受限 VDD 设备 helper 的管理员阶段外，MCP 服务、监控进程和 `.venv` 始终以当前用户权限运行（显示拓扑 `SetDisplayConfig` 已实测非管理员可用），运行时绝不自我提权、绝不弹 UAC、绝不执行用户可写目录中的提权代码。唯一提权常驻组件是 `C:\Program Files\IsolCUA\vdd-helper\`（管理员只读、计划任务最高权限），只响应白名单 `ping/status/enable/disable` 且只能开关白名单中的唯一 VDD PnP 实例；可用 `uninstall-vdd-device-helper.ps1` 卸载（默认先恢复设备 Enabled）。
+- **不修改系统策略**：不修改 Test Signing / Secure Boot / 驱动签名强制；不安装/卸载驱动；不写系统 PATH/启动项（仅按用户明确安装添加计划任务 `IsolCUA VDD Device Helper`）。
 - **运行时产物**：`.runtime/`（日志、拓扑快照、journal、预览 URL/token、临时截图/探针）已被 `.gitignore` 忽略，不要提交。
 - **许可证与第三方声明**：项目根目录 `LICENSE`（MIT）、`THIRD_PARTY_NOTICES.md`、`third_party/windows-mcp/`（上游 Windows-MCP 语义/改编记录与 MIT 声明）、`third_party/virtual-display/`（MttVDD 参考与 MIT 声明）。驱动本体由上游按其许可证分发。
 - **安全边界**：隔离桌面、共享桌面与虚拟桌面VDD都不是安全沙盒（同账号、同文件系统、同网络）；路线 3 仅抓取虚拟显示器，绝不抓取主屏；AI 对真实窗口仅使用 posted/sent 消息输入，不激活用户窗口、不移动物理鼠标键盘、不做 UIA 写入；默认绝不碰系统剪贴板，唯一显式豁免为 `Clipboard(target='vdd', mode='paste', use_system_clipboard=True)` 按次临时保存/写入/恢复系统剪贴板文本。

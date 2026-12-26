@@ -76,16 +76,23 @@ it at any time, and AI yields automatically as soon as the user touches it.
 - **Route 3 — virtual desktop permission (`VirtualDesktop`, VDD):** permission is
   requested for the **whole virtual display**, not a window (when a signed MttVDD
   virtual display is available and the IsolCUA monitor is running).
-  `VirtualDesktop(action='request', scope='observe'|'interact', window_id
-  optional)` asks the user for virtual-desktop permission; with `window_id` it
-  also migrates that window, without it the empty virtual desktop is shared.
+  `VirtualDesktop(action='request', scope='observe'|'interact', window_id or
+  window_ids=[...] optional)` asks the user for virtual-desktop permission; with
+  `window_id` (or batch `window_ids`) it also migrates those windows, without it
+  the empty virtual desktop is shared.
   Once the initial virtual-desktop permission is approved, the whole virtual
   display is the authorized AI workspace: all non-shell windows on it (any
   process) may be observed and receive posted input. `VirtualDesktop(action=
-  'attach_window', window_id=...)` immediately migrates/authorizes any user
-  window (no second confirmation; minimized or hidden windows are restored
-  directly onto the VDD while their original placement is journaled);
-  `detach_window` restores one window; `minimize_window` / `maximize_window` /
+  'attach_window', window_id=... | window_ids=[...])` immediately
+  migrates/authorizes any user window (no second confirmation; minimized or
+  hidden windows are restored directly onto the VDD while their original
+  placement is journaled; batch returns per-window results);
+  `detach_window` restores one migrated window (or `window_ids` batch) back to
+  its original physical placement while the session stays active — it only
+  accepts windows listed in `moved_windows`, never AI-launched or native VDD
+  windows (use `close_window` or release), and a returned window is not
+  re-adopted by same-PID adoption nor treated as `app_window_opened`;
+  `minimize_window` / `maximize_window` /
   `restore_window` / `close_window` operate on VDD windows via posted
   `WM_SYSCOMMAND`/`WM_CLOSE`; `launch` starts an app directly on the virtual
   display (`executable`/`name`/`folder_path`; hidden spawn, placed on the VDD and
@@ -94,7 +101,14 @@ it at any time, and AI yields automatically as soon as the user touches it.
   original placement/rect and immediately detaches the virtual display once no
   VDD request/approval/active session remains (AI-launched windows/processes are
   left running and Windows moves them to the physical desktop; restore failures
-  keep a retryable `restore_failed` session). The whole virtual monitor supports
+  keep a retryable `restore_failed` session with the display and VDD PnP device
+  left enabled for retry). Because the MttVDD driver always enumerates at least
+  one monitor, the default `WMIS_VDD_DEVICE_GATE=auto` also disables the VDD PnP
+  device while idle through a restricted one-time-installed helper (so Win+P or
+  reboot cannot revive the dormant virtual monitor), re-enabling it only while
+  Route 3 needs it; without the helper auto mode falls back to topology-only
+  lifecycle and exposes `device_gate.gate_mode="topology-fallback"` + `hint`.
+  The whole virtual monitor supports
   the full posted input engine: `Click(hold_ms)` (long press; presses directly
   without a prior hover move so Chromium's immediate `WM_MOUSELEAVE` cannot cancel
   page long-press timers such as Bilibili's one-click triple like; corrected
@@ -322,6 +336,9 @@ OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
 | `WMIS_SHARED_CONSENT_SECONDS` | `10` | 共享窗口申请倒计时；到期且未被拒绝时自动共享（路线 3 含窗口迁移同样适用，之后仍按用户优先规则自动让位） |
 | `WMIS_VDD_MODE` | `prefer` | 路线 3 虚拟桌面（VDD）开关：`prefer`/`require` 在安全 VDD + WGC 可用时允许 `VirtualDesktop` 请求（不可用返回 `VDD_UNAVAILABLE` 并提示路线 2；不静默抓主屏/回退）；`off` 禁用路线 3，`ShareWindow` 路线 2 始终可用 |
 | `WMIS_VDD_LIFECYCLE` | `monitor` | VDD 按需挂载策略：`monitor`（监控进程存活期间挂载，退出/停止/崩溃恢复移除）/ `always`（不改拓扑，驱动常驻显示）/ `visible`（仅监控窗口可见且未最小化时挂载） |
+| `WMIS_VDD_DEVICE_GATE` | `auto` | VDD PnP 设备门控（仅 `monitor/visible` 托管模式生效）：`auto`（helper 在线则空闲禁用 VDD 设备、Route 3 前启用；未安装则退回 `topology-fallback` 并在状态暴露 hint）/ `helper`（强制要求受限 helper，否则 `VDD_UNAVAILABLE` + 安装提示）/ `topology`/`off`（旧行为，仅 `SetDisplayConfig` detach，不探测/不操作设备） |
+| `WMIS_VDD_DEVICE_ENABLE_TIMEOUT` | `10` | 启用 VDD PnP 设备后等待设备 `Status=OK`（以及子显示器枚举，若 `WMIS_VDD_DEVICE_REQUIRE_CHILD=true`）的超时秒数（1–60） |
+| `WMIS_VDD_DEVICE_REQUIRE_CHILD` | `true` | 启用设备后是否要求 MttVDD 子显示器设备已枚举并启动为就绪条件 |
 | `WMIS_VDD_DISPLAY_DEVICE` / `WMIS_VDD_WIDTH` / `WMIS_VDD_HEIGHT` | `""` / `1920` / `1080` | 可选：显式指定虚拟显示器设备名与推荐分辨率（空 = 自动选择通过安全校验的非主屏虚拟显示器） |
 | `WMIS_SCREENSHOT_SCALE` | `1.0` | 截图缩放（0.1–1.0） |
 | `WMIS_MAX_IMAGE_SIZE` | `1920x1080` | 截图输出上限 |
@@ -389,21 +406,23 @@ CONTRIBUTING.md / SECURITY.md
 
 ## 路线 3：虚拟桌面VDD（虚拟桌面（VDD））权限模式（推荐升级项）
 
-> **必须先安装驱动才能使用**：路线 3 依赖用户手动安装的已签名 **Virtual-Display-Driver（MttVDD）** 驱动。本项目和 `isolcua-mcp` **不包含、不自动安装、不自动提权、也不会修改系统策略/Test Signing/Secure Boot**。路线 3 是三条路线里系统侵入最重的，这也是它不能取代路线 2 的原因：未安装驱动或未启用虚拟显示器时，`VirtualDesktop` 返回明确的 `VDD_UNAVAILABLE` 并提示改用路线 2 `ShareWindow`（绝不静默抓主屏或回退）；`WMIS_VDD_MODE=off` 完全禁用虚拟桌面路径。
+> **必须先安装驱动才能使用**：路线 3 依赖用户手动安装的已签名 **Virtual-Display-Driver（MttVDD）** 驱动。本项目和 `isolcua-mcp` **不包含、不自动安装驱动、运行时绝不自动提权/弹 UAC、也不会修改系统策略/Test Signing/Secure Boot**。唯一可选的提权组件是用户**一次性手动**以管理员 PowerShell 安装的受限 VDD 设备 helper（`scripts/install-vdd-device-helper.ps1`：`C:\Program Files\IsolCUA\vdd-helper\` 仅管理员可写 + 当前用户只读执行，计划任务 `IsolCUA VDD Device Helper` 最高权限运行，命名管道 `\\.\pipe\wmis-vdd-device-helper` 仅当前用户可访问，白名单命令 `ping/status/enable/disable`，只能开关安装时确认的唯一 `Virtual Display Driver` PnP 实例）；MCP 服务本体、监控进程和 `.venv` 仍以普通用户运行，运行时通过受限管道调用 helper，不发自身提权、不弹 UAC、不执行用户可写目录代码。路线 3 是三条路线里系统侵入最重的，这也是它不能取代路线 2 的原因：未安装驱动或未启用虚拟显示器时，`VirtualDesktop` 返回明确的 `VDD_UNAVAILABLE` 并提示改用路线 2 `ShareWindow`（绝不静默抓主屏或回退）；`WMIS_VDD_MODE=off` 完全禁用虚拟桌面路径。
 
 **路径分层**：路线 2 `ShareWindow` 保持窗口级共享（`placement='keep'`；`auto`/`virtual` 显式报错并提示改用 `VirtualDesktop`）。路线 3 的权限与操作单元是**整个虚拟桌面（虚拟显示器）**：`VirtualDesktop(action='request')` 申请虚拟桌面权限，`target="vdd"` 操作；不再以锚点窗口为会话中心。条件允许时推荐路线 3：被遮挡的 Chromium/动态页面仍能持续产生新帧，并可操作系统级弹窗/菜单/对话框。
 
 - **驱动要求**：先从 [Virtual-Display-Driver Releases](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) 手动下载签名版并安装（管理员/UAC）；项目只读探测已安装驱动，不打包也不自动安装；详细部署步骤见 [docs/deployment.md](docs/deployment.md)；
-- **按需挂载（默认 `WMIS_VDD_LIFECYCLE=monitor`）**：虚拟显示器只在 IsolCUA 监控进程运行期间通过 Windows 显示拓扑 API（`SetDisplayConfig`，非管理员）挂载；监控退出（托盘「退出」/`IsolationControl stop`/服务停止/监控进程退出）或崩溃恢复时从活动拓扑移除，避免平时鼠标滑入虚拟桌面。`always` 保留旧行为（不改拓扑），`visible` 为可选增强（窗口隐藏到托盘即移除）；
+- **按需挂载（默认 `WMIS_VDD_LIFECYCLE=monitor`）**：虚拟显示器只在 Route 3 需要时通过 Windows 显示拓扑 API（`SetDisplayConfig`，非管理员）挂载；监控退出（托盘「退出」/`IsolationControl stop`/服务停止/监控进程退出）/最后一个 VDD 会话释放或崩溃恢复时从活动拓扑移除，避免平时鼠标滑入虚拟桌面。`always` 保留旧行为（不改拓扑、不操作设备），`visible` 为可选增强（窗口隐藏到托盘即移除）；
+- **VDD 设备门控（默认 `WMIS_VDD_DEVICE_GATE=auto`）**：MttVDD 驱动只要 PnP 设备启用就至少枚举 1 个虚拟显示器（驱动源码/管道无 unplug 命令），只做 `SetDisplayConfig` detach 时用户按 `Win+P → 扩展` 或重启会再次把虚拟屏拉回活动拓扑。安装受限 helper 后，IsolCUA 全生命周期接管 `ROOT\DISPLAY\0000`（`Virtual Display Driver`）：空闲/最后一个 VDD 会话结束时按 **先还原迁移窗口 → 再验证拓扑 detach → 最后禁用 PnP 设备** 的顺序停用；`VirtualDesktop(request)` 前先启用设备并等待 `Status=OK` + 子显示器枚举就绪，再挂载拓扑（兼容启用后 Windows 自动激活 VDD 与目标 ID 变化后的动态重建）。`restore_failed` 或 `.runtime/vdd-journal.json` 仍有未还原失败条目时**绝不静默 detach/禁用设备**，保留 VDD 与设备启用可重试并暴露错误。helper 未安装/未运行时 `auto` 退回旧拓扑行为并暴露 `device_gate.gate_mode="topology-fallback"` + `hint`；`WMIS_VDD_DEVICE_GATE=helper` 强制要求 helper（否则 `VDD_UNAVAILABLE` 含安装提示）；`topology`/`off` 不探测/不操作设备；`always` 不操作设备。安装命令（仅一次，管理员 PowerShell）：`powershell -ExecutionPolicy Bypass -File scripts\install-vdd-device-helper.ps1`；卸载 `scripts\uninstall-vdd-device-helper.ps1`（默认先恢复设备 Enabled，`-Status` 只读检查）；
 - 在 Windows 设置中配置一块**非主屏、扩展模式、与物理屏不重叠**的虚拟显示器（推荐 1920x1080 @ 60Hz、100% 缩放）；`monitor` 模式下监控启动时会按保存的拓扑自动挂载/恢复位置（如 `2560,0`）；
-- `VirtualDesktop(action='request', scope='observe'|'interact', window_id=可选)`：监控窗口自动唤起并显示 **10 秒倒计时**与“允许使用虚拟桌面 / 拒绝虚拟桌面”；初始权限仍需用户批准（AI 不能自行批准）；若无 `window_id` 则授权空虚拟桌面，若带 `window_id` 则同时迁移该窗口。批准后整个虚拟桌面即为 AI 授权工作区：
-  - `VirtualDesktop(action='attach_window', window_id=...)` **免二次确认、立即生效**，可将任意用户窗口（任意进程）迁入 VDD；最小化/隐藏窗口会直接还原并放到 VDD，原始最小化/隐藏状态与原位置保存在 journal，释放/收回时按原状态还原；
+- `VirtualDesktop(action='request', scope='observe'|'interact', window_id=可选, window_ids=[...]=可选)`：监控窗口自动唤起并显示 **10 秒倒计时**与“允许使用虚拟桌面 / 拒绝虚拟桌面”；初始权限仍需用户批准（AI 不能自行批准）；若无窗口参数则授权空虚拟桌面，若带 `window_id` 或批量 `window_ids`（与 `window_id` 互斥，也接受 JSON 列表字符串）则同时迁移这些窗口：全部候选先校验（任一非法整体失败且不产生 pending），监控审批提示列出多窗口标题/exe/PID 摘要，批准后逐窗迁入并返回逐窗结果（个别失败不回滚已成功窗口，不阻塞其他窗口）；批准后整个虚拟桌面即为 AI 授权工作区：
+  - `VirtualDesktop(action='attach_window', window_id=... | window_ids=[...])` **免二次确认、立即生效**，可将任意用户窗口（任意进程）迁入 VDD；最小化/隐藏窗口会直接还原并放到 VDD，原始最小化/隐藏状态与原位置保存在 journal，释放/收回时按原状态还原；`window_ids` 批量返回 `windows:[{window_id,hwnd,ok,status,error,code}]` 与 `attached_count/already_allowed_count/failed_count`，单窗旧格式保持不变；
+  - `VirtualDesktop(action='detach_window', window_id=... | window_ids=[...], session_id=可选)` 可把**已迁入窗口**（`moved_windows`）单个/批量返还到原物理位置而不结束 VDD 会话：仅接受由 `attach_window`/`request` 从物理桌面迁入的窗口；AI `launch` 的窗口或本就在 VDD 上的窗口明确报 `UNSUPPORTED_INTERACTION`（提示用 `close_window` 或整收回）；返还成功的窗口记入会话 `returned_windows`/`returned_window_ids`，同 PID 多窗口时该窗口不会被自动采纳逻辑拉回，也不会误触发 `WINDOW_YIELDED`，后续显式 `attach_window` 重新迁入会清除标记；审计 `VirtualDesktop:detach_window`（`source=ai|user_click`）并发出 `vdd_detach_window` 事件；监控窗口在 VDD 会话激活时显示「返还窗口」下拉与「返还所选窗口」按钮（仅列 `moved_windows` 不含 launched；失败显示常驻错误条），「收回虚拟桌面」仍整收回全部；
   - VDD 上所有非 shell 窗口（其他进程的已有/新窗口同样）自动 allowed，可观察并接收 z-order 路由的 posted 输入，不再因 foreign 窗口让位；
   - `minimize_window` / `maximize_window` / `restore_window` / `close_window` 对 VDD 窗口执行窗口级操作（posted `WM_SYSCOMMAND` / `WM_CLOSE`）；
   - 迁入窗口若被用户/系统最小化或隐藏，AI 会在评估/操作前自动将其重新显示到 VDD（AI 通过 `minimize_window` 主动最小化的窗口除外，直到 `restore_window`/`maximize_window`/`close_window`）；
   - 同 PID 新窗口在物理桌面打开时自动迁入 VDD；
   - `VirtualDesktop(action='launch', executable|name|folder_path, args, cwd, wait_timeout, session_id)` 在已批准且 `scope='interact'` 的活动会话内直接于 VDD 开窗：优先以 `STARTF_USESHOWWINDOW + SW_HIDE` 启动、在创建后立即放到 VDD、再用 `SW_SHOWNOACTIVATE` 无激活显示（不调用 `SetForegroundWindow`/物理输入）；应用无视隐藏自行显示时如实返回 `flash_observed=true`；新进程的 Job 仅在启动超时/放置失败时清理，**不设 kill-on-close**，收回/释放时不关闭已成功启动的窗口/进程（Explorer 目录启动复用 shell，绝不杀 `explorer.exe`）；`launched_windows`/`launched_pids` 记录在会话 `status` 中，不写入 journal 的还原列表。
-- **收回/释放语义（`release` / 监控「收回虚拟桌面」 / `shutdown` / 托盘退出）**：收回 = 立即关闭虚拟显示器（detach）+ 同步收回控制权限；无活动 VDD 会话/待审批即 detach（即使隔离桌面或监控窗口仍在运行，下次 `request` 自动重新 attach）；被迁移窗口仍按保存的原 placement/rect 还原原位置；AI `launch` 启动的窗口/进程**不主动关闭**，detach 后由 Windows 自动挪到物理桌面继续存在；还原失败的会话保留为 `restore_failed`（journal 保留、approval 记录 `released_at/release_reason`），可再次 `release`/`revoke` 重试；`VirtualDesktop(action='release')` 在 `ok=false` 时抛 `VDD_RESTORE_FAILED`，HTTP `revoke_vdd` 返回 409 + `details`，监控错误条显示失败详情并保留「收回」按钮供重试。
+- **收回/释放语义（`release` / 监控「收回虚拟桌面」 / `shutdown` / 托盘退出）**：收回 = 先还原迁移窗口 → 再立即关闭虚拟显示器（detach，验证通过后）→ 最后禁用 VDD PnP 设备（helper 门控激活时）+ 同步收回控制权限；无活动 VDD 会话/待审批即 detach+禁用设备（即使隔离桌面或监控窗口仍在运行，下次 `request` 自动启用设备并重新 attach）；被迁移窗口仍按保存的原 placement/rect 还原原位置；AI `launch` 启动的窗口/进程**不主动关闭**，detach 后由 Windows 自动挪到物理桌面继续存在；还原失败的会话保留为 `restore_failed`（journal 保留、approval 记录 `released_at/release_reason`，**虚拟显示器与 VDD 设备保持启用/挂载不 detach/不禁用**），可再次 `release`/`revoke` 重试；`VirtualDesktop(action='release')` 在 `ok=false` 时抛 `VDD_RESTORE_FAILED`，HTTP `revoke_vdd` 返回 409 + `details`，监控错误条显示失败详情并保留「收回」按钮供重试；启动 reconcile 在 journal 仍有未还原失败条目不静默 detach/禁用设备，`doctor --vdd-attach-probe` 探测后恢复探测前的设备启用状态。
 - 采集使用 `WgcMonitorSession`（`monitor_index` 1-based EnumDisplayMonitors 顺序，按设备名映射并校验 rect 与帧尺寸）抓整屏，Screenshot/Snapshot/预览同源；同一虚拟显示器只保留一个虚拟桌面会话；整屏捕获不可用时审批失败（不迁窗口、不抓主屏）。
 - 结果暴露 `route="shared-vdd"`、`route_name="虚拟桌面 (Route 3, VDD 整屏共享)"`、`share_mode="virtual-display"`、`capture_backend="wgc-monitor"`、`display`（device/rect/work_rect/attached/monitor_index）、`allowed_pids`、`allowed_windows`、`moved_windows`、`approved_by`、`limitations`；`IsolationStatus.virtual_desktop` 同步返回审批审计（`approval`）与 VDD 生命周期状态（`vdd.lifecycle`）。
 - 释放/收回时恢复所有被迁移窗口的 `WINDOWPLACEMENT`/原矩形并清理 `.runtime/vdd-journal.json`（多窗口记录按 session 存多条，崩溃恢复逐窗还原，部分失败保留失败记录与 `restore_failed` 会话供下次重试）；`VirtualDesktop(action='launch')` 启动的窗口/进程不会被主动关闭，detach 后由 Windows 落到物理桌面。
@@ -411,4 +430,4 @@ CONTRIBUTING.md / SECURITY.md
 - `isolcua-mcp shutdown` CLI：见「快速开始」；与托盘退出等价，不终止 `isolcua-mcp serve` 进程。
 - 已知边界：整屏共享只针对 VDD 虚拟显示器且绝不抓取物理主屏；批准后 VDD 上所有非 shell 窗口（含其他进程）都可观察和接收 posted 输入（这是“整个虚拟桌面权限”的语义，不再有 `foreign_window_on_display` 让位）；同 PID 新窗口迁移失败返回 `WINDOW_YIELDED`（`app_window_opened`）；最小化/隐藏窗口迁入后直接显示在 VDD，AI 主动最小化的 VDD 窗口不会自动恢复直到调用 `restore_window`/`maximize_window`/`close_window`；空虚拟桌面仍可观察/截图；IME 候选窗可能可见但不支持 posted 点击；Windows 虚拟桌面切换（窗口 cloaked，不能迁入 VDD）、`WDA_EXCLUDEFROMCAPTURE`/DRM/独占全屏仍受限；虚拟显示器不是输入/焦点隔离，后台输入仍走 posted 消息（不碰物理键鼠/系统剪贴板，不做 UIA 写入，不抢物理屏前台焦点）。
 
-相关环境变量：`WMIS_VDD_MODE`（`off`/`prefer`/`require`，默认 `prefer`）、`WMIS_VDD_LIFECYCLE`（`monitor`/`always`/`visible`，默认 `monitor`）、`WMIS_VDD_DISPLAY_DEVICE`（默认空 = 自动选择安全虚拟显示器）、`WMIS_VDD_WIDTH`、`WMIS_VDD_HEIGHT`。`isolcua-mcp doctor` 输出 `vdd`（显示器探测）、`vdd.lifecycle`（`attached`/`attach_supported`/`detached_supported`/`lifecycle_mode`/`last_error`/拓扑快照）与 `wgc`；`--vdd-attach-probe` 可做可恢复的挂载/移除探测（默认不改变用户拓扑）。`windows-capture` 是 Python 依赖（由 `uv sync` 安装），但**虚拟显示器驱动必须另行手动安装**。
+相关环境变量：`WMIS_VDD_MODE`（`off`/`prefer`/`require`，默认 `prefer`）、`WMIS_VDD_LIFECYCLE`（`monitor`/`always`/`visible`，默认 `monitor`）、`WMIS_VDD_DEVICE_GATE`（`auto`/`helper`/`topology`/`off`，默认 `auto`）、`WMIS_VDD_DEVICE_ENABLE_TIMEOUT`（默认 `10` 秒）、`WMIS_VDD_DEVICE_REQUIRE_CHILD`（默认 `true`）、`WMIS_VDD_DISPLAY_DEVICE`（默认空 = 自动选择安全虚拟显示器）、`WMIS_VDD_WIDTH`、`WMIS_VDD_HEIGHT`。`isolcua-mcp doctor` 输出 `vdd`（显示器探测）、`vdd.lifecycle`（`attached`/`attach_supported`/`detached_supported`/`lifecycle_mode`/`last_error`/拓扑快照）、`vdd.device_gate`（`gate_mode`/`configured_mode`/`fallback`/`helper_installed`/`helper_online`/`instance_id`/`status`/`disabled`/`enabled`/`child_monitor_present`/`hint` 等）与 `wgc`；`--vdd-attach-probe` 可做可恢复的挂载/移除探测（结束后同时还原探测前设备启用状态；默认不改变用户拓扑）。`isolcua-mcp shutdown` 在门控生效时会等待 `vdd_attached=false` 且设备已禁用并返回 `device` 摘要；`topology/off` 或 `topology-fallback` 跳过设备等待。`windows-capture` 是 Python 依赖（由 `uv sync` 安装），但**虚拟显示器驱动必须另行手动安装**；受限 VDD 设备 helper 也需用户一次性以管理员 PowerShell 运行 `scripts\install-vdd-device-helper.ps1` 安装（详见 `docs/deployment.md`）。

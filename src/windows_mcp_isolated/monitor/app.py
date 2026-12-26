@@ -702,6 +702,7 @@ class MonitorWindow(QMainWindow):
         self._vdd_approval: dict[str, Any] | None = None
         self._vdd_action_pending: dict[str, Any] | None = None
         self._vdd_sessions: list[dict[str, Any]] = []
+        self._vdd_return_signature: tuple[tuple[str, str], ...] | None = None
         self._share_error: str = ""
         self._vdd_error: str = ""
         self._seen_approvals: set[str] = set()
@@ -835,6 +836,28 @@ class MonitorWindow(QMainWindow):
         self.vdd_revoke_btn.clicked.connect(self._on_vdd_revoke)
         self.vdd_revoke_btn.setVisible(False)
         bar.addWidget(self.vdd_revoke_btn)
+
+        # Return one migrated window to its original physical position (session stays active).
+        self.vdd_return_label = QLabel("返还窗口", toolbar)
+        self.vdd_return_label.setToolTip("选择要返还到物理桌面的已迁入窗口")
+        self.vdd_return_label.setVisible(False)
+        bar.addWidget(self.vdd_return_label)
+
+        self.vdd_return_combo = QComboBox(toolbar)
+        self.vdd_return_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.vdd_return_combo.setFixedWidth(150)
+        self.vdd_return_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.vdd_return_combo.setToolTip("虚拟桌面VDD中由 AI 迁入的窗口（不含 AI 启动的窗口）")
+        self.vdd_return_combo.addItem("暂无迁入窗口", "")
+        self.vdd_return_combo.setVisible(False)
+        bar.addWidget(self.vdd_return_combo)
+
+        self.vdd_return_btn = QPushButton("返还所选窗口", toolbar)
+        self.vdd_return_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.vdd_return_btn.setToolTip("把所选窗口还原到原来的物理桌面位置；虚拟桌面会话保持开启")
+        self.vdd_return_btn.clicked.connect(self._on_vdd_return_selected)
+        self.vdd_return_btn.setVisible(False)
+        bar.addWidget(self.vdd_return_btn)
 
         self.share_error_label = QLabel("", toolbar)
         self.share_error_label.setObjectName("shareError")
@@ -1120,14 +1143,36 @@ class MonitorWindow(QMainWindow):
                 )
             else:
                 title = str(req.get("title") or "").strip()
-                suffix = f"：{self.status_label.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 140)}" if title else ""
+                windows = req.get("windows") if isinstance(req.get("windows"), list) else []
+                window_items = [item for item in windows if isinstance(item, dict)]
+                try:
+                    window_count = int(req.get("window_count") or len(window_items) or (1 if str(req.get("window_id") or "") else 0))
+                except (TypeError, ValueError):
+                    window_count = len(window_items)
+                if window_count > 1:
+                    names = [str(item.get("title") or item.get("window_id") or "窗口").strip() for item in window_items]
+                    summary = "、".join(names[:3]) + ("…" if len(names) > 3 else "")
+                    brief = f"{window_count} 个窗口（{summary}）"
+                    suffix = f"：{self.status_label.fontMetrics().elidedText(brief, Qt.TextElideMode.ElideRight, 160)}"
+                else:
+                    suffix = f"：{self.status_label.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 140)}" if title else ""
                 text = f"AI 申请使用虚拟桌面VDD（整屏共享，{scope_text}）{suffix}"
                 tooltip = (
                     "AI 申请使用虚拟桌面VDD权限（路线 3，虚拟显示器 VDD，非 Windows 任务视图虚拟桌面）："
                     "共享整个虚拟显示器画面（整屏采集，含同一应用的弹窗/菜单/对话框）。"
                     "\n只共享虚拟显示器，绝不抓取主屏；批准后整个虚拟桌面VDD是 AI 的授权工作区（虚拟桌面上的非 shell 窗口均可观察和接收 posted 输入），迁入的窗口会在释放/收回时还原。"
                 )
-                if title:
+                if window_count > 1:
+                    lines = [f"允许后会把以下 {window_count} 个窗口临时迁入虚拟显示器，释放/收回时自动还原："]
+                    for item in window_items[:12]:
+                        lines.append(
+                            f"· {item.get('title') or item.get('window_id') or '窗口'}"
+                            f"（{item.get('exe') or '未知程序'}，PID {item.get('pid') or 0}，{item.get('window_id') or ''}）"
+                        )
+                    if len(window_items) > 12:
+                        lines.append(f"… 共 {window_count} 个窗口")
+                    tooltip += "\n" + "\n".join(lines)
+                elif title:
                     tooltip += "\n允许后会把指定窗口临时迁入虚拟显示器，释放/收回时自动还原。"
                 tooltip += "\n虚拟显示器不是输入隔离，输入仍由 AI 后台通道发送。"
             if countdown:
@@ -1265,6 +1310,11 @@ class MonitorWindow(QMainWindow):
         self.vdd_revoke_btn.setEnabled(bool(self._vdd_sessions))
         if self._vdd_sessions:
             self.vdd_revoke_btn.setToolTip("当前虚拟桌面VDD会话：" + "，".join(str(s.get("session_id") or s.get("share_id")) for s in self._vdd_sessions) + "。点击立即收回虚拟桌面（还原迁入窗口）。")
+        vdd_return_visible = bool(self._vdd_sessions)
+        self.vdd_return_label.setVisible(vdd_return_visible)
+        self.vdd_return_combo.setVisible(vdd_return_visible)
+        self.vdd_return_btn.setVisible(vdd_return_visible)
+        self._sync_vdd_return_controls(visible=vdd_return_visible, busy=vdd_busy)
         if self._share_error or self._vdd_error:
             err_text = self._share_error or self._vdd_error
             short = err_text if len(err_text) <= 36 else err_text[:35] + "…"
@@ -1744,7 +1794,11 @@ class MonitorWindow(QMainWindow):
                 title = str(self._vdd_pending.get("title") or self._vdd_pending.get("exe") or "窗口")
                 self.video.show_message(f"AI 申请把窗口迁入虚拟桌面VDD：{title}", 3600)
             else:
-                self.video.show_message("AI 申请使用虚拟桌面VDD（整屏共享）", 3600)
+                try:
+                    wc = int(self._vdd_pending.get("window_count") or 0)
+                except (TypeError, ValueError):
+                    wc = 0
+                self.video.show_message("AI 申请使用虚拟桌面VDD（整屏共享）" + (f" · {wc} 个窗口" if wc > 1 else ""), 3600)
         vdd_sessions_raw = vdd.get("sessions")
         vdd_sessions = [s for s in vdd_sessions_raw if isinstance(s, dict)] if isinstance(vdd_sessions_raw, list) else []
         # Route 2 sessions come from status.shared; any legacy full-display entries that
@@ -2073,7 +2127,7 @@ class MonitorWindow(QMainWindow):
                 self._update_controls()
                 self._refresh_status_text()
                 return
-            if action in {"approve_vdd", "deny_vdd", "revoke_vdd"}:
+            if action in {"approve_vdd", "deny_vdd", "revoke_vdd", "detach_vdd_window"}:
                 self._vdd_action_pending = None
                 self._vdd_error = f"{action} 失败：{short}"
                 self.video.show_message(f"虚拟桌面操作失败：{short}", 8000)
@@ -2118,7 +2172,7 @@ class MonitorWindow(QMainWindow):
         elif action == "deny_vdd":
             self._vdd_action_pending = None
             self._vdd_error = ""
-        elif action == "revoke_vdd":
+        elif action in {"revoke_vdd", "detach_vdd_window"}:
             self._vdd_action_pending = None
             self._vdd_error = ""
         if action in {
@@ -2133,6 +2187,7 @@ class MonitorWindow(QMainWindow):
             "approve_vdd",
             "deny_vdd",
             "revoke_vdd",
+            "detach_vdd_window",
         }:
             status = data.get("status")
             if isinstance(status, dict):
@@ -2239,6 +2294,74 @@ class MonitorWindow(QMainWindow):
 
     def _on_vdd_revoke(self) -> None:
         self.client.post_control("revoke_vdd", source="user_click", timeout=30.0)
+
+    def _vdd_return_candidates(self) -> list[tuple[str, str]]:
+        """Migrated windows that can be returned individually (excludes AI-launched windows)."""
+        out: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for session in self._vdd_sessions:
+            for item in session.get("moved_windows") or []:
+                if not isinstance(item, dict):
+                    continue
+                hwnd = int(item.get("hwnd") or 0)
+                wid = str(item.get("window_id") or (f"win-{hwnd:x}" if hwnd else "")).strip()
+                if not wid or wid in seen:
+                    continue
+                seen.add(wid)
+                title = str(item.get("title") or "").strip()
+                label = (title[:22] + "…") if len(title) > 22 else title
+                out.append((wid, label or wid))
+        return out
+
+    def _sync_vdd_return_controls(self, *, visible: bool, busy: bool) -> None:
+        candidates = self._vdd_return_candidates() if visible else []
+        signature = tuple(candidates)
+        if signature != self._vdd_return_signature:
+            self._vdd_return_signature = signature
+            current = self.vdd_return_combo.currentData()
+            self.vdd_return_combo.blockSignals(True)
+            self.vdd_return_combo.clear()
+            if candidates:
+                for wid, label in candidates:
+                    self.vdd_return_combo.addItem(label, wid)
+                idx = self.vdd_return_combo.findData(current) if current else -1
+                self.vdd_return_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            else:
+                self.vdd_return_combo.addItem("暂无迁入窗口", "")
+            self.vdd_return_combo.blockSignals(False)
+        has_candidates = bool(candidates)
+        self.vdd_return_combo.setEnabled(bool(visible) and has_candidates and not busy)
+        self.vdd_return_btn.setEnabled(bool(visible) and has_candidates and not busy)
+        pending = self._vdd_action_pending if isinstance(self._vdd_action_pending, dict) else {}
+        self.vdd_return_btn.setText("正在返还…" if pending.get("action") == "detach_vdd_window" else "返还所选窗口")
+        if visible:
+            self.vdd_return_combo.setToolTip(
+                "可返还的已迁入窗口：" + "，".join(label for _wid, label in candidates)
+                if candidates
+                else "当前没有可单独返还的已迁入窗口（AI 启动的窗口请用关闭或收回虚拟桌面）。"
+            )
+
+    def _on_vdd_return_selected(self) -> None:
+        if not self._vdd_sessions or self._vdd_action_pending is not None:
+            return
+        wid = str(self.vdd_return_combo.currentData() or "").strip()
+        if not wid:
+            return
+        self._vdd_action_pending = {
+            "action": "detach_vdd_window",
+            "window_id": wid,
+            "acknowledged": True,
+            "sent_at": time.monotonic(),
+        }
+        self._vdd_error = ""
+        self._update_controls()
+        self._refresh_status_text()
+        self.client.post_control(
+            "detach_vdd_window",
+            window_ids=[wid],
+            source="user_click",
+            timeout=30.0,
+        )
 
     def _on_resolution_changed(self, index: int) -> None:
         if self._updating_ui:

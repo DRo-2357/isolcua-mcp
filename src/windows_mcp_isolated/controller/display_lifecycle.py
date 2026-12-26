@@ -10,7 +10,19 @@
 Detach/attach use ``QueryDisplayConfig`` + ``SetDisplayConfig`` (non-admin on Windows 11)
 and only ever manage the virtual-display target; physical monitor layout/resolution and
 the primary monitor are preserved and verified, and any failed apply is rolled back.
-The signed MttVDD driver is never installed/uninstalled and no elevation is requested.
+
+VDD PnP device gate (``WMIS_VDD_DEVICE_GATE``, default ``auto``): the MttVDD driver always
+enumerates at least one monitor while its PnP device is enabled, so ``Win+P`` could bring
+the detached virtual display back.  In managed lifecycle modes the gate disables the
+whitelisted ``Virtual Display Driver`` PnP device while Route 3 is idle and enables it
+again before attaching the topology (restore windows -> detach topology -> disable device).
+
+Elevation policy: the MCP server and monitor process always run as the normal user and
+never self-elevate, never prompt UAC at runtime, and never modify the driver/Test Signing/
+Secure Boot.  The only privileged component is the restricted local helper installed once
+by the user from an elevated PowerShell (``scripts/install-vdd-device-helper.ps1``); it can
+only enable/disable the single whitelisted VDD PnP instance.  The signed MttVDD driver is
+never installed/uninstalled.
 """
 
 from __future__ import annotations
@@ -26,7 +38,8 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from windows_mcp_isolated.config import Settings
-from windows_mcp_isolated.controller.virtual_display import probe_virtual_display, snapshot_topology
+from windows_mcp_isolated.controller.vdd_device import VddDeviceGate
+from windows_mcp_isolated.controller.virtual_display import VddJournal, journal_path, probe_virtual_display, snapshot_topology
 from windows_mcp_isolated.runtime import desktop_api as api
 
 logger = logging.getLogger("wmis.lifecycle")
@@ -522,6 +535,7 @@ class VddTopologyController:
         backend: TopologyBackend | None = None,
         probe_fn: Any = None,
         topology_fn: Any = None,
+        device_gate: Any = None,
     ) -> None:
         self.settings = settings
         self.backend: TopologyBackend = backend or WinDisplayConfigBackend()
@@ -535,6 +549,8 @@ class VddTopologyController:
         self._op_lock = threading.RLock()
         self._state_path = settings.runtime_path / VDD_TOPOLOGY_NAME
         self._last_error = ""
+        # VDD PnP device gate (restricted helper); injectable for tests.
+        self.device_gate = device_gate if device_gate is not None else VddDeviceGate(settings)
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -706,6 +722,54 @@ class VddTopologyController:
                 continue
         return names
 
+    def _journal_restore_failures(self) -> list[str]:
+        """Sessions in the crash-recovery journal that still have unresolved restore failures."""
+        try:
+            entries = VddJournal(journal_path(self.settings)).load()
+        except Exception:
+            return []
+        failed: list[str] = []
+        for entry in entries:
+            session_id = str(entry.get("session_id") or entry.get("share_id") or "?")
+            bad = bool(entry.get("reconcile_failure")) or str(entry.get("phase") or "") == "restore_failed"
+            if not bad:
+                for record in VddJournal.window_records(entry):
+                    if (
+                        record.get("reconcile_failure")
+                        or record.get("restore_failure")
+                        or str(record.get("phase") or "") == "restore_failed"
+                    ):
+                        bad = True
+                        break
+            if bad:
+                failed.append(session_id)
+        return failed
+
+    def _device_gate_status(self) -> dict[str, Any]:
+        try:
+            return self.device_gate.status()
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "configured_mode": str(getattr(self.settings, "vdd_device_gate", "auto") or "auto"),
+                "gate_mode": "error",
+                "operational": False,
+                "fallback": False,
+                "last_action": "",
+                "last_error": str(exc),
+                "error": str(exc),
+                "hint": "",
+            }
+
+    def _best_effort_disable_after_failed_attach(self, gate_res: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not self.managed or not isinstance(gate_res, dict):
+            return None
+        if not (gate_res.get("enabled_by_gate") or gate_res.get("changed")):
+            return None
+        try:
+            return self.device_gate.ensure_disabled(source="attach_rollback")
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "skipped": False, "fallback": False, "changed": False, "error": str(exc), "hint": ""}
+
     # ------------------------------------------------------------------ public API
     def status(self) -> dict[str, Any]:
         file_data = self._load_file()
@@ -729,6 +793,7 @@ class VddTopologyController:
                 rect = dict(file_data.get("rect") or {})
         else:
             device, rect = self._devices_rect(file_data)
+        device_gate = self._device_gate_status()
         return {
             "attached": attached,
             "supported": supported,
@@ -741,6 +806,7 @@ class VddTopologyController:
             "original_topology": list(file_data.get("original_topology") or []),
             "topology_snapshot": self._live_monitors(),
             "state_file": str(self._state_path),
+            "device_gate": device_gate,
         }
 
     def _wait_attached(self, expect: bool, timeout_s: float = 2.5) -> dict[str, Any]:
@@ -773,6 +839,49 @@ class VddTopologyController:
                 return {**self.status(), "ok": True, "noop": True}
             if self.lifecycle_mode == "always" and not force:
                 return {**self.status(), "ok": True, "noop": True}
+            device_managed = bool(self.managed)
+            monitors_pre = self._live_monitors()
+            pre_active_cfg = self._query_safe(QDC_ONLY_ACTIVE_PATHS)
+            pre_active_vdd = self._vdd_paths(pre_active_cfg.get("paths") or [])
+            gate_res: dict[str, Any] = {
+                "ok": True,
+                "skipped": True,
+                "fallback": False,
+                "changed": False,
+                "enabled_by_gate": False,
+                "gate_mode": "",
+                "error": "",
+                "hint": "",
+            }
+            if device_managed:
+                gate_res = self.device_gate.ensure_enabled(source="attach")
+                if not gate_res.get("ok"):
+                    self._last_error = f"VDD device enable failed: {gate_res.get('error') or 'device gate unavailable'}"
+                    file_data_err = self._load_file()
+                    file_data_err["last_error"] = self._last_error
+                    self._save_file(file_data_err)
+                    return {
+                        **self.status(),
+                        "ok": False,
+                        "error": self._last_error,
+                        "device_action": gate_res,
+                        "device_gate": gate_res,
+                    }
+
+            def _failure(extra: dict[str, Any] | None = None) -> dict[str, Any]:
+                out: dict[str, Any] = {
+                    **self.status(),
+                    "ok": False,
+                    "error": self._last_error,
+                    "device_action": gate_res,
+                }
+                rollback_res = self._best_effort_disable_after_failed_attach(gate_res)
+                if rollback_res is not None:
+                    out["device_rollback"] = rollback_res
+                if extra:
+                    out.update(extra)
+                return out
+
             active_cfg = self._query_safe(QDC_ONLY_ACTIVE_PATHS)
             all_cfg = self._query_safe(QDC_ALL_PATHS)
             active_paths = active_cfg.get("paths") or []
@@ -784,9 +893,13 @@ class VddTopologyController:
                 probe = self._wait_probe(True, 1.0)
                 device = self.backend.source_name(active_vdd[0])
                 monitors = self._live_monitors()
+                vdd_names = self._vdd_device_names(active_vdd)
+                physical_ok = _physical_preserved(monitors_pre, monitors, vdd_names)
                 rect = next((dict(m.get("rect") or {}) for m in monitors if str(m.get("device", "")).lower() == device.lower()), {})
-                # Update the recorded config if the active layout is safe; never touch unsafe layouts.
-                if probe.get("available"):
+                # Accept an already-active layout only when the probe is safe and the physical
+                # monitor layout is unchanged (e.g. Windows auto-activated the VDD when its PnP
+                # device was just re-enabled).
+                if probe.get("available") and physical_ok:
                     vdd_cfg = _compact_config(active_paths, active_modes, [i for i, p in enumerate(active_paths) if _is_vdd_info(self._target_info(p))])
                     file_data.update(
                         {
@@ -804,42 +917,75 @@ class VddTopologyController:
                         }
                     )
                     if not file_data.get("original_topology"):
-                        file_data["original_topology"] = [m for m in monitors if str(m.get("device", "")).lower() != device.lower()]
+                        file_data["original_topology"] = [
+                            m for m in monitors if str(m.get("device", "")).lower() not in {n.lower() for n in vdd_names}
+                        ]
                     self._save_file(file_data)
                     self._last_error = ""
-                    return {**self.status(), "ok": True}
-                self._last_error = f"virtual display is active but not safe: {probe.get('reason') or 'unsafe'}"
+                    return {**self.status(), "ok": True, "device_action": gate_res}
+                reasons: list[str] = []
+                if not probe.get("available"):
+                    reasons.append(f"not safe: {probe.get('reason') or 'unsafe'}")
+                if not physical_ok:
+                    reasons.append("physical display layout changed")
+                # If the VDD became active merely because this call re-enabled the device,
+                # roll the topology back before reporting the failure.
+                if not pre_active_vdd:
+                    keep = [i for i, p in enumerate(active_paths) if not _is_vdd_info(self._target_info(p))]
+                    physical_cfg = _compact_config(active_paths, active_modes, keep)
+                    try:
+                        err = self.backend.set_config(physical_cfg["paths"], physical_cfg["modes"], SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_ALLOW_CHANGES)
+                    except Exception:  # noqa: BLE001
+                        err = -1
+                    if err == 0:
+                        self._wait_attached(False, 2.0)
+                self._last_error = f"virtual display is active but {'; '.join(reasons) or 'unsafe'}"
                 file_data["last_error"] = self._last_error
                 self._save_file(file_data)
-                return {**self.status(), "ok": False, "error": self._last_error}
+                return _failure()
 
             physical_paths = [p for i, p in enumerate(active_paths) if not _is_vdd_info(self._target_info(p))]
             keep = [i for i, p in enumerate(active_paths) if not _is_vdd_info(self._target_info(p))]
             physical_cfg = _compact_config(active_paths, active_modes, keep)
-            vdd_cfg = self._saved_vdd_config(file_data, all_cfg.get("paths") or [])
+
+            def _resolve_vdd_config(cfg: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]] | None:
+                saved = self._saved_vdd_config(file_data, cfg.get("paths") or [])
+                if saved is not None:
+                    return saved
+                return self._dynamic_vdd_config(file_data, cfg.get("paths") or [], physical_paths)
+
+            vdd_cfg = _resolve_vdd_config(all_cfg)
             if vdd_cfg is None:
-                vdd_cfg = self._dynamic_vdd_config(file_data, all_cfg.get("paths") or [], physical_paths)
+                # After Enable-PnpDevice the adapter/target may take a moment to enumerate.
+                deadline = time.monotonic() + 2.5
+                while vdd_cfg is None and time.monotonic() < deadline:
+                    time.sleep(0.12)
+                    all_cfg = self._query_safe(QDC_ALL_PATHS)
+                    vdd_cfg = _resolve_vdd_config(all_cfg)
             if vdd_cfg is None:
                 self._last_error = "virtual display target path or preferred mode is unavailable"
+                if gate_res.get("hint"):
+                    self._last_error += f" ({gate_res.get('hint')})"
                 file_data["last_error"] = self._last_error
+                file_data["attached"] = False
                 self._save_file(file_data)
-                return {**self.status(), "ok": False, "error": self._last_error}
+                return _failure()
             merged = _merge_config(physical_cfg, vdd_cfg)
-            monitors_before = self._live_monitors()
-            physical_before = [m for m in monitors_before if not any(k in str(m.get("device", "")).lower() for k in ("mtt", "vdd"))]
+            monitors_before = monitors_pre
             err = self.backend.set_config(merged["paths"], merged["modes"], SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_ALLOW_CHANGES)
             if err != 0:
                 self._last_error = f"SetDisplayConfig attach failed err={err}"
                 file_data["last_error"] = self._last_error
                 file_data["attached"] = False
                 self._save_file(file_data)
-                return {**self.status(), "ok": False, "error": self._last_error}
+                return _failure()
             active_after = self._wait_attached(True, 2.5)
             probe = self._wait_probe(True, 2.5)
             monitors_after = self._live_monitors()
             vdd_after = self._vdd_paths(active_after.get("paths") or [])
             attached_ok = bool(vdd_after) and bool(probe.get("available"))
-            physical_ok = _physical_preserved(monitors_before, monitors_after, self._vdd_device_names(vdd_after))
+            vdd_names_after = self._vdd_device_names(vdd_after)
+            physical_ok = _physical_preserved(monitors_before, monitors_after, vdd_names_after)
             if not attached_ok or not physical_ok:
                 # Roll back to the original active configuration.
                 self.backend.set_config(active_paths, active_modes, SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_ALLOW_CHANGES)
@@ -849,9 +995,12 @@ class VddTopologyController:
                 file_data["last_error"] = self._last_error
                 file_data["attached"] = False
                 self._save_file(file_data)
-                return {**self.status(), "ok": False, "error": self._last_error}
+                return _failure()
             device = self.backend.source_name(vdd_after[0]) or str(file_data.get("device") or "")
             rect = next((dict(m.get("rect") or {}) for m in monitors_after if str(m.get("device", "")).lower() == device.lower()), {})
+            physical_before = [
+                m for m in monitors_before if str(m.get("device", "")).lower() not in {n.lower() for n in vdd_names_after}
+            ]
             # Save the exact VDD path/modes that produced the working layout.
             working_vdd = _compact_config(active_after.get("paths") or [], active_after.get("modes") or [], [i for i, p in enumerate(active_after.get("paths") or []) if _is_vdd_info(self._target_info(p))])
             file_data.update(
@@ -872,7 +1021,7 @@ class VddTopologyController:
             )
             self._save_file(file_data)
             self._last_error = ""
-            return {**self.status(), "ok": True}
+            return {**self.status(), "ok": True, "device_action": gate_res}
 
     def detach(self, *, force: bool = False) -> dict[str, Any]:
         with self._op_lock:
@@ -880,6 +1029,40 @@ class VddTopologyController:
                 return {**self.status(), "ok": True, "noop": True}
             if self.lifecycle_mode == "always" and not force:
                 return {**self.status(), "ok": True, "noop": True}
+            device_managed = bool(self.managed)
+            if device_managed:
+                failures = self._journal_restore_failures()
+                if failures:
+                    # Never detach or disable the device while migrated windows are still
+                    # unresolved in the crash-recovery journal; keep the session retryable.
+                    self._last_error = (
+                        "detach refused: unresolved VDD window restore failures in journal "
+                        f"(sessions={', '.join(failures)}); virtual display and device left intact for retry"
+                    )
+                    file_data_fail = self._load_file()
+                    file_data_fail["last_error"] = self._last_error
+                    self._save_file(file_data_fail)
+                    return {
+                        **self.status(),
+                        "ok": False,
+                        "error": self._last_error,
+                        "journal_restore_failed": True,
+                        "restore_failed_sessions": failures,
+                    }
+
+            def _disable_device() -> dict[str, Any]:
+                if not device_managed:
+                    return {
+                        "ok": True,
+                        "skipped": True,
+                        "fallback": False,
+                        "changed": False,
+                        "gate_mode": self.lifecycle_mode,
+                        "error": "",
+                        "hint": "",
+                    }
+                return self.device_gate.ensure_disabled(source="detach")
+
             active_cfg = self._query_safe(QDC_ONLY_ACTIVE_PATHS)
             active_paths = active_cfg.get("paths") or []
             active_modes = active_cfg.get("modes") or []
@@ -888,10 +1071,16 @@ class VddTopologyController:
             file_data = self._load_file()
             now = time.time()
             if not active_vdd:
-                file_data.update({"lifecycle_mode": self.lifecycle_mode, "attached": False, "last_error": "", "updated_at": now})
+                gate_res = _disable_device()
+                if gate_res.get("ok"):
+                    file_data.update({"lifecycle_mode": self.lifecycle_mode, "attached": False, "last_error": "", "updated_at": now})
+                    self._save_file(file_data)
+                    self._last_error = ""
+                    return {**self.status(), "ok": True, "already_detached": True, "device_action": gate_res}
+                self._last_error = f"virtual display detached but device disable failed: {gate_res.get('error') or 'device gate failed'}"
+                file_data.update({"lifecycle_mode": self.lifecycle_mode, "attached": False, "last_error": self._last_error, "updated_at": now})
                 self._save_file(file_data)
-                self._last_error = ""
-                return {**self.status(), "ok": True, "already_detached": True}
+                return {**self.status(), "ok": False, "already_detached": True, "error": self._last_error, "device_action": gate_res}
             monitors_before = self._live_monitors()
             vdd_devices = self._vdd_device_names(active_vdd)
             vdd_cfg = _compact_config(active_paths, active_modes, [i for i, is_v in enumerate(active_vdd_flags) if is_v])
@@ -915,6 +1104,7 @@ class VddTopologyController:
             )
             err = self.backend.set_config(physical_cfg["paths"], physical_cfg["modes"], SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_ALLOW_CHANGES)
             if err != 0:
+                # Topology is still attached: never disable the device in this state.
                 self._last_error = f"SetDisplayConfig detach failed err={err}"
                 file_data.update({"attached": True, "last_error": self._last_error})
                 self._save_file(file_data)
@@ -924,7 +1114,8 @@ class VddTopologyController:
             monitors_after = self._live_monitors()
             physical_ok = _physical_preserved([m for m in monitors_before if str(m.get("device", "")).lower() not in {d.lower() for d in vdd_devices}], monitors_after, vdd_devices)
             if still_attached or not physical_ok:
-                # Roll back to the original active config so the user's desktop is intact.
+                # Roll back to the original active config so the user's desktop is intact;
+                # the device stays enabled because the topology is still attached.
                 self.backend.set_config(active_paths, active_modes, SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_ALLOW_CHANGES)
                 self._wait_attached(True, 2.0)
                 reason = "virtual display is still attached" if still_attached else "physical display layout changed"
@@ -932,10 +1123,17 @@ class VddTopologyController:
                 file_data.update({"attached": True, "last_error": self._last_error})
                 self._save_file(file_data)
                 return {**self.status(), "ok": False, "error": self._last_error}
+            # Topology detach is verified: now disable the VDD PnP device so Win+P cannot revive it.
+            gate_res = _disable_device()
+            if not gate_res.get("ok"):
+                self._last_error = f"virtual display detached but device disable failed: {gate_res.get('error') or 'device gate failed'}"
+                file_data.update({"lifecycle_mode": self.lifecycle_mode, "attached": False, "last_error": self._last_error, "updated_at": now})
+                self._save_file(file_data)
+                return {**self.status(), "ok": False, "error": self._last_error, "device_action": gate_res}
             file_data.update({"lifecycle_mode": self.lifecycle_mode, "attached": False, "last_error": "", "updated_at": now})
             self._save_file(file_data)
             self._last_error = ""
-            return {**self.status(), "ok": True}
+            return {**self.status(), "ok": True, "device_action": gate_res}
 
     def ensure_state(self, monitor_running: bool, monitor_visible: bool | None = None, *, force: bool = False) -> dict[str, Any]:
         with self._op_lock:
@@ -959,22 +1157,76 @@ class VddTopologyController:
                 return self.status()
             if self.lifecycle_mode == "always":
                 return self.status()
+            failures = self._journal_restore_failures()
+            if failures:
+                # Do not silently detach/disable while windows still need restoring.
+                self._last_error = (
+                    "VDD startup reconcile skipped: unresolved window restore failures in journal "
+                    f"(sessions={', '.join(failures)}); virtual display and device left intact for retry"
+                )
+                file_data = self._load_file()
+                file_data["last_error"] = self._last_error
+                self._save_file(file_data)
+                return {
+                    **self.status(),
+                    "ok": False,
+                    "error": self._last_error,
+                    "journal_restore_failed": True,
+                    "restore_failed_sessions": failures,
+                }
             st = self.status()
             if st.get("attached"):
                 return self.detach(force=True)
-            return st
+            gate_res = self.device_gate.ensure_disabled(source="reconcile_startup")
+            if not gate_res.get("ok"):
+                self._last_error = f"VDD startup reconcile could not disable device: {gate_res.get('error') or 'device gate failed'}"
+                file_data = self._load_file()
+                file_data["last_error"] = self._last_error
+                self._save_file(file_data)
+                return {**self.status(), "ok": False, "error": self._last_error, "device_action": gate_res}
+            return {**self.status(), "ok": True, "device_action": gate_res}
 
     def attach_probe_restore(self) -> dict[str, Any]:
-        """Temporarily toggle the VDD target and restore the original attached state."""
+        """Temporarily toggle the VDD target and restore the original attached and device state."""
         with self._op_lock:
             was_attached = bool(self.status().get("attached"))
+            was_device_enabled: bool | None = None
+            if self.managed:
+                try:
+                    was_device_enabled = self.device_gate.is_enabled()
+                except Exception:  # noqa: BLE001
+                    was_device_enabled = None
             if was_attached:
                 det = self.detach(force=True)
                 att = self.attach(force=True)
-                return {"was_attached": True, "detach_ok": bool(det.get("ok")), "attach_ok": bool(att.get("ok")), "status": self.status()}
-            att = self.attach(force=True)
-            det = self.detach(force=True)
-            return {"was_attached": False, "attach_ok": bool(att.get("ok")), "detach_ok": bool(det.get("ok")), "status": self.status()}
+                result: dict[str, Any] = {
+                    "was_attached": True,
+                    "detach_ok": bool(det.get("ok")),
+                    "attach_ok": bool(att.get("ok")),
+                }
+            else:
+                att = self.attach(force=True)
+                det = self.detach(force=True)
+                result = {
+                    "was_attached": False,
+                    "attach_ok": bool(att.get("ok")),
+                    "detach_ok": bool(det.get("ok")),
+                }
+            result["was_device_enabled"] = was_device_enabled
+            device_restore: dict[str, Any] | None = None
+            if self.managed and was_device_enabled is not None:
+                if was_device_enabled:
+                    device_restore = self.device_gate.ensure_enabled(source="probe_restore")
+                else:
+                    device_restore = self.device_gate.ensure_disabled(source="probe_restore")
+                result["device_restore_ok"] = bool(device_restore.get("ok"))
+                result["device_restore"] = device_restore
+            try:
+                result["restored_device_enabled"] = self.device_gate.is_enabled() if self.managed else None
+            except Exception:  # noqa: BLE001
+                result["restored_device_enabled"] = None
+            result["status"] = self.status()
+            return result
 
 
 def topology_path(settings: Settings) -> Path:

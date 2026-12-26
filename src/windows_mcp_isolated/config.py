@@ -109,6 +109,13 @@ class Settings:
     # always: legacy, leave the driver's display attached and never edit topology;
     # visible: optional, attach only while the monitor window is visible (not minimized/hidden).
     vdd_lifecycle: str = "monitor"
+    # VDD PnP device gate (only used in monitor/visible lifecycle while managed):
+    # auto (default): use the restricted helper when online, else topology-fallback;
+    # helper: require the helper (Route 3 fails with an install hint when unavailable);
+    # topology/off: legacy topology-only behaviour, never probe/touch the device.
+    vdd_device_gate: str = "auto"
+    vdd_device_enable_timeout: float = 10.0
+    vdd_device_require_child: bool = True
     vdd_display_device: str = ""
     vdd_display_width: int = 1920
     vdd_display_height: int = 1080
@@ -147,6 +154,12 @@ class Settings:
         if vdd_lifecycle not in {"monitor", "always", "visible"}:
             logging.getLogger(__name__).warning("Invalid WMIS_VDD_LIFECYCLE=%r, using monitor", vdd_lifecycle)
             vdd_lifecycle = "monitor"
+        vdd_device_gate = os.getenv("WMIS_VDD_DEVICE_GATE", "auto").strip().lower()
+        if vdd_device_gate not in {"auto", "helper", "topology", "off"}:
+            logging.getLogger(__name__).warning("Invalid WMIS_VDD_DEVICE_GATE=%r, using auto", vdd_device_gate)
+            vdd_device_gate = "auto"
+        vdd_device_enable_timeout = max(1.0, min(60.0, _env_float("WMIS_VDD_DEVICE_ENABLE_TIMEOUT", 10.0)))
+        vdd_device_require_child = _env_bool("WMIS_VDD_DEVICE_REQUIRE_CHILD", True)
         vdd_width = max(320, _env_int("WMIS_VDD_WIDTH", 1920))
         vdd_height = max(240, _env_int("WMIS_VDD_HEIGHT", 1080))
         return cls(
@@ -178,6 +191,9 @@ class Settings:
             shared_uia_timeout=max(1.0, _env_float("WMIS_SHARED_UIA_TIMEOUT", 8.0)),
             vdd_mode=vdd_mode,
             vdd_lifecycle=vdd_lifecycle,
+            vdd_device_gate=vdd_device_gate,
+            vdd_device_enable_timeout=vdd_device_enable_timeout,
+            vdd_device_require_child=vdd_device_require_child,
             vdd_display_device=os.getenv("WMIS_VDD_DISPLAY_DEVICE", "").strip(),
             vdd_display_width=vdd_width,
             vdd_display_height=vdd_height,

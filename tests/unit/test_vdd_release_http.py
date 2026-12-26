@@ -79,3 +79,59 @@ def test_revoke_vdd_http_returns_409_with_restore_details_and_retry(tmp_path: Pa
     finally:
         preview.stop()
         session.stop()
+
+
+def test_control_request_attach_detach_forward_window_ids_and_source(tmp_path: Path) -> None:
+    settings = Settings(preview=True, monitor=False, runtime_dir=tmp_path / "runtime", vdd_mode="prefer")
+    session = IsolationSession(settings)
+    preview = PreviewServer(session, settings)
+    preview.start()
+    calls: dict[str, dict] = {}
+
+    def fake_request(**kwargs):
+        calls["request"] = dict(kwargs)
+        return {"status": "pending_user_approval", "request": {"id": 1}}
+
+    def fake_attach(window_id=None, **kwargs):
+        calls["attach"] = {"window_id": window_id, **kwargs}
+        return {"status": "approved", "windows": []}
+
+    def fake_detach(window_id=None, session_id=None, **kwargs):
+        calls["detach"] = {"window_id": window_id, "session_id": session_id, **kwargs}
+        return {"status": "detached", "windows": []}
+
+    session.virtual_desktop.request_virtual_desktop = fake_request  # type: ignore[method-assign]
+    session.virtual_desktop.attach_window = fake_attach  # type: ignore[method-assign]
+    session.virtual_desktop.detach_window = fake_detach  # type: ignore[method-assign]
+    try:
+        status, body = _post(preview, {"action": "request_vdd", "scope": "interact", "window_ids": ["win-1", "win-2"]})
+        assert status == 200 and body["ok"] is True
+        assert calls["request"] == {"scope": "interact", "reason": "", "window_ids": ["win-1", "win-2"]}
+
+        status, body = _post(preview, {"action": "attach_vdd_window", "window_ids": ["win-2", "win-3"], "scope": "interact", "reason": "batch"})
+        assert status == 200 and body["ok"] is True
+        assert calls["attach"] == {"window_id": None, "window_ids": ["win-2", "win-3"], "scope": "interact", "reason": "batch"}
+
+        status, body = _post(
+            preview,
+            {"action": "detach_vdd_window", "window_ids": ["win-2", "win-3"], "session_id": "vdd1", "source": "user_click"},
+        )
+        assert status == 200 and body["ok"] is True
+        assert calls["detach"] == {
+            "window_id": None,
+            "session_id": "vdd1",
+            "source": "user_click",
+            "window_ids": ["win-2", "win-3"],
+        }
+
+        # Legacy single window_id paths still forward window_id unchanged.
+        status, body = _post(preview, {"action": "request_vdd", "window_id": "win-2"})
+        assert status == 200 and calls["request"] == {"scope": "observe", "reason": "", "window_id": "win-2"}
+        status, body = _post(preview, {"action": "attach_vdd_window", "window_id": "win-2"})
+        assert status == 200 and calls["attach"] == {"window_id": "win-2", "scope": "observe", "reason": ""}
+        status, body = _post(preview, {"action": "detach_vdd_window", "window_id": "win-2", "source": "user_click"})
+        assert status == 200
+        assert calls["detach"] == {"window_id": "win-2", "session_id": None, "source": "user_click"}
+    finally:
+        preview.stop()
+        session.stop()

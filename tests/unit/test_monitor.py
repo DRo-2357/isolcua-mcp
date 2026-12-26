@@ -1669,6 +1669,113 @@ def test_shared_route_without_windows_shows_placeholder_and_disabled_dropdown() 
         window._finish_quit()
 
 
+def test_vdd_multi_window_request_summary_and_return_selected_window(monkeypatch) -> None:
+    window = _make_window(debug=False)
+    try:
+        posted: list[tuple[str, dict]] = []
+        monkeypatch.setattr(window.client, "post_control", lambda action, **kwargs: posted.append((action, kwargs)))
+        pending = {
+            "id": 9,
+            "kind": "virtual_desktop",
+            "scope": "interact",
+            "reason": "批量接管",
+            "remaining_seconds": 8.0,
+            "title": "记事本",
+            "exe": "notepad.exe",
+            "pid": 10,
+            "window_id": "win-1",
+            "window_count": 2,
+            "windows": [
+                {"window_id": "win-1", "hwnd": 1, "pid": 10, "exe": "notepad.exe", "title": "记事本", "class_name": "Notepad"},
+                {"window_id": "win-2", "hwnd": 2, "pid": 20, "exe": "msedge.exe", "title": "浏览器", "class_name": "Chrome_WidgetWin_1"},
+            ],
+        }
+        status = _status("user", state="running")
+        status["virtual_desktop"] = {"pending_request": pending, "approval": None, "sessions": []}
+        window._on_state(status)
+        assert "2 个窗口" in window.status_label.text()
+        assert ("记事本" in window.status_label.text()) or ("浏览器" in window.status_label.text())
+        tooltip = window.status_label.toolTip()
+        assert "以下 2 个窗口" in tooltip
+        assert "浏览器" in tooltip and "win-2" in tooltip and "msedge.exe" in tooltip
+
+        active = _status("user", state="idle")
+        active["virtual_desktop"] = {
+            "pending_request": None,
+            "approval": None,
+            "sessions": [
+                _vdd_session(
+                    moved_windows=[
+                        {"hwnd": 555, "window_id": "win-22b", "pid": 4242, "class_name": "Notepad", "title": "记事本", "added_by": "attach_window"},
+                        {"hwnd": 556, "window_id": "win-22c", "pid": 4243, "class_name": "Chrome_WidgetWin_1", "title": "浏览器", "added_by": "request"},
+                    ],
+                )
+            ],
+        }
+        window._on_state(active)
+        assert not window.vdd_return_label.isHidden()
+        assert not window.vdd_return_combo.isHidden() and not window.vdd_return_btn.isHidden()
+        assert window.vdd_return_combo.count() == 2
+        assert [window.vdd_return_combo.itemData(i) for i in range(2)] == ["win-22b", "win-22c"]
+        assert "记事本" in window.vdd_return_combo.itemText(0)
+        assert window.vdd_return_btn.isEnabled() and window.vdd_return_combo.isEnabled()
+
+        window.vdd_return_combo.setCurrentIndex(1)
+        window._on_vdd_return_selected()
+        assert posted == [("detach_vdd_window", {"window_ids": ["win-22c"], "source": "user_click", "timeout": 30.0})]
+        assert window.vdd_return_btn.isEnabled() is False
+        assert "正在返还" in window.vdd_return_btn.text()
+        window._on_vdd_return_selected()  # ignored while in flight
+        assert len(posted) == 1
+
+        # Failure keeps a persistent error and re-enables retry.
+        window._on_action_result("detach_vdd_window", False, {"ok": False, "error": "restore failed"})
+        assert window._vdd_action_pending is None
+        assert not window.share_error_label.isHidden()
+        assert "restore failed" in window.share_error_label.toolTip()
+        assert window.vdd_return_btn.isEnabled() is True
+
+        # Success applies updated sessions and rebuilds the combo.
+        updated = _status("user", state="idle")
+        updated["virtual_desktop"] = {
+            "pending_request": None,
+            "approval": None,
+            "sessions": [
+                _vdd_session(
+                    moved_windows=[
+                        {"hwnd": 555, "window_id": "win-22b", "pid": 4242, "class_name": "Notepad", "title": "记事本", "added_by": "attach_window"},
+                    ],
+                    returned_windows=[556],
+                )
+            ],
+        }
+        window._on_action_result("detach_vdd_window", True, {"ok": True, "status": updated})
+        assert window._vdd_action_pending is None and window._vdd_error == ""
+        assert window.vdd_return_combo.count() == 1
+        assert window.vdd_return_combo.itemData(0) == "win-22b"
+        assert window.vdd_return_btn.isEnabled() is True
+
+        # No migrated windows: controls stay visible but disabled; revoke remains available.
+        no_moved = _status("user", state="idle")
+        no_moved["virtual_desktop"] = {
+            "pending_request": None,
+            "approval": None,
+            "sessions": [_vdd_session(moved_windows=[], launched_windows=[{"hwnd": 7000, "window_id": "win-1b58", "title": "AI Launched"}])],
+        }
+        window._on_state(no_moved)
+        assert not window.vdd_return_btn.isHidden() and not window.vdd_return_combo.isHidden()
+        assert window.vdd_return_btn.isEnabled() is False
+        assert window.vdd_return_combo.isEnabled() is False
+        assert "暂无迁入窗口" in window.vdd_return_combo.currentText()
+        assert not window.vdd_revoke_btn.isHidden()
+
+        # No VDD sessions: return controls hidden again.
+        window._on_state(_status("user", state="idle"))
+        assert window.vdd_return_btn.isHidden() and window.vdd_return_combo.isHidden() and window.vdd_return_label.isHidden()
+    finally:
+        window._finish_quit()
+
+
 def test_isolated_desktop_status_wording_never_says_virtual_desktop() -> None:
     window = _make_window(debug=False)
     try:

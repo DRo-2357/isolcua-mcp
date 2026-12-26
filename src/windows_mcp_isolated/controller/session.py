@@ -213,6 +213,15 @@ class IsolationSession:
                 duration_ms=float(payload.get("duration_ms") or 0.0),
                 result_summary=str(payload.get("result_summary") or ""),
             )
+        elif kind == "vdd_detach_window":
+            self.record_action(
+                "VirtualDesktop:detach_window",
+                f"session_id={payload.get('session_id')!r}, window_id={payload.get('window_id')!r}, "
+                f"hwnd={payload.get('hwnd')!r}, source={payload.get('source')!r}",
+                ok=bool(payload.get("ok", True)),
+                duration_ms=float(payload.get("duration_ms") or 0.0),
+                result_summary=str(payload.get("result_summary") or ""),
+            )
         self._emit_state()
 
     # ------------------------------------------------------------------
@@ -500,6 +509,7 @@ class IsolationSession:
                 "lifecycle_mode": lifecycle.get("lifecycle_mode"),
                 "last_error": lifecycle.get("last_error"),
                 "topology_snapshot": lifecycle.get("topology_snapshot"),
+                "device_gate": lifecycle.get("device_gate"),
             }
         return {
             "server": "isolcua",
@@ -556,6 +566,9 @@ class IsolationSession:
                 "shared_yield_idle_ms": self.settings.shared_yield_idle_ms,
                 "vdd_mode": self.settings.vdd_mode,
                 "vdd_lifecycle": self.settings.vdd_lifecycle,
+                "vdd_device_gate": self.settings.vdd_device_gate,
+                "vdd_device_enable_timeout": self.settings.vdd_device_enable_timeout,
+                "vdd_device_require_child": self.settings.vdd_device_require_child,
             },
         }
 
@@ -566,27 +579,67 @@ class IsolationSession:
     # ------------------------------------------------------------------
     # VDD on-demand lifecycle (only mounted while the monitor runs)
     # ------------------------------------------------------------------
+    def _vdd_has_work(self) -> bool:
+        """True when a VDD request/session (including restore_failed) still needs the display."""
+        manager = self.virtual_desktop
+        fn = getattr(manager, "has_unreleased_work", None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                pass
+        try:
+            with manager._lock:  # type: ignore[attr-defined]
+                if getattr(manager, "_pending", None) is not None:
+                    return True
+                approvals = getattr(manager, "_approvals_active", {}) or {}
+                if any(a.get("state") == "approving" for a in approvals.values()):
+                    return True
+                return bool(getattr(manager, "_sessions", None))
+        except Exception:
+            return False
+
+    def _detach_vdd_if_idle(self) -> dict[str, Any]:
+        """Detach the VDD topology and disable the device only when no VDD work remains."""
+        lifecycle = self.display_lifecycle
+        if not lifecycle.managed:
+            return lifecycle.status()
+        if self._vdd_has_work():
+            return lifecycle.status()
+        try:
+            return lifecycle.ensure_state(False, self._monitor_visible)
+        except Exception as exc:  # noqa: BLE001
+            lifecycle._last_error = str(exc)
+            return lifecycle.status()
+
     def set_monitor_running(self, running: bool, visible: bool | None = None, *, attach_display: bool = True) -> dict[str, Any]:
         self._monitor_running = bool(running)
         if visible is not None:
             self._monitor_visible = bool(visible)
         if not attach_display:
             return self.sync_virtual_desktop_display(False)
+        lifecycle = self.display_lifecycle
+        if not self._monitor_running and self._vdd_has_work():
+            # restore_failed / pending work keeps the virtual display mounted and the device enabled.
+            return lifecycle.status()
         try:
-            return self.display_lifecycle.ensure_state(self._monitor_running, self._monitor_visible)
+            return lifecycle.ensure_state(self._monitor_running, self._monitor_visible)
         except Exception as exc:  # noqa: BLE001
-            self.display_lifecycle._last_error = str(exc)
-            return self.display_lifecycle.status()
+            lifecycle._last_error = str(exc)
+            return lifecycle.status()
 
     def sync_virtual_desktop_display(self, needed: bool) -> dict[str, Any]:
         """Attach/detach the VDD according to whether any VDD work needs the display.
 
         Detaching the virtual display is decoupled from the monitor process lifetime:
         the monitor stays available for Route 1/Route 2 while the VDD is detached as
-        soon as no VDD request/approval/active session remains.
+        soon as no VDD request/approval/active session remains.  Unreleased/restore_failed
+        sessions always veto detach/disable so migrated windows can be retried.
         """
         lifecycle = self.display_lifecycle
         if not lifecycle.managed:
+            return lifecycle.status()
+        if not needed and self._vdd_has_work():
             return lifecycle.status()
         try:
             want = bool(needed) and bool(self._monitor_running)
@@ -606,7 +659,12 @@ class IsolationSession:
             return self.display_lifecycle.status()
 
     def on_monitor_exited(self) -> dict[str, Any]:
-        """Monitor process exited unexpectedly/stopped: restore migrated windows, then detach VDD."""
+        """Monitor process exited unexpectedly/stopped: restore migrated windows, then detach VDD.
+
+        If restoring migrated windows fails (restore_failed), the virtual display and VDD
+        PnP device are left attached/enabled so the session stays retryable; detaching or
+        disabling the device before windows are restored would lose their original layout.
+        """
         report: dict[str, Any] | None = None
         try:
             report = self.virtual_desktop.release_all()
@@ -614,7 +672,16 @@ class IsolationSession:
             report = {"ok": False, "failed_sessions": [], "error": str(exc)}
         if isinstance(report, dict):
             self._last_vdd_release = report
+        release_ok = True if report is None else bool(isinstance(report, dict) and report.get("ok"))
         self._monitor_running = False
+        if not release_ok:
+            try:
+                status = dict(self.display_lifecycle.status())
+            except Exception as exc:  # noqa: BLE001
+                status = {"attached": False, "last_error": str(exc)}
+            status["restore_failed"] = True
+            status["last_release"] = report
+            return status
         return self.set_monitor_running(False)
 
     def prepare_virtual_desktop(self) -> dict[str, Any]:
@@ -624,21 +691,37 @@ class IsolationSession:
             return lifecycle.status()
         res = lifecycle.attach()
         if not res.get("ok"):
+            gate_action = res.get("device_action") if isinstance(res.get("device_action"), dict) else {}
+            gate_status = res.get("device_gate") if isinstance(res.get("device_gate"), dict) else {}
+            hint_parts: list[str] = []
+            if gate_action.get("hint"):
+                hint_parts.append(str(gate_action["hint"]))
+            hint_parts.append(
+                "Make sure the signed MttVDD driver is installed and the monitor is allowed to manage the display topology "
+                "(WMIS_VDD_LIFECYCLE=monitor), or use Route 2 ShareWindow."
+            )
             raise WMISError(
                 VDD_UNAVAILABLE,
                 f"Could not attach the virtual display: {res.get('error') or res.get('last_error') or 'attach failed'}",
-                details={"lifecycle": res},
-                hint="Make sure the signed MttVDD driver is installed and the monitor is allowed to manage the display topology (WMIS_VDD_LIFECYCLE=monitor), or use Route 2 ShareWindow.",
+                details={"lifecycle": res, "device_gate": gate_action or gate_status},
+                hint=" ".join(hint_parts),
             )
         return res
 
     def cleanup_prepared_virtual_desktop(self) -> None:
-        """Rollback a prepare_virtual_desktop() attach when the request did not start."""
-        if self.display_lifecycle.managed and not self._monitor_running:
-            try:
-                self.display_lifecycle.ensure_state(False, False)
-            except Exception:
-                pass
+        """Rollback a prepare_virtual_desktop() attach when the request did not start.
+
+        Works whether or not the monitor process is already running; only detaches when no
+        VDD request/approval/session remains so other active VDD work is never disturbed.
+        """
+        if not self.display_lifecycle.managed:
+            return
+        if self._vdd_has_work():
+            return
+        try:
+            self.display_lifecycle.ensure_state(False, False)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -782,6 +865,9 @@ class IsolationSession:
                     self._last_vdd_release = report
             except Exception as exc:  # noqa: BLE001
                 self._last_vdd_release = {"ok": False, "failed_sessions": [], "error": str(exc)}
+            # Restoring windows happens inside release_all; only detach/disable when it succeeded
+            # (restore_failed sessions veto detach/disable inside _detach_vdd_if_idle).
+            self._detach_vdd_if_idle()
             self._emit_state()
             return self.status()
         self._emit_state()
@@ -808,6 +894,9 @@ class IsolationSession:
             self._preview_runtime["rendering"] = False
             self._preview_runtime["has_frame"] = False
             self.gate.set(SessionState.STOPPED)
+        # release_all restored every migrated window successfully: now detach topology and
+        # disable the VDD PnP device.  restore_failed sessions keep display + device enabled.
+        self._detach_vdd_if_idle()
         self._emit_state()
         return self.status()
 

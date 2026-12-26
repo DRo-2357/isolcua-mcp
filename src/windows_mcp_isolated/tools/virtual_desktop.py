@@ -19,6 +19,54 @@ from windows_mcp_isolated.errors import INVALID_ARGUMENT, VDD_RESTORE_FAILED, WM
 from windows_mcp_isolated.tools._helpers import run_action
 
 
+def _lifecycle_payload(session: Any) -> dict[str, Any]:
+    """Best-effort VDD lifecycle/device-gate status for list/status results."""
+    try:
+        status_fn = getattr(session, "status", None)
+        if callable(status_fn):
+            full = status_fn()
+            if isinstance(full, dict):
+                vdd = full.get("vdd")
+                if isinstance(vdd, dict):
+                    return vdd
+    except Exception:
+        pass
+    lifecycle = getattr(session, "display_lifecycle", None)
+    status_fn = getattr(lifecycle, "status", None)
+    if callable(status_fn):
+        try:
+            res = status_fn()
+            if isinstance(res, dict):
+                return res
+        except Exception:
+            pass
+    return {}
+
+
+def _enrich_vdd_error(exc: WMISError) -> WMISError:
+    """Append the helper install hint to VDD_UNAVAILABLE failures when device gating is involved."""
+    if exc.code != VDD_UNAVAILABLE:
+        return exc
+    from windows_mcp_isolated.controller.vdd_device import INSTALL_HINT
+
+    hint = str(exc.hint or "")
+    if "install-vdd-device-helper" in hint:
+        return exc
+    gate: dict[str, Any] = {}
+    try:
+        details = exc.details if isinstance(exc.details, dict) else {}
+        candidate = details.get("device_gate") or (details.get("lifecycle") or {}).get("device_action")
+        gate = candidate if isinstance(candidate, dict) else {}
+    except Exception:
+        gate = {}
+    error_text = str(exc.message or "") + " " + str(gate.get("error") or "")
+    if gate.get("hint") or any(word in error_text.lower() for word in ("helper", "device gate", "pnp")):
+        suffix = str(gate.get("hint") or INSTALL_HINT)
+        hint = (hint + " " + suffix).strip() if hint else suffix
+        return WMISError(exc.code, exc.message, details=exc.details, retryable=exc.retryable, hint=hint)
+    return exc
+
+
 def register(mcp: Any) -> None:
     @mcp.tool(
         name="VirtualDesktop",
@@ -39,11 +87,16 @@ def register(mcp: Any) -> None:
             "The display only exists while the IsolCUA monitor is running (WMIS_VDD_LIFECYCLE=monitor); a request "
             "surfaces the monitor window and attaches the virtual display. "
             "Actions: request (ask the user for virtual-desktop permission; scope='observe' default or 'interact' for "
-            "posted input; reason optional; window_id optional to also migrate that window, otherwise an empty virtual "
-            "desktop is shared; approved automatically after the consent countdown unless the USER denies), "
+            "posted input; reason optional; window_id optional or window_ids=[...] batch to also migrate those windows, "
+            "otherwise an empty virtual desktop is shared; approved automatically after the consent countdown unless the "
+            "USER denies), "
             "attach_window (immediately migrate/authorize any user window inside the already approved virtual "
-            "desktop; no second confirmation; minimized/hidden windows are restored onto the VDD), "
-            "detach_window (restore one attached window back to its original physical placement), "
+            "desktop; no second confirmation; minimized/hidden windows are restored onto the VDD; window_id or "
+            "window_ids=[...] batch returns per-window results), "
+            "detach_window (return migrated window(s) listed in moved_windows back to their original physical "
+            "placement while the virtual desktop session stays active; window_id or window_ids=[...] batch; "
+            "AI-launched windows and windows not migrated from the physical desktop cannot be returned individually - "
+            "use close_window or release/收回虚拟桌面 instead), "
             "minimize_window / maximize_window / restore_window / close_window (window-level operations on a window on "
             "the virtual desktop via posted WM_SYSCOMMAND / WM_CLOSE; requires window_id), "
             "launch (in an approved scope='interact' active session, start an app directly on the virtual display: "
@@ -60,6 +113,12 @@ def register(mcp: Any) -> None:
             "Release/revoke semantics: the virtual display is detached immediately once no VDD request/approval/active "
             "session remains; migrated windows are restored to their original placement/rect; AI-launched windows and "
             "processes are NOT closed and are left for Windows to move to the physical desktop. "
+            "Device lifecycle: while Route 3 is idle the VDD PnP device is disabled through a restricted local helper "
+            "(installed once by the user from an elevated PowerShell) so Win+P/reboot cannot re-enable the dormant "
+            "virtual monitor; if the helper is unavailable, WMIS_VDD_DEVICE_GATE=auto (default) falls back to "
+            "topology-only lifecycle and status/list expose device_gate (gate_mode=topology-fallback + hint). "
+            "Detach/disable order is always: restore migrated windows -> detach display topology -> disable PnP device; "
+            "restore_failed sessions keep the virtual display and device enabled for retry. "
             "After approval use target='vdd' with Screenshot/Snapshot/Click/Type/Scroll/Move/Shortcut/Clipboard. "
             "Only posted/sent window messages are used for input (no UIA writes, no physical cursor/keyboard); the VDD "
             "clipboard is session-private by default and only Clipboard(..., use_system_clipboard=True) explicitly opts "
@@ -90,6 +149,7 @@ def register(mcp: Any) -> None:
         scope: Literal["observe", "interact"] = "observe",
         reason: str | None = None,
         window_id: str | None = None,
+        window_ids: list[str] | str | None = None,
         session_id: str | None = None,
         executable: str | None = None,
         name: str | None = None,
@@ -104,24 +164,34 @@ def register(mcp: Any) -> None:
             manager = session.virtual_desktop
             try:
                 if action == "request":
+                    from windows_mcp_isolated.controller.virtual_desktop_manager import normalize_window_ids
+
+                    normalize_window_ids(window_id, window_ids)  # validate input before any device/display work
                     prepared = False
                     prepare = getattr(session, "prepare_virtual_desktop", None)
                     if callable(prepare):
                         prepare()
                         prepared = True
+                    request_kwargs: dict[str, Any] = {
+                        "scope": scope,
+                        "reason": reason or "",
+                        "window_id": window_id or None,
+                    }
+                    if window_ids is not None:
+                        request_kwargs["window_ids"] = window_ids
                     try:
-                        return manager.request_virtual_desktop(
-                            scope=scope,
-                            reason=reason or "",
-                            window_id=window_id or None,
-                        )
-                    except Exception:
+                        return manager.request_virtual_desktop(**request_kwargs)
+                    except Exception as exc:
                         if prepared:
                             cleanup = getattr(session, "cleanup_prepared_virtual_desktop", None)
                             if callable(cleanup):
                                 cleanup()
+                        if isinstance(exc, WMISError):
+                            raise _enrich_vdd_error(exc) from exc
                         raise
                 if action == "attach_window":
+                    if window_ids is not None:
+                        return manager.attach_window(window_ids=window_ids, scope=scope, reason=reason or "")
                     if not window_id:
                         raise ValueError("window_id is required for VirtualDesktop(action='attach_window')")
                     return manager.attach_window(window_id, scope=scope, reason=reason or "")
@@ -130,6 +200,12 @@ def register(mcp: Any) -> None:
                         raise ValueError(f"window_id is required for VirtualDesktop(action={action!r})")
                     return manager.window_action(session_id or None, action, window_id)
                 if action == "detach_window":
+                    if window_ids is not None:
+                        return manager.detach_window(
+                            window_ids=window_ids,
+                            session_id=session_id or None,
+                            source="ai",
+                        )
                     if not window_id:
                         raise ValueError("window_id is required for VirtualDesktop(action='detach_window')")
                     return manager.detach_window(window_id, session_id=session_id or None)
@@ -160,10 +236,13 @@ def register(mcp: Any) -> None:
                 if action == "list":
                     candidates = session.shared.list_candidates()
                     state = manager.status_snapshot()
+                    lifecycle = _lifecycle_payload(session)
                     return {
                         "status": "ok",
                         "mode": "virtual-desktop",
                         "virtual_desktop": state,
+                        "lifecycle": lifecycle,
+                        "device_gate": lifecycle.get("device_gate"),
                         "windows": candidates,
                         "note": (
                             "Call VirtualDesktop(action='request', scope='observe'|'interact', window_id=...) to ask the "
@@ -173,7 +252,13 @@ def register(mcp: Any) -> None:
                         ),
                     }
                 if action == "status":
-                    return {"status": "ok", **manager.status_snapshot()}
+                    lifecycle = _lifecycle_payload(session)
+                    return {
+                        "status": "ok",
+                        **manager.status_snapshot(),
+                        "lifecycle": lifecycle,
+                        "device_gate": lifecycle.get("device_gate"),
+                    }
                 if action == "release":
                     result = manager.release_session(session_id or None)
                     if isinstance(result, dict) and result.get("ok") is False:
@@ -190,7 +275,7 @@ def register(mcp: Any) -> None:
                 session.notify_state()
 
         summary = (
-            f"action={action}, scope={scope}, window_id={window_id}, session_id={session_id}, "
+            f"action={action}, scope={scope}, window_id={window_id}, window_ids={window_ids}, session_id={session_id}, "
             f"executable={executable}, name={name}, folder_path={folder_path}, "
             f"reason={str(reason or '')[:60]!r}"
         )

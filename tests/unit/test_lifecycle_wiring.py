@@ -211,12 +211,14 @@ def test_ensure_monitor_detaches_vdd_when_no_vdd_work_but_keeps_monitor(tmp_path
     assert ("ensure_state", True, True, False) in fake.calls
     assert len(launched) == 1
     fake.calls.clear()
-    # A restore_failed session keeps the monitor (retry entry) but not the display.
+    # A restore_failed session keeps the monitor (retry entry) AND keeps the virtual display
+    # mounted (and the VDD PnP device enabled) so migrated windows can be restored on retry.
     restore_failed = {
         "state": "stopped",
         "session_id": "sid1",
         "virtual_desktop": {"sessions": [{"session_id": "vdd1", "state": "restore_failed"}], "pending_request": None, "approval": {"state": "approved"}},
     }
     preview._ensure_monitor(restore_failed)
-    assert ("ensure_state", False, True, False) in fake.calls
+    assert ("ensure_state", True, True, False) in fake.calls
+    assert not any(c[0] == "ensure_state" and c[1] is False for c in fake.calls)
     assert preview._monitor_proc is not None

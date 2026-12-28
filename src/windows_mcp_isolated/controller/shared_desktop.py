@@ -83,6 +83,9 @@ from windows_mcp_isolated.runtime.uia import CONTROL_TYPE_NAMES, INTERACTIVE_TYP
 
 logger = logging.getLogger("wmis.controller")
 
+# Low-frequency preview maintenance (auto-adopt/re-show windows, refresh metadata).
+PREVIEW_MAINTENANCE_INTERVAL_S = 0.5
+
 
 def ensure_controller_log(settings: Settings) -> None:
     """Attach a UTF-8 .runtime/logs/controller.log handler once per path."""
@@ -208,6 +211,7 @@ class SharedSession:
     created_at: float = field(default_factory=time.time)
     last_action_at: float | None = None
     rect: dict[str, int] | None = None
+    preview_last_eval_at: float = 0.0
     labels: dict[int, dict[str, Any]] = field(default_factory=dict)
     uia_interactive: int | None = None
     # Placement/back-end state for the optional virtual-display mode.
@@ -609,6 +613,11 @@ class SharedDesktopManager:
         self._pending_timer: threading.Timer | None = None
         self._request_counter = 0
         self._share_counter = 0
+        try:
+            initial_fps = float(settings.preview_fps)
+        except (TypeError, ValueError):
+            initial_fps = 10.0
+        self._preview_fps = max(1.0, min(30.0, initial_fps))
         # Asynchronous approval jobs: approve_share acknowledges immediately and the
         # migration/WGC work finishes in a background thread with source/duration audit.
         self._approval_counter = 0
@@ -1039,6 +1048,31 @@ class SharedDesktopManager:
     # ------------------------------------------------------------------
     # Virtual display placement / WGC session helpers
     # ------------------------------------------------------------------
+    def set_preview_fps(self, fps: float) -> None:
+        """Synchronize the runtime preview FPS cap to active shared WGC captures."""
+        try:
+            value = float(fps)
+            if not (1.0 <= value <= 30.0):
+                raise ValueError(f"preview fps out of range: {fps!r}")
+        except (TypeError, ValueError) as exc:
+            logger.warning("SharedDesktop:set_preview_fps ignored invalid fps=%r: %s", fps, exc)
+            return
+        with self._lock:
+            self._preview_fps = value
+            sessions = list(self._sessions.values())
+        wgc_cap: float | None = None if value >= 30.0 else value
+        for session in sessions:
+            wgc = getattr(session, "wgc_session", None)
+            if wgc is None:
+                continue
+            setter = getattr(wgc, "set_max_fps", None)
+            if not callable(setter):
+                continue
+            try:
+                setter(wgc_cap)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("SharedDesktop:set_preview_fps share=%s failed: %s", session.share_id, exc)
+
     def _start_wgc(self, session: SharedSession) -> None:
         """Legacy window-level WGC session (fallback when monitor capture is unavailable)."""
         if session.wgc_session is not None:
@@ -1047,14 +1081,16 @@ class SharedDesktopManager:
         try:
             from windows_mcp_isolated.runtime.wgc_capture import WgcSession
 
-            fps = max(1.0, float(self.settings.preview_fps))
-            interval_ms = max(33, int(round(1000.0 / fps)))
+            fps = max(1.0, min(30.0, float(self._preview_fps)))
             wgc = WgcSession(
                 int(session.hwnd),
-                minimum_update_interval_ms=interval_ms,
+                minimum_update_interval_ms=None,
                 cursor_capture=False,
                 draw_border=False,
             )
+            setter = getattr(wgc, "set_max_fps", None)
+            if callable(setter):
+                setter(None if fps >= 30.0 else fps)
             wgc.wait_for_frame(0.6)
             session.wgc_session = wgc
             session.capture_backend = "wgc" if wgc.latest_frame() is not None and not wgc.closed else "printwindow"
@@ -1075,14 +1111,16 @@ class SharedDesktopManager:
             index = int(session.vdd_monitor_index or 0)
             if index <= 0:
                 index = int(monitor_index_for_display(display))
-            fps = max(1.0, float(self.settings.preview_fps))
-            interval_ms = max(33, int(round(1000.0 / fps)))
+            fps = max(1.0, min(30.0, float(self._preview_fps)))
             wgc = WgcMonitorSession(
                 index,
-                minimum_update_interval_ms=interval_ms,
+                minimum_update_interval_ms=None,
                 cursor_capture=False,
                 draw_border=False,
             )
+            setter = getattr(wgc, "set_max_fps", None)
+            if callable(setter):
+                setter(None if fps >= 30.0 else fps)
             wgc.wait_for_frame(0.8)
             frame = wgc.latest_frame(max_age_s=None)
             rect = display.get("rect") or {}
@@ -2313,7 +2351,11 @@ class SharedDesktopManager:
     ) -> dict[str, Any]:
         """Read-only preview capture scaled into a fitting box (raw BGR ndarray)."""
         session = self._get_session(share_id)
-        self._evaluate(session)
+        now = time.monotonic()
+        if session.preview_last_eval_at <= 0.0 or (now - session.preview_last_eval_at) >= PREVIEW_MAINTENANCE_INTERVAL_S:
+            self._evaluate(session)
+            with self._lock:
+                session.preview_last_eval_at = now
         hwnd, rect, w, h = self._capture_geometry(session)
         try:
             import cv2

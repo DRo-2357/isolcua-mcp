@@ -80,6 +80,9 @@ import logging
 
 logger = logging.getLogger("wmis.controller")
 
+# Low-frequency preview maintenance (auto-adopt/re-show windows, refresh metadata).
+PREVIEW_MAINTENANCE_INTERVAL_S = 0.5
+
 
 def _route_name(route: str) -> str:
     return ROUTE_NAMES.get(route, ROUTE_NAMES[ROUTE_SHARED_VDD])
@@ -139,6 +142,10 @@ class VirtualDesktopSession:
     vdd_restore_status: str = ""
     allowed_pids: set[int] = field(default_factory=set)
     allowed_windows: dict[int, dict[str, Any]] = field(default_factory=dict)
+    # Preview hot-path caches (refreshed at low frequency by preview_raw).
+    preview_allowed_windows: list[dict[str, Any]] = field(default_factory=list)
+    preview_last_eval_at: float = 0.0
+    preview_meta_at: float = 0.0
     root_windows: set[int] = field(default_factory=set)
     baseline_pid_windows: set[int] = field(default_factory=set)
     moved_windows: list[dict[str, Any]] = field(default_factory=list)
@@ -247,6 +254,12 @@ class VirtualDesktopManager:
         self._request_counter = 0
         self._session_counter = 0
         self._approval_counter = 0
+        try:
+            initial_fps = float(settings.preview_fps)
+        except (TypeError, ValueError):
+            initial_fps = 10.0
+        self._preview_fps = max(1.0, min(30.0, initial_fps))
+        self._preview_error_log_at = 0.0
         self._approvals_active: dict[str, dict[str, Any]] = {}
         self._approval_last: dict[str, Any] | None = None
         self._approving: dict[str, Any] | None = None
@@ -1108,6 +1121,36 @@ class VirtualDesktopManager:
     # ------------------------------------------------------------------
     # Domain operations (run inside approval job / user actions)
     # ------------------------------------------------------------------
+    def set_preview_fps(self, fps: float) -> None:
+        """Synchronize the runtime preview FPS cap to active WGC captures."""
+        try:
+            value = float(fps)
+            if not (1.0 <= value <= 30.0):
+                raise ValueError(f"preview fps out of range: {fps!r}")
+        except (TypeError, ValueError) as exc:
+            logger.warning("VirtualDesktop:set_preview_fps ignored invalid fps=%r: %s", fps, exc)
+            return
+        with self._lock:
+            self._preview_fps = value
+            sessions = list(self._sessions.values())
+        # VDD WGC callbacks arrive at the 60 Hz compositor cadence with ~39-44 Hz
+        # effective delivery and sub-frame jitter.  Hard-capping capture to 30 in the
+        # callback starves the 33.3 ms sender loop (phase misses/duplicates), so for
+        # the 30 fps tier keep WGC unthrottled and let the preview loop enforce 30 fps;
+        # 10/5 fps tiers still use the Python capture gate to avoid wasted conversions.
+        wgc_cap: float | None = None if value >= 30.0 else value
+        for session in sessions:
+            wgc = getattr(session, "wgc_session", None)
+            if wgc is None:
+                continue
+            setter = getattr(wgc, "set_max_fps", None)
+            if not callable(setter):
+                continue
+            try:
+                setter(wgc_cap)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("VirtualDesktop:set_preview_fps session=%s failed: %s", session.session_id, exc)
+
     def _start_monitor_wgc(self, session: VirtualDesktopSession) -> bool:
         try:
             from windows_mcp_isolated.runtime.wgc_capture import WgcMonitorSession
@@ -1116,14 +1159,16 @@ class VirtualDesktopManager:
             index = int(session.vdd_monitor_index or 0)
             if index <= 0:
                 index = int(monitor_index_for_display(display))
-            fps = max(1.0, float(self.settings.preview_fps))
-            interval_ms = max(33, int(round(1000.0 / fps)))
+            fps = max(1.0, min(30.0, float(self._preview_fps)))
             wgc = WgcMonitorSession(
                 index,
-                minimum_update_interval_ms=interval_ms,
+                minimum_update_interval_ms=None,
                 cursor_capture=False,
                 draw_border=False,
             )
+            setter = getattr(wgc, "set_max_fps", None)
+            if callable(setter):
+                setter(None if fps >= 30.0 else fps)
             wgc.wait_for_frame(0.8)
             frame = wgc.latest_frame(max_age_s=None)
             rect = display.get("rect") or {}
@@ -2441,7 +2486,7 @@ class VirtualDesktopManager:
         rect: Any,
         w: int,
         h: int,
-    ) -> tuple[Any, Any, str, float | None]:
+    ) -> tuple[Any, Any, str, float | None, int | None, float | None]:
         wgc = session.wgc_session
 
         def _frame_from(handle: Any) -> Any:
@@ -2476,12 +2521,14 @@ class VirtualDesktopManager:
                 )
         with self._lock:
             session.capture_backend = "wgc-monitor"
-        return frame.bgr, rect, "wgc-monitor", round(max(0.0, time.time() - frame.timestamp), 3)
+        seq = int(getattr(frame, "seq", 0) or 0) or None
+        frame_ts = float(getattr(frame, "timestamp", 0.0) or 0.0) or None
+        return frame.bgr, rect, "wgc-monitor", round(max(0.0, time.time() - frame.timestamp), 3), seq, frame_ts
 
     def _capture(self, session: VirtualDesktopSession) -> dict[str, Any]:
         rect, w, h = self._capture_geometry(session)
         t0 = time.perf_counter()
-        bgr, image_rect, capture_source, frame_age_s = self._capture_source_bgr(session, rect, w, h)
+        bgr, image_rect, capture_source, frame_age_s, _frame_seq, _frame_ts = self._capture_source_bgr(session, rect, w, h)
         if bgr is None:
             raise WMISError(CAPTURE_UNAVAILABLE, "WGC could not capture the virtual display.")
         meta_w, meta_h = int(bgr.shape[1]), int(bgr.shape[0])
@@ -2546,34 +2593,41 @@ class VirtualDesktopManager:
         }
         return {"meta": meta, "data": png}
 
-    def preview_raw(
-        self,
-        session_id: str,
-        *,
-        max_width: int | None = None,
-        max_height: int | None = None,
-    ) -> dict[str, Any]:
-        session = self._get_session(session_id)
-        self._evaluate(session)
-        rect, w, h = self._capture_geometry(session)
-        try:
-            import cv2
+    def _note_preview_exception(self, session_id: str, phase: str, exc: Exception) -> None:
+        now = time.monotonic()
+        if now - self._preview_error_log_at >= 10.0:
+            self._preview_error_log_at = now
+            logger.warning("VirtualDesktop:preview %s failed session=%s: %s", phase, session_id, exc)
 
-            bgr, image_rect, capture_source, frame_age_s = self._capture_source_bgr(session, rect, w, h)
-            if bgr is None:
-                raise RuntimeError("WGC could not capture the virtual display")
-            meta_w, meta_h = int(bgr.shape[1]), int(bgr.shape[0])
-            box_w = max(1, int(max_width) if max_width else meta_w)
-            box_h = max(1, int(max_height) if max_height else meta_h)
-            scale = min(box_w / float(meta_w), box_h / float(meta_h), 1.0)
-            pw = max(1, int(round(meta_w * scale)))
-            ph = max(1, int(round(meta_h * scale)))
-            if (pw, ph) != (meta_w, meta_h):
-                bgr = cv2.resize(bgr, (pw, ph), interpolation=cv2.INTER_AREA)
-        except WMISError:
-            raise
+    def _refresh_preview_maintenance(self, session: VirtualDesktopSession, now: float) -> None:
+        try:
+            self._evaluate(session)
         except Exception as exc:  # noqa: BLE001
-            raise WMISError(CAPTURE_UNAVAILABLE, f"Failed to prepare virtual desktop preview frame: {exc}") from exc
+            self._note_preview_exception(session.session_id, "evaluate", exc)
+        try:
+            allowed = self._allowed_display_windows(session)
+        except Exception as exc:  # noqa: BLE001
+            self._note_preview_exception(session.session_id, "allowed_windows", exc)
+            allowed = list(session.preview_allowed_windows)
+        with self._lock:
+            session.preview_allowed_windows = [dict(w) for w in allowed]
+            session.preview_meta_at = now
+            session.preview_last_eval_at = now
+
+    def _preview_meta(
+        self,
+        session: VirtualDesktopSession,
+        *,
+        image_rect: Any,
+        capture_source: str,
+        frame_age_s: float | None,
+        meta_w: int,
+        meta_h: int,
+        pw: int,
+        ph: int,
+        frame_seq: int | None,
+        frame_timestamp: float | None,
+    ) -> dict[str, Any]:
         with self._lock:
             scope = session.scope
             state = session.state
@@ -2583,8 +2637,8 @@ class VirtualDesktopManager:
             display_rect = dict((session.display or {}).get("rect") or {})
             monitor_index = int(session.vdd_monitor_index or 0)
             approved_by = session.approved_by
-        allowed_windows = self._allowed_display_windows(session)
-        preview_meta = {
+            allowed_windows = [dict(w) for w in session.preview_allowed_windows]
+        return {
             "source": "shared",
             "route": ROUTE_SHARED_VDD,
             "route_name": _route_name(ROUTE_SHARED_VDD),
@@ -2621,12 +2675,113 @@ class VirtualDesktopManager:
             "display_rect": display_rect,
             "monitor_index": monitor_index,
             "allowed_windows": allowed_windows,
+            "frame_seq": frame_seq,
+            "frame_timestamp": frame_timestamp,
             "frame_age_ms": None if frame_age_s is None else round(frame_age_s * 1000, 1),
             "captured_at": time.time(),
             "windows": [],
             "degraded_windows": [],
         }
-        return {"meta": preview_meta, "bgr": bgr}
+
+    def preview_raw(
+        self,
+        session_id: str,
+        *,
+        max_width: int | None = None,
+        max_height: int | None = None,
+        known_seq: int | None = None,
+    ) -> dict[str, Any]:
+        session = self._get_session(session_id)
+        now = time.monotonic()
+        if (
+            session.preview_last_eval_at <= 0.0
+            or (now - session.preview_last_eval_at) >= PREVIEW_MAINTENANCE_INTERVAL_S
+        ):
+            self._refresh_preview_maintenance(session, now)
+        rect, w, h = self._capture_geometry(session)
+        # Fast path: the caller already has the last JPEG and WGC has no newer frame;
+        # return metadata only so no capture copy/resize is repeated for a keepalive frame.
+        if known_seq is not None:
+            wgc = session.wgc_session
+            if wgc is not None and not getattr(wgc, "closed", True) and getattr(wgc, "error", None) is None:
+                try:
+                    frame = wgc.latest_frame(max_age_s=None)
+                except Exception:
+                    frame = None
+                frame_seq_now = int(getattr(frame, "seq", 0) or 0) if frame is not None else 0
+                if (
+                    frame is not None
+                    and frame_seq_now == int(known_seq)
+                    and int(getattr(frame, "width", 0)) == w
+                    and int(getattr(frame, "height", 0)) == h
+                ):
+                    meta_w, meta_h = int(frame.width), int(frame.height)
+                    box_w = max(1, int(max_width) if max_width else meta_w)
+                    box_h = max(1, int(max_height) if max_height else meta_h)
+                    scale = min(box_w / float(meta_w), box_h / float(meta_h), 1.0)
+                    pw = max(1, int(round(meta_w * scale)))
+                    ph = max(1, int(round(meta_h * scale)))
+                    frame_ts = float(getattr(frame, "timestamp", 0.0) or 0.0) or None
+                    frame_age_s = round(max(0.0, time.time() - float(frame_ts if frame_ts is not None else time.time())), 3)
+                    preview_meta = self._preview_meta(
+                        session,
+                        image_rect=rect,
+                        capture_source="wgc-monitor",
+                        frame_age_s=frame_age_s,
+                        meta_w=meta_w,
+                        meta_h=meta_h,
+                        pw=pw,
+                        ph=ph,
+                        frame_seq=frame_seq_now,
+                        frame_timestamp=frame_ts,
+                    )
+                    with self._lock:
+                        session.preview_meta_at = now
+                    return {
+                        "meta": preview_meta,
+                        "bgr": None,
+                        "frame_seq": frame_seq_now,
+                        "frame_timestamp": frame_ts,
+                        "reused": True,
+                    }
+        try:
+            import cv2
+
+            bgr, image_rect, capture_source, frame_age_s, frame_seq, frame_timestamp = self._capture_source_bgr(session, rect, w, h)
+            if bgr is None:
+                raise RuntimeError("WGC could not capture the virtual display")
+            meta_w, meta_h = int(bgr.shape[1]), int(bgr.shape[0])
+            box_w = max(1, int(max_width) if max_width else meta_w)
+            box_h = max(1, int(max_height) if max_height else meta_h)
+            scale = min(box_w / float(meta_w), box_h / float(meta_h), 1.0)
+            pw = max(1, int(round(meta_w * scale)))
+            ph = max(1, int(round(meta_h * scale)))
+            if (pw, ph) != (meta_w, meta_h):
+                bgr = cv2.resize(bgr, (pw, ph), interpolation=cv2.INTER_AREA)
+        except WMISError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise WMISError(CAPTURE_UNAVAILABLE, f"Failed to prepare virtual desktop preview frame: {exc}") from exc
+        preview_meta = self._preview_meta(
+            session,
+            image_rect=image_rect,
+            capture_source=capture_source,
+            frame_age_s=frame_age_s,
+            meta_w=meta_w,
+            meta_h=meta_h,
+            pw=pw,
+            ph=ph,
+            frame_seq=frame_seq,
+            frame_timestamp=frame_timestamp,
+        )
+        with self._lock:
+            session.preview_meta_at = time.monotonic()
+        return {
+            "meta": preview_meta,
+            "bgr": bgr,
+            "frame_seq": frame_seq,
+            "frame_timestamp": frame_timestamp,
+        }
 
     def preview_jpeg(
         self,

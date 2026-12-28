@@ -9,6 +9,7 @@ were new when the WGC session has closed or never delivered a frame.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -30,6 +31,7 @@ class WgcFrame:
     height: int
     timestamp: float
     timespan: int = 0
+    seq: int = 0
 
 
 def wgc_available() -> bool:
@@ -38,6 +40,62 @@ def wgc_available() -> bool:
     except Exception:
         return False
     return True
+
+
+def _frame_buffer_to_bgr(np_mod: Any, buf: Any) -> Any:
+    """Convert the callback-scoped frame buffer into one owned contiguous BGR copy.
+
+    The buffer is only valid while the callback runs, so the returned array must
+    own its memory.  BGRA input goes through one cv2 conversion instead of the
+    former strided-view -> ascontiguousarray -> .copy() double copy.
+    """
+    import cv2
+
+    arr = np_mod.asarray(buf)
+    if arr.ndim == 2:
+        arr = arr[:, :, None]
+    if arr.ndim != 3:
+        raise ValueError(f"unexpected WGC frame buffer shape {arr.shape!r}")
+    channels = int(arr.shape[2])
+    if channels >= 4:
+        if not arr.flags["C_CONTIGUOUS"]:
+            arr = np_mod.ascontiguousarray(arr)
+        return cv2.cvtColor(arr[:, :, :4], cv2.COLOR_BGRA2BGR)
+    if channels == 3:
+        return arr.copy()
+    if channels == 1:
+        if not arr.flags["C_CONTIGUOUS"]:
+            arr = np_mod.ascontiguousarray(arr)
+        return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+    raise ValueError(f"unsupported WGC frame channel count {channels}")
+
+
+def _pacing_check(owner: Any, now_mono: float) -> bool:
+    """Record a callback and decide whether it should be converted/saved.
+
+    Pacing happens in the callback before any conversion or copy.  The first
+    frame is always accepted; later frames use a small tolerance so a 60 Hz
+    source is not pushed to the next 50/200 ms boundary by scheduling jitter.
+    """
+    with owner._lock:
+        owner._callback_frames += 1
+        owner._last_callback_mono = now_mono
+        interval = owner._min_interval
+        if interval > 0 and owner._latest is not None:
+            tolerance = min(0.006, max(0.002, interval * 0.15))
+            if (now_mono - owner._last_accept_mono) < (interval - tolerance):
+                return False
+        return True
+
+
+def _pacing_health(owner: Any) -> dict[str, Any]:
+    with owner._lock:
+        return {
+            "seq": int(owner._latest.seq) if owner._latest is not None else 0,
+            "callback_frames": int(owner._callback_frames),
+            "accepted_frames": int(owner._accepted_frames),
+            "max_fps": owner._max_fps,
+        }
 
 
 class WgcSession:
@@ -70,6 +128,13 @@ class WgcSession:
         self._error: str | None = None
         self._control: Any = None
         self._capture: Any = None
+        self._seq = 0
+        self._max_fps: float | None = None
+        self._min_interval = 0.0
+        self._last_accept_mono = 0.0
+        self._callback_frames = 0
+        self._accepted_frames = 0
+        self._last_callback_mono = 0.0
 
         interval = max(1, int(minimum_update_interval_ms)) if minimum_update_interval_ms else None
         try:
@@ -84,25 +149,26 @@ class WgcSession:
 
         @capture.event
         def on_frame_arrived(frame: Any, control: Any) -> None:
+            now_mono = time.monotonic()
+            if not _pacing_check(self, now_mono):
+                return
             try:
                 buf = frame.frame_buffer
                 if buf is None:
                     return
-                arr = np.asarray(buf)
-                if arr.ndim == 2:
-                    arr = arr[:, :, None]
-                if arr.shape[2] >= 3:
-                    bgr = np.ascontiguousarray(arr[:, :, :3]).copy()
-                else:
-                    bgr = np.repeat(np.ascontiguousarray(arr[:, :, :1]), 3, axis=2).copy()
+                bgr = _frame_buffer_to_bgr(np, buf)
                 h, w = int(bgr.shape[0]), int(bgr.shape[1])
                 with self._lock:
+                    self._seq += 1
+                    self._accepted_frames += 1
+                    self._last_accept_mono = now_mono
                     self._latest = WgcFrame(
                         bgr=bgr,
                         width=w,
                         height=h,
                         timestamp=time.time(),
                         timespan=int(getattr(frame, "timespan", 0) or 0),
+                        seq=self._seq,
                     )
                     self._error = None
                 self._first_frame.set()
@@ -122,6 +188,18 @@ class WgcSession:
         except Exception as exc:  # noqa: BLE001
             self._closed.set()
             raise WgcError(f"WGC start failed: {exc}") from exc
+
+    def set_max_fps(self, fps: float | None) -> None:
+        """Set the Python-side capture cap (None = accept every callback)."""
+        if fps is None:
+            value: float | None = None
+        else:
+            value = float(fps)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("max fps must be None or a positive finite number")
+        with self._lock:
+            self._max_fps = value
+            self._min_interval = 0.0 if value is None else 1.0 / value
 
     def wait_for_frame(self, timeout_s: float = 1.0) -> bool:
         """Wait until the first WGC frame arrives (or the session closes)."""
@@ -159,6 +237,7 @@ class WgcSession:
             "height": frame.height if frame else 0,
             "frame_age_s": round(time.time() - frame.timestamp, 3) if frame else None,
             "error": error,
+            **_pacing_health(self),
         }
 
     def close(self) -> None:
@@ -211,6 +290,13 @@ class WgcMonitorSession:
         self._error: str | None = None
         self._control: Any = None
         self._capture: Any = None
+        self._seq = 0
+        self._max_fps: float | None = None
+        self._min_interval = 0.0
+        self._last_accept_mono = 0.0
+        self._callback_frames = 0
+        self._accepted_frames = 0
+        self._last_callback_mono = 0.0
 
         interval = max(1, int(minimum_update_interval_ms)) if minimum_update_interval_ms else None
         try:
@@ -225,25 +311,26 @@ class WgcMonitorSession:
 
         @capture.event
         def on_frame_arrived(frame: Any, control: Any) -> None:
+            now_mono = time.monotonic()
+            if not _pacing_check(self, now_mono):
+                return
             try:
                 buf = frame.frame_buffer
                 if buf is None:
                     return
-                arr = np.asarray(buf)
-                if arr.ndim == 2:
-                    arr = arr[:, :, None]
-                if arr.shape[2] >= 3:
-                    bgr = np.ascontiguousarray(arr[:, :, :3]).copy()
-                else:
-                    bgr = np.repeat(np.ascontiguousarray(arr[:, :, :1]), 3, axis=2).copy()
+                bgr = _frame_buffer_to_bgr(np, buf)
                 h, w = int(bgr.shape[0]), int(bgr.shape[1])
                 with self._lock:
+                    self._seq += 1
+                    self._accepted_frames += 1
+                    self._last_accept_mono = now_mono
                     self._latest = WgcFrame(
                         bgr=bgr,
                         width=w,
                         height=h,
                         timestamp=time.time(),
                         timespan=int(getattr(frame, "timespan", 0) or 0),
+                        seq=self._seq,
                     )
                     self._error = None
                 self._first_frame.set()
@@ -263,6 +350,18 @@ class WgcMonitorSession:
         except Exception as exc:  # noqa: BLE001
             self._closed.set()
             raise WgcError(f"WGC monitor start failed: {exc}") from exc
+
+    def set_max_fps(self, fps: float | None) -> None:
+        """Set the Python-side capture cap (None = accept every callback)."""
+        if fps is None:
+            value: float | None = None
+        else:
+            value = float(fps)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("max fps must be None or a positive finite number")
+        with self._lock:
+            self._max_fps = value
+            self._min_interval = 0.0 if value is None else 1.0 / value
 
     def wait_for_frame(self, timeout_s: float = 1.0) -> bool:
         return bool(self._first_frame.wait(max(0.0, float(timeout_s))))
@@ -298,6 +397,7 @@ class WgcMonitorSession:
             "height": frame.height if frame else 0,
             "frame_age_s": round(time.time() - frame.timestamp, 3) if frame else None,
             "error": error,
+            **_pacing_health(self),
         }
 
     def close(self) -> None:

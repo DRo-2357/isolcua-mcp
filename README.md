@@ -38,9 +38,13 @@ it at any time, and AI yields automatically as soon as the user touches it.
 - **On-demand full-screen preview:** rendering only runs while a viewer is
   visible and connected to that source. Target FPS cap presets are `30` / `10` /
   `5` (default `10`; `WMIS_PREVIEW_FPS` accepts 1–30). They are upper bounds:
-  actual FPS is still bounded by hidden-desktop render / shared PrintWindow
-  speed (no frame reuse or minimum-FPS fallback). The same cap applies to shared
-  window previews.
+  actual FPS is still bounded by hidden-desktop render, shared PrintWindow or
+  VDD WGC capture speed (no frame reuse or minimum-FPS fallback). VDD WGC frames
+  carry a monotonic sequence number and static-screen keepalives reuse the last
+  JPEG without re-encoding or repainting; the same cap applies to shared window
+  previews. For Route 3 on a 1920×1080@60 Hz VDD with real Edge video, 1080p /
+  720p / 480p at a 30 fps cap measured ~30 fps received / new / painted with
+  p95 frame interval ~35–37 ms.
 - **Resolution presets:** default `1080p` (16:10 virtual screen 2560×1600 →
   1728×1080), switchable to `720p` (1152×720) or `480p` (768×480); always the
   complete virtual screen, never a cropped single window. Shared window previews
@@ -295,7 +299,7 @@ OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
 - **多浏览器窗口 CDP 跟随**：同一浏览器进程存在多个顶层窗口时，CDP 活动目标解析按 EnumWindows 的 z 序优先选择最顶层浏览器窗口；`App(mode="switch")` 及 CDP AI 点击发现目标窗口不是当前顶层浏览器窗口时会自动重连到该窗口当前选中的标签页，避免切到另一个 Edge 窗口后仍操作旧窗口的页面。
 - **AI Computer Use 窗口操控**：`Click` / `Move(drag=True)` 与预览输入共用 `WM_NCHITTEST` 非客户区逻辑：AI 可直接点击标题栏最小化/最大化/关闭、双击标题栏最大化/还原、从标题栏拖动窗口、点击被遮挡窗口的可见区域自动置前激活；`App(mode='switch')` 支持按名称或 Snapshot `window_id` 还原已最小化窗口并置前；CDP 点击/输入/滚轮先校验落点最顶层窗口，避免窗口重叠时把输入穿透到后台浏览器的旧页面。
 - **隐藏桌面窗口手动操控**：监控窗口工具栏新增“窗口”下拉列表（来自帧元数据，含已最小化窗口），选择即可把对应窗口还原到前台并激活；在预览画面里拖动窗口标题栏可移动窗口、双击标题栏最大化/还原、拖动边框可调整大小、点击最小化/最大化/关闭按钮直接作用到顶层窗口；点击被遮挡窗口的可见区域会像真实桌面一样把它置前激活。修复监控窗口最小化后无法恢复/无法置前的问题（UI 线程显式清除最小化状态并通过 Win32 置顶再取消置顶把窗口带到前台）。
-- **帧率口径**：监控窗口右侧信息区（窗口选择之后、接管控制之前）显示当前活动画面源的两个数——`帧率` = 最近 1 秒收到的帧数（`stale=false` 且序号变化），`新画面` = 其中画面真正变化的帧数（`unchanged=false`）；2 s 没有新帧时显示"画面未更新 Ns"；有降级窗口时显示"降级 N 窗口"。目标帧率上限由工具栏/托盘的 `30 / 10 / 5 fps` 选择（默认 10），同时作用于隔离桌面 worker、共享桌面与虚拟桌面VDD 预览循环；它只是上限，实际帧率仍受渲染/抓取速度限制（`IsolationStatus.preview.fps_target` 为当前上限，`fps_actual` 为实际值）。状态与审批位于工具栏左侧，信息标签宽度按字体度量一次算定，因此 FPS 数字位数变化不会移动状态、审批或其他按钮；空白的"画面未更新 / 降级"不占位。
+- **帧率口径**：监控窗口右侧信息区（窗口选择之后、接管控制之前）显示当前活动画面源的两个数——`帧率` = 最近 1 秒收到的帧数（`stale=false` 且序号变化），`新画面` = 其中画面真正变化的帧数（`unchanged=false`）；2 s 没有新帧时显示"画面未更新 Ns"；有降级窗口时显示"降级 N 窗口"。目标帧率上限由工具栏/托盘的 `30 / 10 / 5 fps` 选择（默认 10），同时作用于隔离桌面 worker、共享桌面与虚拟桌面VDD 预览循环；它只是上限，实际帧率仍受渲染/抓取速度限制（`IsolationStatus.preview.fps_target` 为当前上限，`fps_actual` 为实际值）。VDD 预览路径使用 WGC 回调单次 `cv2.cvtColor(BGRA2BGR)` 转换、帧序号 `frame_seq`、0.5 s 低频窗口维护缓存、无新帧时快速返回并对相同帧不重复 MD5/JPEG/解码/绘制；10/5 档在 WGC 回调侧按 Python 门限制，30 档保留 WGC 原生节奏（约 39–44 Hz）并由 30 fps 发送循环限速，避免回调抖动造成 20–27 fps 掉帧。监控端 `FrameDecoder` 用 OpenCV 解码并最多 2 个解码 worker、在工作线程按窗口目标尺寸预缩放，`VideoWidget` 真正绘制时发出 `frame_painted`，`MonitorWindow.stream_metrics()` 可读取 received / new_picture / decoded / painted 计数与 fps；为保持实时性，控制器和监控进程启动时禁用 Windows EcoQoS/Power Throttling 的 execution-speed 节流并固定 OpenCV 单线程（不改变系统电源计划或进程优先级）。状态与审批位于工具栏左侧，信息标签宽度按字体度量一次算定，因此 FPS 数字位数变化不会移动状态、审批或其他按钮；空白的"画面未更新 / 降级"不占位。
 - **输入路由**：UIA Patterns（Invoke/Toggle/Select/Value/Scroll 等）→ `PostMessage/SendMessageTimeoutW` 窗口消息 → 浏览器 CDP。**不使用** `SetCursorPos` / `mouse_event` / `keybd_event` / `SendInput` / 默认桌面截屏/系统剪贴板。
 - **浏览器**：`App` 启动 Chrome/Edge/Brave 时自动附加固定持久化专用 `--user-data-dir=<runtime>/profiles/persistent-<browser>`、`--remote-debugging-port=0` 与抗遮挡/后台节流启动参数（保留 `--disable-sync` 避免账号同步弹窗），通过 `DevToolsActivePort` 连接回环 CDP；跨会话保留 Cookie、登录状态、历史、扩展与保存的密码自动填充，仍不触碰真实 Edge/Chrome 的用户资料目录。`Snapshot(use_dom=True)` 返回页面 DOM 元素，点击/输入/滚动走 CDP；画面不依赖 CDP。
 - **不静默回退**：不支持的应用/操作（GPU 直绘/游戏/Canvas、部分 WPF、Store/UWP、需要真实指针/输入法的控件、依赖系统键盘状态的快捷键等）返回明确的 `Error[CODE]`，绝不退回用户默认桌面执行。共享真实窗口（`ShareWindow`）是**显式、逐窗经用户批准**的独立通道，不是回退。
@@ -310,7 +314,7 @@ OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
 - 预览是逐窗 `PrintWindow` 合成（单一来源），不是物理显示器；始终显示完整虚拟屏，不按单窗口裁剪。
 - 无响应窗口（模态弹窗、GPU 窗口、卡死应用）不会阻塞管线：采集子进程超时即被杀掉重拉，该窗口进入指数退避隔离并沿用上一张有效位图（帧元数据 `degraded_windows` 标注，监控窗口画橙色描边）；被隔离窗口的画面可能滞后，直到它恢复响应。
 - 窗口缓存/遮挡剔除/预算调度会让**未被遮挡但未到刷新年龄**的后台窗口沿用上一帧位图（顶层窗口每帧重采）；工具路径（`Screenshot`/`Snapshot`）会强制刷新所有可见窗口。
-- 画面更新频率 = 隐藏桌面渲染速度：最大化 2560×1600 浏览器窗口实测约 8.7 fps（单帧采集 p50 ≈ 83 ms）；即使帧率上限选 30 fps，实际帧率仍受渲染/抓取速度限制（帧不复用，没有最低帧率保底——渲染变慢时画面更新随之变慢，工具条提示「画面未更新 Ns」）。共享窗口预览受 `PrintWindow` 抓取速度影响（每帧直抓顶层位图并按分辨率框缩放）。浏览器窗口刚创建或几何刚变化的瞬间，`PrintWindow` 可能返回纯色表面（Chromium 尚未重绘）；管线对这种情况**重试一次**（`capture_uniform_retry`），仍为纯色则如实显示。
+- 画面更新频率 = 隐藏桌面渲染速度：最大化 2560×1600 浏览器窗口实测约 8.7 fps（单帧采集 p50 ≈ 83 ms）；即使帧率上限选 30 fps，实际帧率仍受渲染/抓取速度限制（帧不复用，没有最低帧率保底——渲染变慢时画面更新随之变慢，工具条提示「画面未更新 Ns」）。共享窗口预览受 `PrintWindow` 抓取速度影响（每帧直抓顶层位图并按分辨率框缩放）。VDD 预览需要 WGC 原始回调在动态内容上足够高（实测本机 1920×1080@60 Hz VDD、Bilibili 动态视频、`minimum_update_interval_ms=None` 10 s 平均约 39–44 fps）；若驱动/系统使原始回调低于 30 fps，软件管线无法凭空补帧，也不会自动更换采集后端、驱动或抓取主屏。静态页面 WGC 不再产生新帧时只发送 `unchanged=true` 保活帧，不重编码/重绘，也不计入新画面。浏览器窗口刚创建或几何刚变化的瞬间，`PrintWindow` 可能返回纯色表面（Chromium 尚未重绘）；管线对这种情况**重试一次**（`capture_uniform_retry`），仍为纯色则如实显示。
 - 预览输入依赖隐藏桌面的 UIA/窗口消息/CDP 能力：浏览器页面内容与经典 Win32 控件可用；浏览器顶栏/地址栏通过 UIA 回退支持聚焦、文本与退格（地址栏特殊快捷键、系统级快捷键等仍受隐藏桌面限制）；中文输入走输入法文本事件（不转发系统剪贴板）。
 - 通过浏览器菜单新建/切换标签页后，CDP 仍附着原页面目标，尚未实现多标签目标跟随。
 - `App(mode="launch")` 只解析经典 exe（PATH / App Paths），不使用 ShellExecute/Start Menu；Store/UWP/执行别名/`explorer.exe` 明确拒绝。

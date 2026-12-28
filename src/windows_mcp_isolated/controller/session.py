@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections import deque
@@ -34,6 +35,7 @@ from windows_mcp_isolated.errors import (
 from windows_mcp_isolated.models import SessionState
 
 Listener = Callable[[str, dict[str, Any]], None]
+logger = logging.getLogger("wmis.controller")
 
 
 class IsolationSession:
@@ -427,6 +429,15 @@ class IsolationSession:
         if changed:
             self.record_action("Preview:fps", f"fps={int(value)}", ok=True, duration_ms=0.0, result_summary=f"{int(value)} fps cap")
             self._configure_preview()
+            for attr in ("shared", "virtual_desktop"):
+                manager = getattr(self, attr, None)
+                sync = getattr(manager, "set_preview_fps", None)
+                if not callable(sync):
+                    continue
+                try:
+                    sync(value)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Preview:fps manager=%s sync failed: %s", attr, exc)
             self._emit_state()
         return self.status()
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import sys
 import threading
 import time
 from collections import deque
@@ -84,6 +85,47 @@ SPECIAL_KEYS: dict[int, str] = {
 }
 
 
+_POWER_THROTTLING_DISABLED = False
+
+
+def _disable_power_throttling() -> None:
+    """Keep the monitor process on performance cores while a video/Edge is active.
+
+    Windows EcoQoS execution-speed throttling otherwise moves this background
+    process to efficiency cores, turning 1080p JPEG decode from ~10 ms to ~45 ms.
+    """
+    global _POWER_THROTTLING_DISABLED
+    if _POWER_THROTTLING_DISABLED:
+        return
+    _POWER_THROTTLING_DISABLED = True
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        class _State(ctypes.Structure):
+            _fields_ = [
+                ("Version", ctypes.c_ulong),
+                ("ControlMask", ctypes.c_ulong),
+                ("StateMask", ctypes.c_ulong),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=False)
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetProcessInformation.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+        k32.SetProcessInformation.restype = ctypes.c_int
+        state = _State(1, 1, 0)
+        k32.SetProcessInformation(k32.GetCurrentProcess(), 4, ctypes.byref(state), ctypes.sizeof(state))
+    except Exception:
+        pass
+    try:
+        import cv2
+
+        cv2.setNumThreads(1)
+    except Exception:
+        pass
+
+
 def _make_icon(color: str) -> QIcon:
     pix = QPixmap(64, 64)
     pix.fill(Qt.GlobalColor.transparent)
@@ -111,41 +153,111 @@ class FrameDecoder(QObject):
 
     decoded = Signal(dict, object)
 
-    def __init__(self, parent: QObject | None = None) -> None:
+    def __init__(self, parent: QObject | None = None, *, workers: int = 2) -> None:
         super().__init__(parent)
         self._lock = threading.Lock()
-        self._latest: tuple[dict[str, Any], bytes] | None = None
-        self._event = threading.Event()
+        self._cond = threading.Condition(self._lock)
+        self._queue: deque[tuple[int, dict[str, Any], bytes]] = deque()
         self._stop = threading.Event()
         self._dropped = 0
         self._decoded = 0
-        self._thread = threading.Thread(target=self._run, name="wmis-monitor-decode", daemon=True)
-        self._thread.start()
+        self._next_order = 0
+        self._last_emitted_order = -1
+        self._target_w = 0
+        self._target_h = 0
+        self._target_dpr = 1.0
+        self._worker_count = max(1, int(workers))
+        self._threads: list[threading.Thread] = []
+        for index in range(self._worker_count):
+            thread = threading.Thread(
+                target=self._run,
+                name=f"wmis-monitor-decode-{index + 1}",
+                daemon=True,
+            )
+            self._threads.append(thread)
+            thread.start()
+        self._thread = self._threads[0]
+
+    def set_target_size(self, width: int, height: int, dpr: float = 1.0) -> None:
+        """Pre-scale decoded frames off the GUI thread to the video widget's target box."""
+        try:
+            w = max(0, int(width))
+            h = max(0, int(height))
+            d = max(0.5, float(dpr or 1.0))
+        except (TypeError, ValueError):
+            return
+        with self._lock:
+            self._target_w, self._target_h, self._target_dpr = w, h, d
 
     def submit(self, meta: dict[str, Any], data: bytes) -> None:
-        with self._lock:
-            if self._latest is not None:
+        with self._cond:
+            order = self._next_order
+            self._next_order += 1
+            # Keep a small bounded queue; 2 workers can decode 1080p frames in parallel,
+            # and if the GUI/decoder falls behind the oldest pending frame is discarded.
+            max_pending = max(2, self._worker_count * 2)
+            while len(self._queue) >= max_pending:
+                self._queue.popleft()
                 self._dropped += 1
-            self._latest = (dict(meta or {}), data)
-        self._event.set()
+            self._queue.append((order, dict(meta or {}), data))
+            self._cond.notify()
 
     def _run(self) -> None:
-        while not self._stop.is_set():
-            if not self._event.wait(0.2):
-                continue
-            self._event.clear()
-            with self._lock:
-                item, self._latest = self._latest, None
-            if item is None:
-                continue
-            meta, data = item
-            try:
-                image = QImage.fromData(data, "JPEG")
-            except Exception:
-                continue
+        try:
+            import cv2
+            import numpy as np
+        except Exception:  # noqa: BLE001
+            cv2 = None
+            np = None
+        while True:
+            with self._cond:
+                while not self._stop.is_set() and not self._queue:
+                    self._cond.wait(0.2)
+                if self._stop.is_set() and not self._queue:
+                    return
+                if not self._queue:
+                    continue
+                order, meta, data = self._queue.popleft()
+            image = None
+            # OpenCV releases the GIL inside imdecode, so decoding 1080p JPEGs here does
+            # not starve the Qt GUI thread (QImage.fromData held the GIL on this build).
+            if cv2 is not None and np is not None:
+                try:
+                    arr = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if arr is not None and getattr(arr, "ndim", 0) == 3 and arr.shape[2] == 3:
+                        h, w = int(arr.shape[0]), int(arr.shape[1])
+                        with self._lock:
+                            tw, th, dpr = self._target_w, self._target_h, self._target_dpr
+                        if tw > 0 and th > 0:
+                            # Only downscale in the worker; larger monitor windows keep the
+                            # source pixels and let the existing smooth painter upscale.
+                            scale = min(tw / float(w), th / float(h), 1.0)
+                            out_w = max(1, int(round(w * scale)))
+                            out_h = max(1, int(round(h * scale)))
+                            if (out_w, out_h) != (w, h):
+                                arr = cv2.resize(arr, (out_w, out_h), interpolation=cv2.INTER_AREA)
+                                h, w = out_h, out_w
+                        stride = int(arr.strides[0])
+                        image = QImage(arr.data, w, h, stride, QImage.Format.Format_BGR888).copy()
+                        if tw > 0 and th > 0 and abs(dpr - 1.0) > 1e-6:
+                            image.setDevicePixelRatio(dpr)
+                except Exception:  # noqa: BLE001
+                    image = None
+            if image is None or image.isNull():
+                try:
+                    image = QImage.fromData(data, "JPEG")
+                except Exception:
+                    continue
             if image.isNull():
                 continue
-            self._decoded += 1
+            with self._cond:
+                # Two workers may finish out of order; never let an older frame overwrite
+                # a newer decoded picture. Drop stale results and newer pending duplicates.
+                if order < self._last_emitted_order:
+                    self._dropped += 1
+                    continue
+                self._last_emitted_order = order
+                self._decoded += 1
             self.decoded.emit(meta, image)
 
     def stats(self) -> dict[str, int]:
@@ -153,14 +265,16 @@ class FrameDecoder(QObject):
             return {"decoded": self._decoded, "dropped": self._dropped}
 
     def stop(self) -> None:
-        self._stop.set()
-        self._event.set()
+        with self._cond:
+            self._stop.set()
+            self._cond.notify_all()
 
 
 class VideoWidget(QWidget):
     """Displays decoded frames, the AI logical pointer overlay, and routes takeover input."""
 
     input_message = Signal(dict)
+    frame_painted = Signal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -262,7 +376,13 @@ class VideoWidget(QWidget):
         if image is None or image.isNull():
             return
         self._pixmap = QPixmap.fromImage(image)
-        self._frame_size = image.size()
+        # Keep the logical size for aspect fitting/pointer mapping (pre-scaled frames
+        # may carry a devicePixelRatio > 1 on high-DPI displays).
+        try:
+            logical = image.deviceIndependentSize()
+            self._frame_size = QSize(max(1, int(round(logical.width()))), max(1, int(round(logical.height()))))
+        except Exception:
+            self._frame_size = image.size()
         self._meta = dict(meta or {})
         self._apply_pointer_state()
         self.update()
@@ -325,9 +445,16 @@ class VideoWidget(QWidget):
     def paintEvent(self, event: QEvent) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        painter.fillRect(self.rect(), QColor("#070b12"))
         target = self.content_rect()
+        need_smooth = True
+        if self._pixmap is not None and not self._pixmap.isNull():
+            dpr = float(self.devicePixelRatioF() or 1.0)
+            need_smooth = not (
+                abs(target.width() * dpr - self._pixmap.width()) <= 1.5
+                and abs(target.height() * dpr - self._pixmap.height()) <= 1.5
+            )
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, need_smooth)
+        painter.fillRect(self.rect(), QColor("#070b12"))
         if self._pixmap is not None and not self._pixmap.isNull():
             painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
         else:
@@ -354,6 +481,12 @@ class VideoWidget(QWidget):
         if self._show_ai_pointer and not self._user_control:
             self._paint_ai_pointer(painter, target)
         painter.end()
+        if self._pixmap is not None and not self._pixmap.isNull():
+            try:
+                seq = int((self._meta or {}).get("seq") or 0)
+            except (TypeError, ValueError):
+                seq = 0
+            self.frame_painted.emit(seq)
 
     def _paint_ai_pointer(self, painter: QPainter, target: QRectF) -> None:
         pointer = self._pointer
@@ -682,6 +815,7 @@ class ElidedStatusLabel(QLabel):
 class MonitorWindow(QMainWindow):
     def __init__(self, client: PreviewClient, *, debug: bool = False, runtime_dir: str | None = None) -> None:
         super().__init__()
+        _disable_power_throttling()
         self.client = client
         self.debug = bool(debug)
         self.runtime_dir = runtime_dir
@@ -735,6 +869,13 @@ class MonitorWindow(QMainWindow):
         self._last_fresh_seq: Any = None
         self._last_fresh_at: float = 0.0
         self._last_decoded_seq: Any = None
+        self._last_displayed_frame_seq: Any = None
+        # Observability counters (received/new-picture/decoded/painted).
+        self._received_total: int = 0
+        self._decoded_total: int = 0
+        self._painted_total: int = 0
+        self._decoded_times: deque[float] = deque(maxlen=240)
+        self._painted_times: deque[float] = deque(maxlen=240)
         self._window_signature: tuple[Any, ...] = ()
         self._selected_window_hwnd: int = 0
         self._decoder: FrameDecoder | None = FrameDecoder(self)
@@ -962,6 +1103,7 @@ class MonitorWindow(QMainWindow):
         video_layout.setContentsMargins(10, 10, 10, 0)
         self.video = VideoWidget(video_frame)
         self.video.input_message.connect(self._on_input_message)
+        self.video.frame_painted.connect(self._on_video_painted)
         video_layout.addWidget(self.video, 1)
         grip_row = QHBoxLayout()
         grip_row.setContentsMargins(0, 0, 0, 0)
@@ -1900,12 +2042,44 @@ class MonitorWindow(QMainWindow):
     def _reset_stream_stats(self) -> None:
         self._frame_times.clear()
         self._picture_times.clear()
+        self._decoded_times.clear()
+        self._painted_times.clear()
+        self._received_total = 0
+        self._decoded_total = 0
+        self._painted_total = 0
         self._last_fresh_seq = None
         self._last_decoded_seq = None
+        self._last_displayed_frame_seq = None
         self._last_fresh_at = 0.0
         self._last_frame_meta = {}
         self._degraded_hwnds = set()
         self.video.set_degraded({}, set())
+
+    def _on_video_painted(self, _seq: int = 0) -> None:
+        self._painted_total += 1
+        self._painted_times.append(time.monotonic())
+
+    def stream_metrics(self) -> dict[str, Any]:
+        """Observable stream counters for acceptance checks and troubleshooting."""
+        self._update_fps_label()
+        now = time.monotonic()
+        while self._decoded_times and now - self._decoded_times[0] > 1.0:
+            self._decoded_times.popleft()
+        while self._painted_times and now - self._painted_times[0] > 1.0:
+            self._painted_times.popleft()
+        decoder_stats = self._decoder.stats() if self._decoder is not None else {"decoded": 0, "dropped": 0}
+        return {
+            "received_fps": float(len(self._frame_times)),
+            "new_picture_fps": float(len(self._picture_times)),
+            "decoded_fps": float(len(self._decoded_times)),
+            "painted_fps": float(len(self._painted_times)),
+            "received_total": int(self._received_total),
+            "decoded_total": int(self._decoded_total),
+            "painted_total": int(self._painted_total),
+            "decoder": dict(decoder_stats),
+            "route": self._route,
+            "fps_label": self.fps_label.text(),
+        }
 
     def _on_source_activated(self, index: int) -> None:
         if index < 0:
@@ -2047,29 +2221,48 @@ class MonitorWindow(QMainWindow):
             self.video.set_degraded(meta, set())
         seq = meta.get("seq")
         stale = bool(meta.get("stale"))
+        unchanged = bool(meta.get("unchanged"))
         fresh = (not stale) and (seq is None or seq != self._last_fresh_seq)
         if fresh:
             if seq is not None:
                 self._last_fresh_seq = seq
             now_mono = time.monotonic()
             self._frame_times.append(now_mono)
+            self._received_total += 1
             self._last_fresh_at = now_mono
-            if not bool(meta.get("unchanged")):
+            if not unchanged:
                 self._picture_times.append(now_mono)
         self._update_fps_label()
         self._update_source_tooltip()
+        # WGC keepalive frames marked unchanged with the same capture frame_seq carry
+        # no new picture: keep the received counter but skip redundant decode/repaint.
+        frame_seq = meta.get("frame_seq")
+        unchanged_keepalive = (
+            unchanged
+            and frame_seq is not None
+            and self._last_displayed_frame_seq is not None
+            and frame_seq == self._last_displayed_frame_seq
+        )
         # A repeated stale frame carries no new picture: skip decode and repaint entirely.
-        if not (stale and seq is not None and seq == self._last_decoded_seq):
+        if not unchanged_keepalive and not (stale and seq is not None and seq == self._last_decoded_seq):
             self._last_decoded_seq = seq
             if self._decoder is not None:
+                dpr = float(self.video.devicePixelRatioF() or 1.0)
+                self._decoder.set_target_size(
+                    max(1, int(round(self.video.width() * dpr))),
+                    max(1, int(round(self.video.height() * dpr))),
+                    dpr,
+                )
                 self._decoder.submit(self._last_frame_meta, data)
             else:
                 self.video.set_frame(self._last_frame_meta, data)
         if self.debug and self.diag_btn is not None and self.diag_btn.isChecked():
             timings = self._last_frame_meta.get("timings_ms") or {}
             pointer = self._last_frame_meta.get("pointer") or {}
+            metrics = self.stream_metrics()
             self.video.set_diag_text(
                 f"seq={self._last_frame_meta.get('seq')} fps={float(self._last_frame_meta.get('fps_actual') or 0):.1f} "
+                f"painted={metrics['painted_fps']:.1f} "
                 f"size={self._last_frame_meta.get('width')}x{self._last_frame_meta.get('height')} "
                 f"stale={bool(self._last_frame_meta.get('stale'))} total_ms={timings.get('total')} "
                 f"pointer=({pointer.get('x')},{pointer.get('y')})"
@@ -2080,6 +2273,11 @@ class MonitorWindow(QMainWindow):
             return
         if self._source_key_for_meta(meta) != self._current_source_key():
             return
+        frame_seq = meta.get("frame_seq")
+        if frame_seq is not None:
+            self._last_displayed_frame_seq = frame_seq
+        self._decoded_total += 1
+        self._decoded_times.append(time.monotonic())
         self.video.set_image(meta, image)
 
     def _on_input_message(self, message: dict[str, Any]) -> None:

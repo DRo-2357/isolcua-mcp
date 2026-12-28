@@ -82,6 +82,58 @@ def _find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _disable_power_throttling() -> None:
+    """Opt this process out of Windows EcoQoS execution-speed throttling.
+
+    When Edge/video plays in the background, Windows can throttle this controller
+    process to efficiency cores (measured: 1080p JPEG encode 6 ms on a P-core vs
+    ~25 ms on an E-core).  Disabling PROCESS_POWER_THROTTLING_EXECUTION_SPEED keeps
+    normal priority while restoring real-time capture/preview throughput.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        class _State(ctypes.Structure):
+            _fields_ = [
+                ("Version", ctypes.c_ulong),
+                ("ControlMask", ctypes.c_ulong),
+                ("StateMask", ctypes.c_ulong),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=False)
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetProcessInformation.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+        k32.SetProcessInformation.restype = ctypes.c_int
+        state = _State(1, 1, 0)  # Version=1, ControlMask=EXECUTION_SPEED, StateMask=off
+        k32.SetProcessInformation(k32.GetCurrentProcess(), 4, ctypes.byref(state), ctypes.sizeof(state))
+    except Exception:
+        pass
+    try:
+        # Avoid OpenCV pool contention between the WGC callback and preview resizing;
+        # single-thread resize/encode still fits comfortably in the 33 ms budget.
+        cv2.setNumThreads(1)
+    except Exception:
+        pass
+
+
+def _precise_event_wait(event: threading.Event, timeout: float) -> bool:
+    """Wait until the deadline without Windows ``Event.wait`` timer quantization.
+
+    On this Windows build ``Event.wait(0.033)`` can block for ~46 ms (three 15.6 ms
+    scheduler quanta), capping a 30 fps loop at ~21 fps.  ``time.sleep`` is accurate
+    to the millisecond here.  Wakeups for subscription changes are still bounded by
+    the frame interval (or 200 ms max), and the next loop iteration handles them.
+    """
+    if event.is_set():
+        return True
+    wait_s = max(0.0, float(timeout))
+    if wait_s > 0.0:
+        time.sleep(wait_s)
+    return event.is_set()
+
+
 class PreviewServer:
     def __init__(self, session: IsolationSession, settings: Settings) -> None:
         self.session = session
@@ -124,6 +176,7 @@ class PreviewServer:
     def start(self) -> None:
         if self._started:
             return
+        _disable_power_throttling()
         app = Starlette(
             routes=[
                 Route("/", self._index, methods=["GET"]),
@@ -1168,6 +1221,7 @@ class PreviewServer:
     # ------------------------------------------------------------------
     def _shared_preview_loop(self) -> None:
         last_img_hash: dict[str, str] = {}
+        last_frame_seq: dict[str, int] = {}
         last_jpeg: dict[str, bytes] = {}
         next_due: dict[str, float] = {}
         fps_times: dict[str, deque[float]] = {}
@@ -1176,6 +1230,7 @@ class PreviewServer:
             if self._shared_resend:
                 self._shared_resend = False
                 next_due.clear()
+                last_frame_seq.clear()
             try:
                 targets, wildcard = self._active_shared_targets()
             except Exception as exc:
@@ -1184,8 +1239,9 @@ class PreviewServer:
                 wildcard = {ROUTE_SHARED: False, ROUTE_VDD: False}
             any_subscription = any(targets[r] for r in targets) or any(wildcard.values())
             if not any_subscription:
-                if last_img_hash or last_jpeg or fps_times or self._shared_latest:
+                if last_img_hash or last_frame_seq or last_jpeg or fps_times or self._shared_latest:
                     last_img_hash.clear()
+                    last_frame_seq.clear()
                     last_jpeg.clear()
                     next_due.clear()
                     fps_times.clear()
@@ -1214,10 +1270,14 @@ class PreviewServer:
             for key in list(last_img_hash):
                 if key not in desired:
                     last_img_hash.pop(key, None)
+                    last_frame_seq.pop(key, None)
                     last_jpeg.pop(key, None)
                     next_due.pop(key, None)
                     fps_times.pop(key, None)
                     self._shared_latest.pop(key, None)
+            for key in list(last_frame_seq):
+                if key not in desired:
+                    last_frame_seq.pop(key, None)
             for key in list(last_jpeg):
                 if key not in desired:
                     last_jpeg.pop(key, None)
@@ -1245,13 +1305,18 @@ class PreviewServer:
                     continue
                 route, manager, _session = pair
                 started = time.monotonic()
-                next_due[sid] = started + interval
+                previous_due = next_due.get(sid)
+                if previous_due is None or previous_due < started - interval:
+                    due = started + interval
+                else:
+                    due = max(started, previous_due + interval)
+                next_due[sid] = due
                 try:
-                    frame = manager.preview_raw(
-                        sid,
-                        max_width=box[0],
-                        max_height=box[1],
-                    )
+                    preview_kwargs: dict[str, Any] = {"max_width": box[0], "max_height": box[1]}
+                    known_seq = last_frame_seq.get(sid) if last_jpeg.get(sid) is not None else None
+                    if known_seq is not None:
+                        preview_kwargs["known_seq"] = known_seq
+                    frame = manager.preview_raw(sid, **preview_kwargs)
                 except Exception as exc:
                     self._log_preview_exception(sid, exc)
                     continue
@@ -1260,19 +1325,50 @@ class PreviewServer:
                     meta.setdefault("source", "shared")
                     meta.setdefault("route", "shared-vdd" if route == ROUTE_VDD else "shared-desktop")
                     meta["share_id"] = str(meta.get("share_id") or sid)
-                    bgr = frame["bgr"]
-                    img_hash = hashlib.md5(bgr.tobytes(), usedforsecurity=False).hexdigest()
-                    unchanged = last_img_hash.get(sid) == img_hash
-                    if unchanged:
-                        data = last_jpeg.get(sid)
+                    frame_seq_raw = frame.get("frame_seq") if isinstance(frame, dict) else None
+                    if frame_seq_raw is None and isinstance(frame.get("meta"), dict):
+                        frame_seq_raw = frame["meta"].get("frame_seq")
+                    frame_seq = int(frame_seq_raw) if frame_seq_raw is not None else None
+                    frame_ts = frame.get("frame_timestamp") if isinstance(frame, dict) else None
+                    if frame_ts is None and isinstance(frame.get("meta"), dict):
+                        frame_ts = frame["meta"].get("frame_timestamp")
+                    bgr = frame.get("bgr") if isinstance(frame, dict) else None
+                    if frame_seq is not None:
+                        # WGC path: frame identity is the capture sequence number, not a frame hash.
+                        meta["frame_seq"] = frame_seq
+                        if frame_ts is not None:
+                            meta["frame_timestamp"] = frame_ts
+                        if last_frame_seq.get(sid) == frame_seq and last_jpeg.get(sid) is not None:
+                            unchanged = True
+                            data = last_jpeg[sid]
+                        else:
+                            if bgr is None:
+                                raise RuntimeError("preview_raw returned no pixels for a new frame")
+                            ok, encoded = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+                            if not ok:
+                                logger.warning("shared preview encode failed sid=%s", sid)
+                                continue
+                            data = encoded.tobytes()
+                            unchanged = False
+                            last_frame_seq[sid] = frame_seq
+                            last_jpeg[sid] = data
+                            last_img_hash.pop(sid, None)
                     else:
-                        ok, encoded = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
-                        if not ok:
-                            logger.warning("shared preview encode failed sid=%s", sid)
-                            continue
-                        data = encoded.tobytes()
-                        last_img_hash[sid] = img_hash
-                        last_jpeg[sid] = data
+                        # Legacy/PrintWindow path (no capture seq): keep the MD5 unchanged check.
+                        if bgr is None:
+                            raise RuntimeError("preview_raw returned no pixels")
+                        img_hash = hashlib.md5(bgr.tobytes(), usedforsecurity=False).hexdigest()
+                        unchanged = last_img_hash.get(sid) == img_hash
+                        if unchanged:
+                            data = last_jpeg.get(sid)
+                        else:
+                            ok, encoded = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+                            if not ok:
+                                logger.warning("shared preview encode failed sid=%s", sid)
+                                continue
+                            data = encoded.tobytes()
+                            last_img_hash[sid] = img_hash
+                            last_jpeg[sid] = data
                     if not data:
                         continue
                     times = fps_times.setdefault(sid, deque(maxlen=240))
@@ -1299,10 +1395,11 @@ class PreviewServer:
                 except Exception as exc:
                     self._log_preview_exception(f"{sid}:frame", exc)
             pending_due = [next_due[sid] for sid in desired if sid in next_due]
-            timeout = 0.2
             if pending_due:
-                timeout = max(0.002, min(0.2, min(pending_due) - time.monotonic()))
-            self._shared_wake.wait(timeout)
+                timeout = max(0.0, min(0.2, min(pending_due) - time.monotonic()))
+            else:
+                timeout = 0.2
+            _precise_event_wait(self._shared_wake, timeout)
 
     # ------------------------------------------------------------------
     # Preview input worker (off the event loop)

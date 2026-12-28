@@ -320,7 +320,8 @@ OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
   - Edge/Chromium 普通网页控件：点击/右键/中键/滚轮沿用 posted 消息；`Type` 走 posted 消息结果标 `unverified`，页面是否响应由应用决定，需用 `Snapshot` 复核；`Shortcut` 默认 `auto` 对 Chromium/Edge 使用 `thread_state`（显式 `method='posted'` 仅作旧行为诊断）：真实 Edge（当前用户 Bilibili 页面与隔离 Edge profile）实测 `Ctrl+L/T/W/F`、`Ctrl+Shift+T`、`Alt+Left`、`F5`、`F11`、`Ctrl+S`（弹出“另存为”后关闭，无新文件）及普通文本/导航键生效；目标/同进程窗口拥有物理前台或最近有物理输入时返回 `WINDOW_YIELDED`，不抢焦点；结果仍标 `unverified`，需用截图/`Snapshot` 复核；Chromium 独立菜单按整屏坐标点击；私有 `Clipboard` 粘贴是文本插入语义，不触发页面内部 Ctrl+V 逻辑；
   - **Win11 Explorer 桌面弹出菜单**（`Microsoft.UI.Content.PopupWindowSiteBridge`）：posted 鼠标消息不可用，结果附 `limitations=["win11_desktop_popup_posted_mouse_unsupported"]` 与说明；`Shortcut` 的 `auto` 仅对已验证 Chromium/EDIT 启用 `thread_state`，该桌面弹窗仍不支持 posted 鼠标；**Edge/浏览器右键菜单/书签菜单保持支持**；
   - **Explorer OLE 文件拖放**：通用拖动引擎仍会发送同顶层窗口的 down→分段 move→up 序列，但 OLE 拖放可能忽略 posted 消息，返回 `limitations=["explorer_ole_file_drag_may_be_ignored"]`，不作为验收目标（可用剪切/粘贴快捷键替代，绝不回退物理输入）;
-  - **DirectInput/Raw Input/游戏/反作弊**：posted 键鼠消息不保证能被读取，明确不支持/不可靠，绝不回退物理输入；Qt/自定义自绘控件只能观察/未验证。
+  - **DirectInput/Raw Input/游戏/反作弊**：posted 键鼠消息不保证能被读取，明确不支持/不可靠，绝不回退物理输入；Qt/自定义自绘控件只能观察/未验证。**Qt/微信额外边界（2026-12-28 真实 VDD 实测）**：`Weixin.exe`（`Qt51514QWindowIcon`）输入框可接收 `Type(target='vdd')` 的 posted `WM_CHAR` 文本但结果 `unverified`（无回读）；`Shortcut(target='vdd', 'ctrl+enter')` 默认 `auto` 选择 `posted`，`Ctrl` 不生效被当作 `Enter` 直接发送消息而非换行；显式 `method='thread_state'` 在微信窗口无法建立瞬态焦点并返回 `UNSUPPORTED_INTERACTION`（不静默回退）。因此 Qt/微信的组合键、换行、应用级快捷键不在支持范围，其他非白名单应用需单独实测。
+
 - 隐藏桌面 UIA 在部分应用较慢，已带节点预算、超时与重试上限。
 
 ## 配置（`WMIS_*` 环境变量）

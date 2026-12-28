@@ -75,7 +75,15 @@ class _FakeVdd:
 
     def key(self, sid, shortcut, **kwargs):
         self.calls.append(("key", sid, shortcut, kwargs))
-        return {"ok": True, "note": "key note", "limitations": ["posted key messages"], "pressed_keys": []}
+        return {
+            "ok": True,
+            "method": kwargs.get("method", "auto") if kwargs.get("method") in {"posted", "thread_state"} else "posted",
+            "input_model": "posted+thread_key_state" if kwargs.get("method") == "thread_state" else "posted",
+            "keyboard_state_applied": kwargs.get("method") == "thread_state",
+            "note": "key note",
+            "limitations": ["posted key messages"],
+            "pressed_keys": [],
+        }
 
     def launch(self, **kwargs):
         self.calls.append(("launch", kwargs))
@@ -180,7 +188,14 @@ def test_virtual_desktop_and_vdd_target_tools_routing(monkeypatch: pytest.Monkey
             await client.call_tool("Shortcut", {"shortcut": "ctrl+shift+s", "target": "vdd", "action": "down", "repeat": 2, "hold_ms": 0, "loc": [10, 20]})
             key_call = [c for c in fake.calls if c[0] == "key"][-1]
             assert key_call[1] == "vdd1" and key_call[2] == "ctrl+shift+s"
-            assert key_call[3] == {"action": "down", "repeat": 2, "hold_ms": 0, "x": 10, "y": 20, "window_id": None}
+            assert key_call[3] == {"action": "down", "repeat": 2, "hold_ms": 0, "x": 10, "y": 20, "window_id": None, "method": "auto"}
+            await client.call_tool("Shortcut", {"shortcut": "ctrl+f", "target": "vdd", "window_id": "win-2", "method": "thread_state"})
+            key_call = [c for c in fake.calls if c[0] == "key"][-1]
+            assert key_call[3] == {"action": "press", "repeat": 1, "hold_ms": 0, "x": None, "y": None, "window_id": "win-2", "method": "thread_state"}
+            posted_res = await client.call_tool("Shortcut", {"shortcut": "ctrl+f", "target": "vdd", "method": "posted"})
+            assert "method=posted" in str(posted_res.content)
+            hint_res = await client.call_tool("Shortcut", {"shortcut": "ctrl+f", "target": "vdd", "method": "thread_state"})
+            assert "posted+thread_key_state" in str(hint_res.content) and "keyboard_state_applied=True" in str(hint_res.content)
             await client.call_tool("Clipboard", {"target": "vdd", "mode": "set", "text": "multi\nline"})
             assert ("clipboard_set", "vdd1", "multi\nline") in fake.calls
             await client.call_tool("Clipboard", {"target": "vdd", "mode": "get"})

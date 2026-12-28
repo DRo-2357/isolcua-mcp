@@ -271,6 +271,20 @@ class RECT(ctypes.Structure):
         }
 
 
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
 class WINDOWPLACEMENT(ctypes.Structure):
     _fields_ = [
         ("length", wintypes.UINT),
@@ -504,6 +518,20 @@ user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
 user32.PrintWindow.restype = wintypes.BOOL
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.GetDesktopWindow.restype = wintypes.HWND
+user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+user32.AttachThreadInput.restype = wintypes.BOOL
+user32.GetKeyboardState.argtypes = [ctypes.c_void_p]
+user32.GetKeyboardState.restype = wintypes.BOOL
+user32.SetKeyboardState.argtypes = [ctypes.c_void_p]
+user32.SetKeyboardState.restype = wintypes.BOOL
+user32.SetFocus.argtypes = [wintypes.HWND]
+user32.SetFocus.restype = wintypes.HWND
+user32.GetFocus.restype = wintypes.HWND
+user32.GetActiveWindow.restype = wintypes.HWND
+user32.SetActiveWindow.argtypes = [wintypes.HWND]
+user32.SetActiveWindow.restype = wintypes.HWND
+user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(GUITHREADINFO)]
+user32.GetGUIThreadInfo.restype = wintypes.BOOL
 user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
 user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
@@ -1024,6 +1052,95 @@ def get_window_pid(hwnd: int) -> int:
     pid = wintypes.DWORD(0)
     user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
     return int(pid.value)
+
+
+def get_window_thread_id(hwnd: int) -> int:
+    """Return the GUI thread id that owns ``hwnd`` (0 on failure)."""
+    try:
+        return int(user32.GetWindowThreadProcessId(wintypes.HWND(int(hwnd)), None) or 0)
+    except Exception:
+        return 0
+
+
+def get_current_thread_id() -> int:
+    """Return the calling thread's Win32 thread id."""
+    try:
+        return int(kernel32.GetCurrentThreadId())
+    except Exception:
+        return 0
+
+
+def attach_thread_input(attach: bool, id_attach: int, id_attach_to: int) -> bool:
+    """Thin AttachThreadInput wrapper; never touches the physical foreground."""
+    try:
+        return bool(
+            user32.AttachThreadInput(
+                wintypes.DWORD(int(id_attach)),
+                wintypes.DWORD(int(id_attach_to)),
+                wintypes.BOOL(bool(attach)),
+            )
+        )
+    except Exception:
+        return False
+
+
+def get_keyboard_state() -> bytes | None:
+    """Return the calling thread's 256-byte keyboard state (requires attachment)."""
+    try:
+        buf = (ctypes.c_byte * 256)()
+        if not user32.GetKeyboardState(ctypes.byref(buf)):
+            return None
+        return bytes((int(value) & 0xFF) for value in buf)
+    except Exception:
+        return None
+
+
+def set_keyboard_state(state: bytes) -> bool:
+    """Apply a 256-byte thread keyboard state to the attached input queue."""
+    try:
+        raw = bytes(state)
+        if len(raw) != 256:
+            return False
+        buf = (ctypes.c_byte * 256)(*[value - 256 if value > 127 else value for value in raw])
+        return bool(user32.SetKeyboardState(ctypes.byref(buf)))
+    except Exception:
+        return False
+
+
+def get_thread_gui_info(thread_id: int) -> dict[str, Any]:
+    """Read a thread's active/focus HWNDs without activating anything."""
+    info = GUITHREADINFO()
+    info.cbSize = ctypes.sizeof(GUITHREADINFO)
+    try:
+        ok = bool(user32.GetGUIThreadInfo(wintypes.DWORD(int(thread_id)), ctypes.byref(info)))
+    except Exception:
+        ok = False
+    if not ok:
+        return {"ok": False, "flags": 0, "active_hwnd": 0, "focus_hwnd": 0}
+    return {
+        "ok": True,
+        "flags": int(info.flags),
+        "active_hwnd": hwnd_int(info.hwndActive),
+        "focus_hwnd": hwnd_int(info.hwndFocus),
+    }
+
+
+def set_focus(hwnd: int) -> bool:
+    """SetFocus inside an attached thread input queue; confirms the resulting focus."""
+    try:
+        user32.SetFocus(wintypes.HWND(int(hwnd)))
+        return hwnd_int(user32.GetFocus()) == int(hwnd)
+    except Exception:
+        return False
+
+
+def set_active_window(hwnd: int) -> bool:
+    """SetActiveWindow inside an attached thread input queue (never SetForegroundWindow)."""
+    try:
+        user32.SetActiveWindow(wintypes.HWND(int(hwnd)))
+        return hwnd_int(user32.GetActiveWindow()) == int(hwnd)
+    except Exception:
+        return False
 
 
 def is_window_cloaked(hwnd: int) -> bool:

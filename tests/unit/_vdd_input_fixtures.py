@@ -56,6 +56,25 @@ class FakeInput:
         self.closed_windows: set[int] = set()
         self.mid_drag_hook = None
         self.move_count = 0
+        # Thread-state keyboard engine state.
+        self.foreground = 0
+        self.last_input_age = 10_000_000
+        self.current_thread_id = 1
+        self.thread_ids: dict[int, int] = {hwnd: 7000 for hwnd in self.windows}
+        self.thread_ids[556] = 7001
+        self.keyboard_state = bytes(256)
+        self.focus_state: dict[int, dict[str, int]] = {}
+        self.attach_calls: list[tuple[bool, int, int]] = []
+        self.set_keyboard_calls: list[bytes] = []
+        self.set_focus_calls: list[int] = []
+        self.set_active_calls: list[int] = []
+        self.sent_key_messages: list[tuple[int, int, int, int, bytes]] = []
+        self.key_send_count = 0
+        self.fail_attach = False
+        self.fail_set_state = False
+        self.fail_key_send_after: int | None = None
+        self.thread_state_ctrl_a_selects = True
+        self.fail_clear_focus = False
 
     def install(self, monkeypatch) -> None:
         api = vdm.api
@@ -185,6 +204,73 @@ class FakeInput:
         rect = self.windows[int(hwnd)]["rect"]
         return (int(x) - rect.left, int(y) - rect.top)
 
+    # --- thread keyboard state / focus model ---------------------------
+    def get_current_thread_id(self):
+        return int(self.current_thread_id)
+
+    def get_window_thread_id(self, hwnd):
+        return int(self.thread_ids.get(int(hwnd), 7000))
+
+    def attach_thread_input(self, attach, id_attach, id_attach_to):
+        attach_b = bool(attach)
+        self.attach_calls.append((attach_b, int(id_attach), int(id_attach_to)))
+        if attach_b and self.fail_attach:
+            return False
+        return True
+
+    def get_keyboard_state(self):
+        return bytes(self.keyboard_state)
+
+    def set_keyboard_state(self, state):
+        raw = bytes(state)
+        self.set_keyboard_calls.append(raw)
+        if self.fail_set_state:
+            return False
+        self.keyboard_state = raw
+        return True
+
+    def get_thread_gui_info(self, thread_id):
+        state = self.focus_state.get(int(thread_id), {"active_hwnd": 0, "focus_hwnd": 0})
+        return {
+            "ok": True,
+            "flags": 0,
+            "active_hwnd": int(state.get("active_hwnd", 0)),
+            "focus_hwnd": int(state.get("focus_hwnd", 0)),
+        }
+
+    def set_focus(self, hwnd):
+        target = int(hwnd)
+        self.set_focus_calls.append(target)
+        if target == 0:
+            if self.fail_clear_focus:
+                return False
+            for state in self.focus_state.values():
+                state["focus_hwnd"] = 0
+            return True
+        tid = self.get_window_thread_id(target)
+        state = self.focus_state.setdefault(tid, {"active_hwnd": 0, "focus_hwnd": 0})
+        state["focus_hwnd"] = target
+        state["active_hwnd"] = target
+        return True
+
+    def set_active_window(self, hwnd):
+        target = int(hwnd)
+        self.set_active_calls.append(target)
+        if target == 0:
+            for state in self.focus_state.values():
+                state["active_hwnd"] = 0
+            return True
+        tid = self.get_window_thread_id(target)
+        state = self.focus_state.setdefault(tid, {"active_hwnd": 0, "focus_hwnd": 0})
+        state["active_hwnd"] = target
+        return True
+
+    def get_foreground_window(self):
+        return int(self.foreground)
+
+    def get_last_input_age_ms(self):
+        return int(self.last_input_age)
+
     # --- messages / edit model -----------------------------------------
     def map_virtual_key(self, vk, map_type=0):
         table = {0x41: 0x1E, 0x53: 0x1F, 0x43: 0x2E, 0x56: 0x2F, 0x0D: 0x1C, 0x1B: 0x01, 0x25: 0x4B, 0x26: 0x48, 0x27: 0x4D, 0x28: 0x50, 0x70 + 4: 0x3F, 0x10: 0x2A, 0x11: 0x1D, 0x12: 0x38}
@@ -242,6 +328,22 @@ class FakeInput:
 
     def send_message_timeout(self, hwnd, msg, wparam=0, lparam=0, timeout_ms=1000):
         self.send_calls.append((int(hwnd), int(msg), int(wparam)))
+        if msg in (self.WM_KEYDOWN, self.WM_KEYUP):
+            self.sent_key_messages.append((int(hwnd), int(msg), int(wparam), int(lparam), bytes(self.keyboard_state)))
+            self.key_send_count += 1
+            if self.fail_key_send_after is not None and self.key_send_count > self.fail_key_send_after:
+                return None
+            win = self.windows.get(int(hwnd))
+            if (
+                msg == self.WM_KEYDOWN
+                and int(wparam) == ord("A")
+                and (self.keyboard_state[0x11] & 0x80)
+                and self.thread_state_ctrl_a_selects
+                and win is not None
+                and "content" in win
+            ):
+                win["sel"] = (0, self._u16len(win.get("content", "")))
+            return 0
         win = self.windows.get(int(hwnd))
         if msg == self.EM_SETSEL and win is not None:
             content = win.get("content", "")

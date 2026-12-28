@@ -108,19 +108,29 @@ it at any time, and AI yields automatically as soon as the user touches it.
   reboot cannot revive the dormant virtual monitor), re-enabling it only while
   Route 3 needs it; without the helper auto mode falls back to topology-only
   lifecycle and exposes `device_gate.gate_mode="topology-fallback"` + `hint`.
-  The whole virtual monitor supports
-  the full posted input engine: `Click(hold_ms)` (long press; presses directly
-  without a prior hover move so Chromium's immediate `WM_MOUSELEAVE` cannot cancel
-  page long-press timers such as Bilibili's one-click triple like; corrected
-  `DOWN->UP->DBLCLK->UP` double-click), `Move(target='vdd', drag=True, ...)`
-  generic left/middle/right-button drag with MK_* flags and per-step logical
-  pointer updates (a drag with `hold_ms > 0` also presses before its first move), `Type(target='vdd', mode='insert'|'char')` (EM_REPLACESEL with
-  read-back for EDIT/RichEdit, never WM_SETTEXT; per-UTF-16 WM_CHAR streaming),
-  `Shortcut(target='vdd')` (VK/scan-code key down/up, modifiers, repeat/hold,
-  pressed keys across calls) and `Clipboard(target='vdd')` (per-session private
-  in-memory clipboard by default, never touching the system clipboard; explicit
-  opt-in `use_system_clipboard=True` temporarily saves/pastes/restores system
-  clipboard text). The entire virtual monitor is captured full-screen with WGC
+  The whole virtual monitor supports the posted input engine:
+  `Click(hold_ms)` (long press; presses directly without a prior hover move so
+  Chromium's immediate `WM_MOUSELEAVE` cannot cancel page long-press timers such
+  as Bilibili's one-click triple like; corrected `DOWN->UP->DBLCLK->UP`
+  double-click), `Move(target='vdd', drag=True, ...)` generic left/middle/right
+  drag with MK_* flags and per-step logical pointer updates (a drag with
+  `hold_ms > 0` also presses before its first move), `Type(target='vdd',
+  mode='insert'|'char')` (EM_REPLACESEL with read-back for EDIT/RichEdit, never
+  WM_SETTEXT; per-UTF-16 WM_CHAR streaming), and `Clipboard(target='vdd')`
+  (per-session private in-memory clipboard by default, never touching the system
+  clipboard; explicit opt-in `use_system_clipboard=True` temporarily
+  saves/pastes/restores system clipboard text). `Shortcut(target='vdd')` adds
+  `method='auto'|'thread_state'|'posted'` (default `auto`): for verified
+  Chromium/Edge (`Chrome_*`) and standard EDIT/RichEdit targets with
+  `action='press'`, `thread_state` transiently attaches to the authorized VDD
+  target thread, focuses the target inside that thread's input queue (never
+  `SetForegroundWindow`), sets modifier high bits in the thread keyboard state
+  with `SetKeyboardState`, sends the VK/scan-code sequence synchronously with
+  `SendMessageTimeoutW`, then restores keyboard state/focus and detaches; no
+  physical input, system clipboard, UIA write or physical foreground activation
+  is used. It refuses shell/controller windows and target/same-process
+  foreground or recent physical input (`WINDOW_YIELDED`), and `method='posted'`
+  remains available for the legacy posted behavior/diagnostics. The entire virtual monitor is captured full-screen with WGC
   monitor capture: same-app popups/menus/dialogs rendered as separate HWNDs on
   that display are part of the picture and clickable, newly opened same-app
   windows on the physical desktop are auto-moved there, migrated windows that
@@ -225,7 +235,7 @@ uv run isolcua-mcp shutdown --json             # 运行时自主退出（等价�
 | 共享真实窗口（Route 2） | `ShareWindow(action=list\|start\|status\|release)`（窗口级共享，`placement='keep'`；申请显示/聚焦监控窗口，10 秒倒计时内未拒绝即自动共享；批准/收回入口在监视窗口或本地控制接口；`target="shared:<share_id>"`） |
 | 虚拟桌面权限（Route 3） | `VirtualDesktop(action=request\|attach_window\|detach_window\|minimize_window\|maximize_window\|restore_window\|close_window\|launch\|list\|status\|release)`（初始申请整个虚拟桌面权限；批准后 `attach_window` 免二次确认即时迁入任意窗口，虚拟桌面内所有非 shell 窗口自动允许；`launch(executable\|name\|folder_path, args, cwd, wait_timeout, session_id)` 在 VDD 直接开窗；`target="vdd"` 用于 `Screenshot`/`Snapshot`/`Click`/`Type`/`Scroll`/`Move`/`Shortcut`/`Clipboard`） |
 | 观察 | `Screenshot`, `Snapshot`（标注 + label 缓存；`use_dom=True` 需已附加 CDP 的浏览器） |
-| 输入 | `Click(..., hold_ms)`、`Type(..., mode="insert"\|"char", interval_ms)`、`Scroll`、`Move(..., drag=True, from_loc, button="left"\|"middle"\|"right", steps, hold_ms, duration_ms)`、`Shortcut(target="vdd", action, repeat, hold_ms, loc, label, window_id)`、`Wait`、`WaitFor` |
+| 输入 | `Click(..., hold_ms)`、`Type(..., mode="insert"\|"char", interval_ms)`、`Scroll`、`Move(..., drag=True, from_loc, button="left"\|"middle"\|"right", steps, hold_ms, duration_ms)`、`Shortcut(target="vdd", action, repeat, hold_ms, loc, label, window_id, method="auto"|"thread_state"|"posted")`、`Wait`、`WaitFor` |
 | 应用/显示 | `App`（Route 1 隐藏桌面专用：`launch` / `launch_executable` / `resize` / `switch`）, `DisplayInventory` |
 | 批量/剪贴板 | `MultiEdit`, `MultiSelect`, `Clipboard(mode="get"\|"set"\|"paste", target="vdd", text, loc, label, clear, use_system_clipboard)`（默认 Route 1/VDD **私有内存剪贴板**，不碰系统剪贴板；仅 `target="vdd", mode="paste", use_system_clipboard=True` 显式临时使用并恢复系统剪贴板文本） |
 
@@ -306,9 +316,9 @@ OpenCode ──stdio MCP──▶ controller（用户默认桌面进程）
 - `App(mode="launch")` 只解析经典 exe（PATH / App Paths），不使用 ShellExecute/Start Menu；Store/UWP/执行别名/`explorer.exe` 明确拒绝。
 - 应用自身的 Ctrl+C/Ctrl+V 菜单操作仍可能触及系统剪贴板；本项目的 `Type`/`Clipboard` 默认走私有剪贴板（Route 1 与 VDD 会话私有）。唯一例外是调用方显式传 `Clipboard(target="vdd", mode="paste", use_system_clipboard=True)` 时临时保存/写入/恢复系统剪贴板**文本**（非文本格式不保留；恢复失败返回 `restored=false` 与告警，不静默声称成功）。
 - **路线 3 输入能力矩阵与限制**（全部通过 posted/sent 窗口消息，绝不使用物理键鼠/系统剪贴板/UIA 写入）：
-  - 标准 Win32 EDIT/RichEdit/Notepad：`Type` 默认 `mode="insert"` 用 `EM_REPLACESEL` 在当前 caret/选区插入并回读校验（不再用 `WM_SETTEXT` 整篇重写）；`mode="char"` 逐 UTF-16 `WM_CHAR`；`Shortcut` posted `WM_KEYDOWN/WM_KEYUP`（VK/scan-code/lParam/修饰键顺序均可配置）——真实冒烟确认：普通字符、左右方向键、Backspace、Enter 在标准 EDIT/RichEditD2DPT（Notepad）中生效；但 **posted 消息不会更新目标线程的 `GetKeyState` 修饰键状态**（fixture 实测 `control/shift/alt` 均为 false），真实 Notepad/EDIT 中 posted `Ctrl+A` 被当作普通字符 `a` 插入而不是全选；因此 Ctrl/Shift/Alt 组合快捷键不保证生效（工具结果带明确限制说明，需用应用菜单/鼠标或 `Clipboard` 私有通道完成对应操作）；`Clipboard` 私有粘贴走同样的插入通道并回读；
-  - Edge/Chromium 普通网页控件：点击/右键/中键/滚轮沿用 posted 消息；`Type`/`Shortcut` 走 posted 消息结果标 `unverified`，页面是否响应由应用决定，需用 `Snapshot` 复核；Chromium 独立菜单按整屏坐标点击；私有 `Clipboard` 粘贴是文本插入语义，不触发页面内部 Ctrl+V 逻辑；
-  - **Win11 Explorer 桌面弹出菜单**（`Microsoft.UI.Content.PopupWindowSiteBridge`）：posted 鼠标消息不可用，结果附 `limitations=["win11_desktop_popup_posted_mouse_unsupported"]` 与说明；桌面菜单功能请改用键盘快捷键（如 `Shift+F10`，修饰键仍受 posted `GetKeyState` 限制）或其他工具；**Edge/浏览器右键菜单/书签菜单保持支持**；
+  - 标准 Win32 EDIT/RichEdit/Notepad：`Type` 默认 `mode="insert"` 用 `EM_REPLACESEL` 在当前 caret/选区插入并回读校验（不再用 `WM_SETTEXT` 整篇重写）；`mode="char"` 逐 UTF-16 `WM_CHAR`；`Shortcut` 的 `method='posted'` 保留 posted `WM_KEYDOWN/WM_KEYUP`（VK/scan-code/lParam/修饰键顺序均可配置）及其限制：**posted 消息不会更新目标线程的 `GetKeyState`**（fixture 实测 control/shift/alt 均为 false），posted `Ctrl+A` 在 Notepad/EDIT 中被当作普通字符 `a` 插入而非全选；`method='auto'`（默认）或显式 `method='thread_state'` 则通过瞬态目标线程焦点 + `SetKeyboardState` + 同步消息解决组合键——真实 Notepad `RichEditD2DPT` `Ctrl+A` 原生全选（选区 `[0,3]`）；经典 Win32 `EDIT` 原生不实现 `Ctrl+A`，引擎在该标准文本控件 `ctrl+a` 后以同步 `EM_SETSEL(0,-1)` 补充并回读，返回 `text_select_all_fallback=true` / `text_select_all_verified=true`；普通字符/方向键/Backspace/Enter 保持生效；`SetKeyboardState` 仅影响 `GetKeyState`，`GetAsyncKeyState`/Raw Input/DirectInput/游戏/反作弊仍不支持或不可靠；`Clipboard` 私有粘贴仍走插入通道并回读；
+  - Edge/Chromium 普通网页控件：点击/右键/中键/滚轮沿用 posted 消息；`Type` 走 posted 消息结果标 `unverified`，页面是否响应由应用决定，需用 `Snapshot` 复核；`Shortcut` 默认 `auto` 对 Chromium/Edge 使用 `thread_state`（显式 `method='posted'` 仅作旧行为诊断）：真实 Edge（当前用户 Bilibili 页面与隔离 Edge profile）实测 `Ctrl+L/T/W/F`、`Ctrl+Shift+T`、`Alt+Left`、`F5`、`F11`、`Ctrl+S`（弹出“另存为”后关闭，无新文件）及普通文本/导航键生效；目标/同进程窗口拥有物理前台或最近有物理输入时返回 `WINDOW_YIELDED`，不抢焦点；结果仍标 `unverified`，需用截图/`Snapshot` 复核；Chromium 独立菜单按整屏坐标点击；私有 `Clipboard` 粘贴是文本插入语义，不触发页面内部 Ctrl+V 逻辑；
+  - **Win11 Explorer 桌面弹出菜单**（`Microsoft.UI.Content.PopupWindowSiteBridge`）：posted 鼠标消息不可用，结果附 `limitations=["win11_desktop_popup_posted_mouse_unsupported"]` 与说明；`Shortcut` 的 `auto` 仅对已验证 Chromium/EDIT 启用 `thread_state`，该桌面弹窗仍不支持 posted 鼠标；**Edge/浏览器右键菜单/书签菜单保持支持**；
   - **Explorer OLE 文件拖放**：通用拖动引擎仍会发送同顶层窗口的 down→分段 move→up 序列，但 OLE 拖放可能忽略 posted 消息，返回 `limitations=["explorer_ole_file_drag_may_be_ignored"]`，不作为验收目标（可用剪切/粘贴快捷键替代，绝不回退物理输入）;
   - **DirectInput/Raw Input/游戏/反作弊**：posted 键鼠消息不保证能被读取，明确不支持/不可靠，绝不回退物理输入；Qt/自定义自绘控件只能观察/未验证。
 - 隐藏桌面 UIA 在部分应用较慢，已带节点预算、超时与重试上限。
@@ -426,8 +436,8 @@ CONTRIBUTING.md / SECURITY.md
 - 采集使用 `WgcMonitorSession`（`monitor_index` 1-based EnumDisplayMonitors 顺序，按设备名映射并校验 rect 与帧尺寸）抓整屏，Screenshot/Snapshot/预览同源；同一虚拟显示器只保留一个虚拟桌面会话；整屏捕获不可用时审批失败（不迁窗口、不抓主屏）。
 - 结果暴露 `route="shared-vdd"`、`route_name="虚拟桌面 (Route 3, VDD 整屏共享)"`、`share_mode="virtual-display"`、`capture_backend="wgc-monitor"`、`display`（device/rect/work_rect/attached/monitor_index）、`allowed_pids`、`allowed_windows`、`moved_windows`、`approved_by`、`limitations`；`IsolationStatus.virtual_desktop` 同步返回审批审计（`approval`）与 VDD 生命周期状态（`vdd.lifecycle`）。
 - 释放/收回时恢复所有被迁移窗口的 `WINDOWPLACEMENT`/原矩形并清理 `.runtime/vdd-journal.json`（多窗口记录按 session 存多条，崩溃恢复逐窗还原，部分失败保留失败记录与 `restore_failed` 会话供下次重试）；`VirtualDesktop(action='launch')` 启动的窗口/进程不会被主动关闭，detach 后由 Windows 落到物理桌面。
-- 输入：`target="vdd"` 支持 `Click(..., hold_ms)`、修正后的双击序列 `DOWN→UP→DBLCLK→UP`、`Move(..., drag=True, from_loc, button, steps, hold_ms, duration_ms)` 通用左/中/右拖动（同顶层窗口/VDD 边界校验、每步更新监控逻辑指针、越界先发 button-up）、`Type(..., mode="insert"|"char", interval_ms)`（EDIT/RichEdit 用 `EM_REPLACESEL`+`EM_GETSEL/GETTEXT` 回读；非编辑/自定义控件逐 UTF-16 `WM_CHAR` unverified）、`Shortcut(target="vdd", action="press"|"down"|"up", repeat, hold_ms, loc, label, window_id)`（VK/scan-code/extended lParam、修饰键顺序、跨调用 `pressed_keys`）、`Clipboard(target="vdd", mode="get"|"set"|"paste", use_system_clipboard=False)`；能力矩阵与限制见上文「已知边界」。
+- 输入：`target="vdd"` 支持 `Click(..., hold_ms)`、修正后的双击序列 `DOWN→UP→DBLCLK→UP`、`Move(..., drag=True, from_loc, button, steps, hold_ms, duration_ms)` 通用左/中/右拖动（同顶层窗口/VDD 边界校验、每步更新监控逻辑指针、越界先发 button-up）、`Type(..., mode="insert"|"char", interval_ms)`（EDIT/RichEdit 用 `EM_REPLACESEL`+`EM_GETSEL/GETTEXT` 回读；非编辑/自定义控件逐 UTF-16 `WM_CHAR` unverified）、`Shortcut(target="vdd", action="press"|"down"|"up", repeat, hold_ms, loc, label, window_id, method="auto"|"thread_state"|"posted")`（`auto`/`thread_state` 对 Chromium/Edge 与 EDIT/RichEdit 使用瞬态目标线程焦点+键盘状态+同步消息，经典 EDIT 的 `Ctrl+A` 以 `EM_SETSEL` 回读补充；`posted` 保留 VK/scan-code/extended lParam、跨调用 `pressed_keys`）、`Clipboard(target="vdd", mode="get"|"set"|"paste", use_system_clipboard=False)`；能力矩阵与限制见上文「已知边界」。
 - `isolcua-mcp shutdown` CLI：见「快速开始」；与托盘退出等价，不终止 `isolcua-mcp serve` 进程。
-- 已知边界：整屏共享只针对 VDD 虚拟显示器且绝不抓取物理主屏；批准后 VDD 上所有非 shell 窗口（含其他进程）都可观察和接收 posted 输入（这是“整个虚拟桌面权限”的语义，不再有 `foreign_window_on_display` 让位）；同 PID 新窗口迁移失败返回 `WINDOW_YIELDED`（`app_window_opened`）；最小化/隐藏窗口迁入后直接显示在 VDD，AI 主动最小化的 VDD 窗口不会自动恢复直到调用 `restore_window`/`maximize_window`/`close_window`；空虚拟桌面仍可观察/截图；IME 候选窗可能可见但不支持 posted 点击；Windows 虚拟桌面切换（窗口 cloaked，不能迁入 VDD）、`WDA_EXCLUDEFROMCAPTURE`/DRM/独占全屏仍受限；虚拟显示器不是输入/焦点隔离，后台输入仍走 posted 消息（不碰物理键鼠/系统剪贴板，不做 UIA 写入，不抢物理屏前台焦点）。
+- 已知边界：整屏共享只针对 VDD 虚拟显示器且绝不抓取物理主屏；批准后 VDD 上所有非 shell 窗口（含其他进程）都可观察和接收 posted 输入（这是“整个虚拟桌面权限”的语义，不再有 `foreign_window_on_display` 让位）；同 PID 新窗口迁移失败返回 `WINDOW_YIELDED`（`app_window_opened`）；最小化/隐藏窗口迁入后直接显示在 VDD，AI 主动最小化的 VDD 窗口不会自动恢复直到调用 `restore_window`/`maximize_window`/`close_window`；空虚拟桌面仍可观察/截图；IME 候选窗可能可见但不支持 posted 点击；Windows 虚拟桌面切换（窗口 cloaked，不能迁入 VDD）、`WDA_EXCLUDEFROMCAPTURE`/DRM/独占全屏仍受限；虚拟显示器不是输入/焦点隔离，后台输入仍以 posted/sent 消息为主（不碰物理键鼠/系统剪贴板，不做 UIA 写入，不抢物理屏前台焦点）；唯一经用户批准的边界例外是 `Shortcut` 的 `thread_state/auto` 目标线程瞬态焦点与键盘状态（`AttachThreadInput + SetFocus + SetKeyboardState + SendMessageTimeout`，`finally` 恢复并 detach）。
 
 相关环境变量：`WMIS_VDD_MODE`（`off`/`prefer`/`require`，默认 `prefer`）、`WMIS_VDD_LIFECYCLE`（`monitor`/`always`/`visible`，默认 `monitor`）、`WMIS_VDD_DEVICE_GATE`（`auto`/`helper`/`topology`/`off`，默认 `auto`）、`WMIS_VDD_DEVICE_ENABLE_TIMEOUT`（默认 `10` 秒）、`WMIS_VDD_DEVICE_REQUIRE_CHILD`（默认 `true`）、`WMIS_VDD_DISPLAY_DEVICE`（默认空 = 自动选择安全虚拟显示器）、`WMIS_VDD_WIDTH`、`WMIS_VDD_HEIGHT`。`isolcua-mcp doctor` 输出 `vdd`（显示器探测）、`vdd.lifecycle`（`attached`/`attach_supported`/`detached_supported`/`lifecycle_mode`/`last_error`/拓扑快照）、`vdd.device_gate`（`gate_mode`/`configured_mode`/`fallback`/`helper_installed`/`helper_online`/`instance_id`/`status`/`disabled`/`enabled`/`child_monitor_present`/`hint` 等）与 `wgc`；`--vdd-attach-probe` 可做可恢复的挂载/移除探测（结束后同时还原探测前设备启用状态；默认不改变用户拓扑）。`isolcua-mcp shutdown` 在门控生效时会等待 `vdd_attached=false` 且设备已禁用并返回 `device` 摘要；`topology/off` 或 `topology-fallback` 跳过设备等待。`windows-capture` 是 Python 依赖（由 `uv sync` 安装），但**虚拟显示器驱动必须另行手动安装**；受限 VDD 设备 helper 也需用户一次性以管理员 PowerShell 运行 `scripts\install-vdd-device-helper.ps1` 安装（详见 `docs/deployment.md`）。

@@ -507,15 +507,20 @@ def register(mcp: Any) -> None:
             "Sends an application-level keyboard shortcut (e.g. 'ctrl+c', 'ctrl+shift+s', 'f5') to the "
             "last focused hidden-desktop control using posted key messages. Global shell shortcuts "
             "(win+r, win, alt+tab, ctrl+shift+esc, etc.) are unsupported in a hidden desktop and return an error. "
-            "target='vdd' sends a full posted keyboard engine sequence (VK, scan code, extended lParam, modifier "
-            "down/up order, WM_KEYDOWN/WM_KEYUP) to the Route 3 虚拟桌面VDD window selected by loc/label, window_id, "
-            "the last Click/Type focus window, or the topmost allowed VDD window. action='press'|'down'|'up' supports "
-            "held keys across calls (pressed_keys), repeat (N main-key presses) or hold_ms (auto-repeat for a duration, "
-            "mutually exclusive with repeat>1). Standard Win32/Edit/browser shortcuts may work; DirectInput/Raw Input/"
-            "game/anti-cheat apps are explicitly unsupported/unreliable and physical input is never used. Returned "
-            "results are unverified (posted input_model). Posted messages do not update the target thread's "
-            "GetKeyState modifier state, so Ctrl/Shift/Alt shortcuts may be ignored or treated as plain keys by apps "
-            "that check GetKeyState (plain keys/arrows/Backspace/Enter work in standard controls)."
+            "target='vdd' sends the shortcut to the Route 3 虚拟桌面VDD window selected by loc/label, window_id, "
+            "the last Click/Type focus window, or the topmost allowed VDD window. method='auto' (default) uses the "
+            "transient target-thread keyboard state engine for verified Chromium/Edge and standard EDIT/RichEdit "
+            "targets (AttachThreadInput + transient target focus + SetKeyboardState + synchronous SendMessageTimeout; "
+            "no physical input, no foreground activation, no system clipboard, no UIA write) and posted messages for "
+            "other controls; method='thread_state' forces that engine for action='press' only (explicit failure, no "
+            "silent fallback); method='posted' keeps the old posted WM_KEYDOWN/WM_KEYUP behavior/diagnostics. "
+            "action='press'|'down'|'up' supports held keys across calls (pressed_keys; down/up stays posted), repeat "
+            "(N main-key presses) or hold_ms (auto-repeat for a duration, mutually exclusive with repeat>1). Standard "
+            "Win32/Edit/browser shortcuts may work; DirectInput/Raw Input/game/anti-cheat apps and apps reading "
+            "GetAsyncKeyState are explicitly unsupported/unreliable and physical input is never used. Returned results "
+            "remain unverified (input_model='posted' or 'posted+thread_key_state'); confirm with Snapshot/screenshot. "
+            "For thread_state, a target/same-process foreground window or recent physical user input is rejected with "
+            "WINDOW_YIELDED instead of interfering."
         ),
         annotations=ToolAnnotations(
             title="Shortcut",
@@ -534,6 +539,7 @@ def register(mcp: Any) -> None:
         loc: list[int] | str | None = None,
         label: int | None = None,
         window_id: str | None = None,
+        method: Literal["auto", "posted", "thread_state"] = "auto",
     ) -> str:
         session = get_session()
 
@@ -575,18 +581,25 @@ def register(mcp: Any) -> None:
                     x=point[0] if point else None,
                     y=point[1] if point else None,
                     window_id=window_id,
+                    method=method,
                 )
                 session.notify_state()
+                actual_method = str(result.get("method") or "posted") if isinstance(result, dict) else "posted"
+                input_model = str(result.get("input_model") or ("posted+thread_key_state" if actual_method == "thread_state" else "posted")) if isinstance(result, dict) else "posted"
                 message = (
-                    f"Sent shortcut {shortcut!r} (action={action}, repeat={repeat_int}, hold_ms={hold_value}) to "
-                    f"virtual desktop session {sid} via posted key messages (result: unverified)."
+                    f"Sent shortcut {shortcut!r} (action={action}, repeat={repeat_int}, hold_ms={hold_value}, "
+                    f"method={actual_method}, input_model={input_model}) to virtual desktop session {sid} (result: unverified)."
                 )
                 if isinstance(result, dict):
+                    if "keyboard_state_applied" in result:
+                        message += f" keyboard_state_applied={bool(result.get('keyboard_state_applied'))}."
                     if result.get("note"):
                         message += f" {result['note']}"
                     if result.get("limitations"):
                         message += f" Limitations: {', '.join(str(item) for item in result['limitations'])}."
                 return message
+            if method != "auto":
+                raise ValueError("method is only supported for Shortcut(target='vdd').")
             if target is not None:
                 raise ValueError("Shortcut target supports only 'vdd' (or omit target for the hidden desktop); shared-window keyboard input is not supported.")
             if action != "press" or repeat_int != 1 or hold_value > 0 or loc is not None or label is not None or window_id is not None:
@@ -599,7 +612,7 @@ def register(mcp: Any) -> None:
 
         return run_action(
             "Shortcut",
-            f"shortcut={shortcut}, target={target}, action={action}, repeat={repeat}, hold_ms={hold_ms}",
+            f"shortcut={shortcut}, target={target}, action={action}, repeat={repeat}, hold_ms={hold_ms}, method={method}",
             _do,
             session=session,
         )

@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from windows_mcp_isolated.config import Settings
+from windows_mcp_isolated.controller import vdd_keyboard
 from windows_mcp_isolated.controller.shared_desktop import (
     EXCLUDED_CANDIDATE_CLASSES,
     FULL_DISPLAY_INPUT_NOTE,
@@ -3345,6 +3346,15 @@ class VirtualDesktopManager:
         return lower in {"edit", "richedit20w", "richedit50w"} or lower.startswith("richedit")
 
     @staticmethod
+    def _is_ctrl_a_press_shortcut(spec: Any, *, repeat: int, hold_ms: int) -> bool:
+        if int(repeat) != 1 or int(hold_ms) != 0:
+            return False
+        if str(getattr(getattr(spec, "key", None), "name", "")) != "a":
+            return False
+        names = [str(getattr(modifier, "name", "")) for modifier in list(getattr(spec, "modifiers", []) or [])]
+        return len(names) == 1 and names[0] in {"ctrl", "lctrl", "rctrl"}
+
+    @staticmethod
     def _normalize_text(value: Any) -> str:
         return str(value or "").replace("\r\n", "\n").replace("\r", "\n")
 
@@ -3437,6 +3447,117 @@ class VirtualDesktopManager:
         msg = api.WM_KEYUP if is_up else api.WM_KEYDOWN
         return bool(api.post_message(target, msg, spec.vk, lparam))
 
+    def _thread_state_preflight_locked(self, session: VirtualDesktopSession, target: int) -> int:
+        """Validate that ``target`` may receive transient target-thread keyboard state."""
+        target = int(target)
+        if not api.is_window(target):
+            raise WMISError(WINDOW_NOT_FOUND, "The target window no longer exists on the virtual desktop.")
+        root = int(api.get_ancestor(target, api.GA_ROOT) or target)
+        cls = str(api.get_class_name(target) or "")
+        root_cls = str(api.get_class_name(root) or "")
+        if cls in SHELL_WINDOW_CLASSES or root_cls in SHELL_WINDOW_CLASSES:
+            raise WMISError(
+                UNSUPPORTED_INTERACTION,
+                "Thread-state shortcuts refuse shell/system windows.",
+                details={"target_hwnd": target, "target_class": cls, "root_class": root_cls},
+            )
+        try:
+            visible = bool(api.is_window_visible(root))
+            iconic = bool(api.is_iconic(root))
+            cloaked = bool(api.is_window_cloaked(root))
+        except Exception as exc:  # noqa: BLE001
+            raise WMISError(UNSUPPORTED_INTERACTION, f"Could not inspect the target window: {exc}") from exc
+        if not visible or iconic or cloaked:
+            raise WMISError(
+                UNSUPPORTED_INTERACTION,
+                "Thread-state shortcuts require a visible, non-minimized target window on the virtual desktop.",
+                details={"target_hwnd": target, "visible": visible, "iconic": iconic, "cloaked": cloaked},
+            )
+        display_rect = self._display_rect_tuple(session)
+        if display_rect is None:
+            raise WMISError(UNSUPPORTED_INTERACTION, "The shared virtual display is no longer available.")
+        try:
+            rect = api.get_window_rect(root)
+            on_display = self._window_intersects_display(rect, display_rect)
+        except Exception:
+            on_display = False
+        if not on_display:
+            raise WMISError(
+                WINDOW_NOT_FOUND,
+                "The target window is not on the authorized virtual desktop.",
+                details={"target_hwnd": target, "root_hwnd": root},
+            )
+        with self._lock:
+            state = session.state
+        if state != "active":
+            raise WMISError(
+                WINDOW_YIELDED,
+                "The virtual desktop session is not active; AI yields before sending shortcuts.",
+                details={"state": state, "state_reason": session.state_reason},
+            )
+        own_pid = int(api.kernel32.GetCurrentProcessId())
+        try:
+            target_pid = int(api.get_window_pid(root))
+        except Exception:
+            target_pid = 0
+        if target_pid and target_pid == own_pid:
+            raise WMISError(
+                UNSUPPORTED_INTERACTION,
+                "Thread-state shortcuts refuse to target the controller's own process/window.",
+                details={"reason": "own_process", "target_hwnd": target, "pid": target_pid},
+            )
+        target_tid = int(api.get_window_thread_id(target) or 0)
+        current_tid = int(api.get_current_thread_id() or 0)
+        if not target_tid:
+            raise WMISError(UNSUPPORTED_INTERACTION, "Could not resolve the target window's GUI thread.")
+        if current_tid and target_tid == current_tid:
+            raise WMISError(
+                UNSUPPORTED_INTERACTION,
+                "The target window belongs to the controller thread; thread-state shortcuts are refused.",
+                details={"reason": "same_thread", "target_hwnd": target, "thread_id": target_tid},
+            )
+        fg = int(api.get_foreground_window() or 0)
+        if fg:
+            try:
+                fg_root = int(api.get_ancestor(fg, api.GA_ROOT) or fg)
+                fg_pid = int(api.get_window_pid(fg_root))
+                fg_tid = int(api.get_window_thread_id(fg_root) or 0)
+            except Exception:
+                fg_root, fg_pid, fg_tid = 0, 0, 0
+            if fg_root == root or (target_pid and fg_pid == target_pid) or (target_tid and fg_tid == target_tid):
+                raise WMISError(
+                    WINDOW_YIELDED,
+                    "The target window/process currently owns the physical foreground; AI yields rather than "
+                    "changing its thread keyboard state.",
+                    hint="Bring another window to the foreground (or wait until the target leaves the foreground) and retry.",
+                    details={
+                        "reasons": ["target_foreground"],
+                        "target_hwnd": target,
+                        "root_hwnd": root,
+                        "foreground_hwnd": fg,
+                        "foreground_pid": fg_pid,
+                        "target_pid": target_pid,
+                    },
+                )
+        try:
+            age = api.get_last_input_age_ms()
+        except Exception:
+            age = None
+        idle_ms = max(1, int(getattr(self.settings, "shared_yield_idle_ms", 500) or 500))
+        if age is not None and int(age) < idle_ms:
+            raise WMISError(
+                WINDOW_YIELDED,
+                "The user was physically active recently; AI yields before changing the target thread's keyboard state.",
+                hint="Retry after the user has been idle briefly, or use method='posted' explicitly if appropriate.",
+                details={
+                    "reasons": ["user_input_recent"],
+                    "last_input_age_ms": int(age),
+                    "yield_idle_ms": idle_ms,
+                    "target_hwnd": target,
+                },
+            )
+        return root
+
     def _send_shortcut_locked(
         self,
         session: VirtualDesktopSession,
@@ -3446,7 +3567,57 @@ class VirtualDesktopManager:
         action: str = "press",
         repeat: int = 1,
         hold_ms: int = 0,
+        method: str = "posted",
+        meta: dict[str, Any] | None = None,
     ) -> list[str]:
+        if method == vdd_keyboard.THREAD_STATE_METHOD:
+            if action != "press":
+                raise WMISError(
+                    UNSUPPORTED_INTERACTION,
+                    "method='thread_state' supports action='press' only; use method='posted' for held action='down'/'up'.",
+                    details={"action": action, "method": method},
+                )
+            self._thread_state_preflight_locked(session, target)
+            try:
+                info = vdd_keyboard.send_thread_state_shortcut(
+                    int(target),
+                    spec,
+                    repeat=max(1, int(repeat)),
+                    hold_ms=max(0, int(hold_ms)),
+                )
+            except vdd_keyboard.ThreadStateKeyboardError as exc:
+                details = {"reason": exc.reason, **exc.details, "method": method}
+                raise WMISError(UNSUPPORTED_INTERACTION, str(exc), details=details) from exc
+            # Classic Win32 EDIT controls do not implement Ctrl+A natively; after the
+            # transient keyboard delivery, complement only that standard text-control
+            # select-all case with EM_SETSEL (read back and reported explicitly).
+            try:
+                cls = str(api.get_class_name(target) or "")
+                if self._is_edit_class(cls) and self._is_ctrl_a_press_shortcut(spec, repeat=repeat, hold_ms=hold_ms):
+                    text = api.get_control_text(target, timeout_ms=500)
+                    total = self._utf16_len(text) if text is not None else None
+                    sel = api.get_edit_selection(target, timeout_ms=500)
+                    fallback = False
+                    verified = bool(sel == (0, total)) if total is not None and sel is not None else None
+                    if total is not None and sel != (0, total):
+                        result_setsel = api.send_message_timeout(target, api.EM_SETSEL, 0, -1, timeout_ms=500)
+                        after = api.get_edit_selection(target, timeout_ms=500)
+                        fallback = True
+                        verified = bool(result_setsel is not None and after == (0, total))
+                        info["text_select_all_fallback"] = fallback
+                        info["text_select_all_verified"] = verified
+                        info["text_select_all_length"] = int(total)
+                        info["text_select_all_selection"] = list(after) if after is not None else None
+                    else:
+                        info["text_select_all_fallback"] = False
+                        info["text_select_all_verified"] = verified
+            except Exception:
+                pass
+            if meta is not None:
+                meta.update(info)
+            return sorted(session.pressed_keys)
+        if method != vdd_keyboard.POSTED_METHOD:
+            raise WMISError(INVALID_ARGUMENT, f"Unsupported shortcut method: {method!r}")
         modifiers = list(spec.modifiers)
         main = spec.key
         if action == "up":
@@ -3689,11 +3860,25 @@ class VirtualDesktopManager:
         x: int | None = None,
         y: int | None = None,
         window_id: str | None = None,
+        method: str = "auto",
     ) -> dict[str, Any]:
         from windows_mcp_isolated.controller import vdd_input
 
         if action not in {"press", "down", "up"}:
             raise ValueError("action must be 'press', 'down' or 'up'")
+        requested_method = str(method or "").strip().lower()
+        if requested_method not in vdd_keyboard.SUPPORTED_SHORTCUT_METHODS:
+            raise WMISError(
+                INVALID_ARGUMENT,
+                "method must be 'auto', 'posted' or 'thread_state' in Shortcut(target='vdd').",
+                details={"method": method, "supported_methods": list(vdd_keyboard.SUPPORTED_SHORTCUT_METHODS)},
+            )
+        if requested_method == vdd_keyboard.THREAD_STATE_METHOD and action != "press":
+            raise WMISError(
+                UNSUPPORTED_INTERACTION,
+                "method='thread_state' supports action='press' only; use method='posted' for held action='down'/'up'.",
+                details={"action": action, "method": requested_method},
+            )
         try:
             repeat_int = int(repeat)
             hold_int = int(hold_ms or 0)
@@ -3730,23 +3915,78 @@ class VirtualDesktopManager:
                     except Exception:
                         px, py = int(pointer.get("x") or 0), int(pointer.get("y") or 0)
                 self._update_pointer(session, px, py, action="key", down=False, press=False)
-            pressed = self._send_shortcut_locked(session, target, spec, action=action, repeat=repeat_int, hold_ms=hold_int)
-            after = self._after_action(session)
             cls = str(api.get_class_name(target) or "")
-            note = (
-                f"Posted WM_KEYDOWN/WM_KEYUP sequence for {shortcut!r} ({action}) with VK/scan-code/extended lParams to "
-                f"the focused window on the virtual desktop. Plain keys/arrows/Backspace/Enter work in standard controls, "
-                "but posted messages do not update the target thread's GetKeyState modifier state (verified: modifier "
-                "GetKeyState stays false), so Ctrl/Shift/Alt shortcuts may be ignored or treated as plain keys. "
-                "DirectInput/Raw Input/games/anti-cheat programs may ignore posted key messages and are not supported."
+            root = int(api.get_ancestor(target, api.GA_ROOT) or target)
+            root_class = str(api.get_class_name(root) or "")
+            try:
+                actual_method = vdd_keyboard.resolve_shortcut_method(
+                    requested_method,
+                    action=action,
+                    class_names=[cls, root_class],
+                )
+            except ValueError as exc:
+                raise WMISError(INVALID_ARGUMENT, str(exc)) from exc
+            meta: dict[str, Any] = {}
+            pressed = self._send_shortcut_locked(
+                session,
+                target,
+                spec,
+                action=action,
+                repeat=repeat_int,
+                hold_ms=hold_int,
+                method=actual_method,
+                meta=meta,
             )
+            after = self._after_action(session)
+            if actual_method == vdd_keyboard.THREAD_STATE_METHOD:
+                note = (
+                    f"Transient target-thread keyboard state shortcut {shortcut!r} ({action}, repeat={repeat_int}, "
+                    f"hold_ms={hold_int}) to the authorized VDD window via AttachThreadInput + transient target focus + "
+                    "SetKeyboardState + synchronous SendMessageTimeoutW WM_KEYDOWN/WM_KEYUP. Modifier high bits "
+                    "(Ctrl/Shift/Alt/Win, generic and left/right) were set only in the target thread's input queue and "
+                    "restored afterwards; no physical input, foreground activation, UIA write or system clipboard was "
+                    "used. This only satisfies apps that consult GetKeyState/thread keyboard state; GetAsyncKeyState, "
+                    "DirectInput/Raw Input/games/anti-cheat programs may ignore the sequence (result remains unverified)."
+                )
+                if not meta.get("focus_restored", True):
+                    note += " Warning: the target thread's previous focus/active window could not be fully restored."
+                limitations = list(vdd_keyboard.THREAD_STATE_KEY_LIMITATIONS)
+                if meta.get("text_select_all_fallback"):
+                    note += (
+                        " The target is a standard EDIT/RichEdit control: after the transient Ctrl+A delivery "
+                        "the select-all command was complemented with synchronous EM_SETSEL and read back "
+                        f"(verified={bool(meta.get('text_select_all_verified'))})."
+                    )
+                    if not meta.get("text_select_all_verified", True):
+                        limitations.append("text select-all readback did not confirm the full selection; inspect the control")
+                if not meta.get("focus_restored", True):
+                    limitations.append("target thread focus could not be fully restored; inspect the window state")
+                input_model = vdd_keyboard.THREAD_STATE_INPUT_MODEL
+            else:
+                note = (
+                    f"Posted WM_KEYDOWN/WM_KEYUP sequence for {shortcut!r} ({action}) with VK/scan-code/extended lParams to "
+                    f"the focused window on the virtual desktop. Plain keys/arrows/Backspace/Enter work in standard controls, "
+                    "but posted messages do not update the target thread's GetKeyState modifier state (verified: modifier "
+                    "GetKeyState stays false), so Ctrl/Shift/Alt shortcuts may be ignored or treated as plain keys. "
+                    "DirectInput/Raw Input/games/anti-cheat programs may ignore posted key messages and are not supported."
+                )
+                limitations = list(vdd_input.POSTED_KEY_LIMITATIONS)
+                input_model = vdd_keyboard.POSTED_INPUT_MODEL
             if action == "up":
                 note += " Tolerant action='up': key-up messages were posted even if the key was not recorded as pressed."
             result: dict[str, Any] = {
                 "ok": True,
-                "method": "win32_post_message",
+                "method": actual_method,
+                "requested_method": requested_method,
+                "transport": "send_message_timeout" if actual_method == vdd_keyboard.THREAD_STATE_METHOD else vdd_keyboard.POSTED_TRANSPORT,
                 "verified": "unverified",
-                "input_model": "posted",
+                "input_model": input_model,
+                "keyboard_state_applied": bool(meta.get("keyboard_state_applied", False)),
+                "keyboard_state_restored": bool(meta.get("keyboard_state_restored", False)),
+                "focus_redirected": bool(meta.get("focus_redirected", False)),
+                "focus_restored": bool(meta.get("focus_restored", False)) if actual_method == vdd_keyboard.THREAD_STATE_METHOD else True,
+                "text_select_all_fallback": bool(meta.get("text_select_all_fallback", False)),
+                "text_select_all_verified": meta.get("text_select_all_verified"),
                 "shortcut": shortcut,
                 "action": action,
                 "repeat": int(repeat_int),
@@ -3756,7 +3996,7 @@ class VirtualDesktopManager:
                 "target_hwnd": int(target),
                 "target_class": cls,
                 "pressed_keys": pressed,
-                "limitations": list(vdd_input.POSTED_KEY_LIMITATIONS),
+                "limitations": limitations,
                 "note": note,
                 **after,
             }

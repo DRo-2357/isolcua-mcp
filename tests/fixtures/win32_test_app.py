@@ -181,6 +181,13 @@ user32.SetFocus.argtypes = [wintypes.HWND]
 user32.SetFocus.restype = wintypes.HWND
 user32.GetKeyState.argtypes = [ctypes.c_int]
 user32.GetKeyState.restype = ctypes.c_short
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.GetKeyboardState.argtypes = [ctypes.c_void_p]
+user32.GetKeyboardState.restype = wintypes.BOOL
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetActiveWindow.restype = wintypes.HWND
+user32.GetFocus.restype = wintypes.HWND
 user32.GetDlgCtrlID.argtypes = [wintypes.HWND]
 user32.GetDlgCtrlID.restype = ctypes.c_int
 user32.GetParent.argtypes = [wintypes.HWND]
@@ -320,6 +327,11 @@ def main() -> int:
                     msg_id = int(msg)
                     lparam_i = int(lparam)
                     wparam_i = int(wparam)
+                    keyboard_state = (ctypes.c_byte * 256)()
+                    try:
+                        got_state = bool(user32.GetKeyboardState(ctypes.byref(keyboard_state)))
+                    except Exception:
+                        got_state = False
                     event = {
                         "type": "key",
                         "msg": KEY_MESSAGES[msg_id],
@@ -335,6 +347,20 @@ def main() -> int:
                             "shift": bool(user32.GetKeyState(VK_SHIFT) & 0x8000),
                             "alt": bool(user32.GetKeyState(VK_MENU) & 0x8000),
                         },
+                        "async_modifiers": {
+                            "control": bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000),
+                            "shift": bool(user32.GetAsyncKeyState(VK_SHIFT) & 0x8000),
+                            "alt": bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000),
+                        },
+                        "keyboard_state": {
+                            "available": got_state,
+                            "control": bool(int(keyboard_state[VK_CONTROL]) & 0x80),
+                            "shift": bool(int(keyboard_state[VK_SHIFT]) & 0x80),
+                            "alt": bool(int(keyboard_state[VK_MENU]) & 0x80),
+                        },
+                        "foreground_hwnd": int(user32.GetForegroundWindow() or 0),
+                        "active_hwnd": int(user32.GetActiveWindow() or 0),
+                        "focus_hwnd": int(user32.GetFocus() or 0),
                         "ts": time.time(),
                         "hwnd": int(hwnd),
                     }

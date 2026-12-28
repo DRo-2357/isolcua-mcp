@@ -136,7 +136,7 @@ def test_type_non_edit_streams_wm_char_and_rejects_clear_and_caret(tmp_path, mon
 def test_shortcut_order_lparams_and_extended_keys(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     manager, sid, fake = make_world(tmp_path, monkeypatch)
     fake.posts.clear()
-    result = manager.key(sid, "ctrl+shift+s", x=2100, y=120)
+    result = manager.key(sid, "ctrl+shift+s", x=2100, y=120, method="posted")
     assert result["ok"] is True and result["verified"] == "unverified"
     assert result["input_model"] == "posted" and result["limitations"]
     msgs = [(m, w, lp) for _, m, w, lp in fake.posts]
@@ -158,11 +158,11 @@ def test_shortcut_order_lparams_and_extended_keys(tmp_path, monkeypatch: pytest.
     assert manager._get_session(sid).focus_hwnd == 600
     # Extended arrow key sets bit 24; numpad divide is extended too.
     fake.posts.clear()
-    manager.key(sid, "right", x=2100, y=120)
+    manager.key(sid, "right", x=2100, y=120, method="posted")
     down = next((w, lp) for _, m, w, lp in fake.posts if m == fake.WM_KEYDOWN)
     assert down[0] == 0x27 and ((down[1] >> 16) & 0xFF) == 0x4D and (down[1] & 0x01000000) == 0x01000000
     fake.posts.clear()
-    manager.key(sid, "f5", x=2100, y=120)
+    manager.key(sid, "f5", x=2100, y=120, method="posted")
     assert [(m, w) for _, m, w, _ in fake.posts] == [(fake.WM_KEYDOWN, 0x74), (fake.WM_KEYUP, 0x74)]
 
 
@@ -185,18 +185,18 @@ def test_shortcut_invalid_arguments(tmp_path, monkeypatch: pytest.MonkeyPatch) -
 def test_key_down_up_tracks_pressed_keys_and_repeat_hold(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     manager, sid, fake = make_world(tmp_path, monkeypatch)
     fake.posts.clear()
-    down = manager.key(sid, "ctrl+a", action="down", x=2100, y=120)
+    down = manager.key(sid, "ctrl+a", action="down", x=2100, y=120, method="posted")
     assert down["pressed_keys"] == ["a", "ctrl"]
     assert [(m, w) for _, m, w, _ in fake.posts] == [(fake.WM_KEYDOWN, 0x11), (fake.WM_KEYDOWN, ord("A"))]
     assert manager._get_session(sid).pressed_keys == {"ctrl", "a"}
     fake.posts.clear()
-    up = manager.key(sid, "ctrl+a", action="up")
+    up = manager.key(sid, "ctrl+a", action="up", method="posted")
     assert up["pressed_keys"] == []
     assert [(m, w) for _, m, w, _ in fake.posts] == [(fake.WM_KEYUP, ord("A")), (fake.WM_KEYUP, 0x11)]
     assert manager._get_session(sid).pressed_keys == set()
 
     fake.posts.clear()
-    rep = manager.key(sid, "f5", repeat=3, x=2100, y=120)
+    rep = manager.key(sid, "f5", repeat=3, x=2100, y=120, method="posted")
     downs = [lp for _, m, _, lp in fake.posts if m == fake.WM_KEYDOWN]
     ups = [lp for _, m, _, lp in fake.posts if m == fake.WM_KEYUP]
     assert len(downs) == 3 and len(ups) == 1
@@ -206,7 +206,7 @@ def test_key_down_up_tracks_pressed_keys_and_repeat_hold(tmp_path, monkeypatch: 
     fake.posts.clear()
     sleeps: list[float] = []
     monkeypatch.setattr(vdm.time, "sleep", lambda s: sleeps.append(float(s)))
-    held = manager.key(sid, "f5", hold_ms=100, x=2100, y=120)
+    held = manager.key(sid, "f5", hold_ms=100, x=2100, y=120, method="posted")
     assert held["hold_ms"] == 100
     hold_sleeps = [item for item in sleeps if item < 0.1]
     assert len(hold_sleeps) == 3 and all(abs(item - 0.04) < 1e-9 for item in hold_sleeps[:2])
@@ -222,18 +222,18 @@ def test_key_focus_routing_and_missing_window(tmp_path, monkeypatch: pytest.Monk
     session = manager._get_session(sid)
     assert session.focus_hwnd == 600
     fake.posts.clear()
-    manager.key(sid, "enter")
+    manager.key(sid, "enter", method="posted")
     assert {h for h, _, _, _ in fake.posts} == {600}
     fake.closed_windows.add(600)
     fake.top_windows = []
     with pytest.raises(WMISError) as excinfo:
-        manager.key(sid, "enter")
+        manager.key(sid, "enter", method="posted")
     assert excinfo.value.code == WINDOW_NOT_FOUND
     # Explicit window_id routing
     fake.closed_windows.clear()
     fake.top_windows = [555]
     fake.posts.clear()
-    manager.key(sid, "tab", window_id="win-22b")
+    manager.key(sid, "tab", window_id="win-22b", method="posted")
     assert {h for h, _, _, _ in fake.posts} == {555}
 
 

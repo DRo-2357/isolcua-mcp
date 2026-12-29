@@ -48,6 +48,8 @@ def test_resolve_shortcut_method_rules() -> None:
     assert vdd_keyboard.resolve_shortcut_method("auto", action="press", class_names=["Edit", "WmisTestWindowClass"]) == "thread_state"
     assert vdd_keyboard.resolve_shortcut_method("auto", action="press", class_names=["Custom", "Chrome_WidgetWin_1"]) == "thread_state"
     assert vdd_keyboard.resolve_shortcut_method("auto", action="press", class_names=["Button", "Notepad"]) == "posted"
+    # auto tries thread_state for press shortcuts that carry modifiers on any target.
+    assert vdd_keyboard.resolve_shortcut_method("auto", action="press", class_names=["Button", "Notepad"], has_modifiers=True) == "thread_state"
     assert vdd_keyboard.resolve_shortcut_method("auto", action="down", class_names=["Chrome_WidgetWin_1"]) == "posted"
     assert vdd_keyboard.resolve_shortcut_method("posted", action="press", class_names=["Chrome_WidgetWin_1"]) == "posted"
     assert vdd_keyboard.resolve_shortcut_method("thread_state", action="press", class_names=["Notepad"]) == "thread_state"
@@ -66,6 +68,7 @@ def test_default_auto_thread_state_ctrl_a_selects_edit_text_and_restores(tmp_pat
     assert result["input_model"] == "posted+thread_key_state"
     assert result["keyboard_state_applied"] is True and result["keyboard_state_restored"] is True
     assert result["focus_redirected"] is True and result["focus_restored"] is True
+    assert result["focus_message_sent"] is False
     assert result["target_hwnd"] == 600 and result["target_class"] == "Edit"
     assert any("GetAsyncKeyState" in item for item in result["limitations"])
     assert fake.posts == []
@@ -113,17 +116,86 @@ def test_posted_method_and_auto_fallback_for_unverified_classes(tmp_path, monkey
     assert result["transport"] == "win32_post_message"
     assert len(fake.posts) == 6 and fake.attach_calls == [] and fake.sent_key_messages == []
 
-    # A non-Chromium, non-EDIT top-level window stays on posted in auto mode.
+    # A non-Chromium, non-EDIT top-level window with a modifier shortcut: auto tries thread_state first.
     fake.windows[555]["class"] = "Notepad"
     fake.posts.clear()
+    fake.attach_calls.clear()
     auto = manager.key(sid, "ctrl+f", window_id="win-22b")
-    assert auto["method"] == "posted" and auto["requested_method"] == "auto"
+    assert auto["method"] == "thread_state" and auto["requested_method"] == "auto"
+    assert auto["fallback_reason"] is None and fake.posts == [] and fake.attach_calls
+    # Plain keys (no modifiers) on non-eligible classes stay on posted in auto mode.
+    fake.posts.clear()
+    fake.attach_calls.clear()
+    plain = manager.key(sid, "f5", window_id="win-22b")
+    assert plain["method"] == "posted" and plain["requested_method"] == "auto"
     assert fake.posts and fake.attach_calls == []
     # Explicit thread_state still forces the engine on an otherwise unsupported class.
     fake.posts.clear()
     forced = manager.key(sid, "ctrl+f", window_id="win-22b", method="thread_state")
     assert forced["method"] == "thread_state" and fake.posts == []
     assert fake.sent_key_messages
+    # auto falls back to posted with an explicit fallback_reason when thread_state really fails.
+    fake.posts.clear()
+    fake.fail_attach = True
+    try:
+        fallback = manager.key(sid, "ctrl+f", window_id="win-22b")
+    finally:
+        fake.fail_attach = False
+    assert fallback["method"] == "posted" and fallback["requested_method"] == "auto"
+    assert fallback["fallback_reason"] and "attach_thread_input_failed" in fallback["fallback_reason"]
+    assert fallback["input_model"] == "posted" and fake.posts
+    assert any("fell back" in item for item in fallback["limitations"])
+
+
+def test_thread_state_without_transient_focus_continues_lightweight_for_qt(tmp_path, monkeypatch) -> None:
+    manager, sid, fake = make_world(tmp_path, monkeypatch)
+    fake.windows[555]["class"] = "Qt51514QWindowIcon"
+    fake.fail_set_focus = True
+    fake.posts.clear()
+    fake.sent_key_messages.clear()
+    fake.attach_calls.clear()
+    result = manager.key(sid, "ctrl+enter", window_id="win-22b", method="thread_state")
+    assert result["method"] == "thread_state" and result["input_model"] == "posted+thread_key_state"
+    assert result["keyboard_state_applied"] is True and result["keyboard_state_restored"] is True
+    assert result["focus_redirected"] is False and result["focus_redirect_failed"] is True
+    assert result["focus_message_sent"] is True
+    assert result["focus_restored"] is True and result["fallback_reason"] is None
+    assert result["target_class"] == "Qt51514QWindowIcon"
+    focus_index = fake.send_calls.index((555, 0x0007, 0))
+    first_key_index = next(
+        index for index, item in enumerate(fake.send_calls) if item[1] in (fake.WM_KEYDOWN, fake.WM_KEYUP)
+    )
+    assert focus_index < first_key_index
+    vks = [(msg, vk) for _, msg, vk, _, _ in fake.sent_key_messages]
+    assert vks == [
+        (fake.WM_KEYDOWN, 0x11),
+        (fake.WM_KEYDOWN, 0x0D),
+        (fake.WM_KEYUP, 0x0D),
+        (fake.WM_KEYUP, 0x11),
+    ]
+    assert all(state[0x11] & 0x80 for _, _, _, _, state in fake.sent_key_messages)
+    assert fake.keyboard_state == bytes(256)
+    assert fake.attach_calls == [(True, 1, 7000), (False, 1, 7000)]
+    assert fake.posts == []
+    assert any("WM_SETFOCUS" in item for item in result["limitations"])
+    # auto on the same Qt target selects thread_state and also succeeds lightweight.
+    fake.sent_key_messages.clear()
+    auto = manager.key(sid, "ctrl+enter", window_id="win-22b")
+    assert auto["method"] == "thread_state" and auto["requested_method"] == "auto"
+    assert auto["fallback_reason"] is None and auto["focus_redirect_failed"] is True
+    assert auto["focus_message_sent"] is True
+    assert auto["keyboard_state_applied"] is True and fake.sent_key_messages
+
+
+def test_auto_thread_state_window_yielded_does_not_fall_back_to_posted(tmp_path, monkeypatch) -> None:
+    manager, sid, fake = make_world(tmp_path, monkeypatch)
+    fake.posts.clear()
+    fake.attach_calls.clear()
+    fake.last_input_age = 10
+    with pytest.raises(WMISError) as excinfo:
+        manager.key(sid, "ctrl+a", x=2100, y=120)
+    assert excinfo.value.code == WINDOW_YIELDED
+    assert fake.posts == [] and fake.attach_calls == []
 
 
 def test_auto_action_down_up_stays_posted_and_explicit_thread_state_rejects(tmp_path, monkeypatch) -> None:

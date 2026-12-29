@@ -5,7 +5,8 @@ thread while a shortcut is delivered:
 
 1. attach the controller thread to the target GUI thread's input queue,
 2. transiently focus the allowed VDD target inside that queue (never
-   SetForegroundWindow / physical input),
+   SetForegroundWindow / physical input; when SetFocus is refused, deliver a
+   synthetic WM_SETFOCUS message so Qt-style message-loop widgets honor shortcuts),
 3. set the modifier high bits in the target thread's 256-byte keyboard state,
 4. deliver the key sequence synchronously with SendMessageTimeoutW,
 5. restore the original keyboard state and focus/active window, then detach.
@@ -129,8 +130,20 @@ def is_thread_state_eligible(*class_names: str) -> bool:
     return any(is_chromium_class(cls) or is_edit_class(cls) for cls in class_names if cls)
 
 
-def resolve_shortcut_method(requested_method: str, *, action: str, class_names: Iterable[str]) -> str:
-    """Resolve ``auto``/``posted``/``thread_state`` to the concrete method."""
+def resolve_shortcut_method(
+    requested_method: str,
+    *,
+    action: str,
+    class_names: Iterable[str],
+    has_modifiers: bool = False,
+) -> str:
+    """Resolve ``auto``/``posted``/``thread_state`` to the concrete method.
+
+    ``auto`` tries ``thread_state`` for ``action='press'`` when the shortcut has
+    modifiers (Ctrl/Shift/Alt/Win) or the target is a verified Chromium/EDIT
+    control; the manager falls back to ``posted`` with an explicit
+    ``fallback_reason`` if the attempt fails (except ``WINDOW_YIELDED``).
+    """
     method = str(requested_method or "").strip().lower()
     if method not in SUPPORTED_SHORTCUT_METHODS:
         raise ValueError("method must be 'auto', 'posted' or 'thread_state'")
@@ -140,7 +153,9 @@ def resolve_shortcut_method(requested_method: str, *, action: str, class_names: 
         return THREAD_STATE_METHOD
     if action != "press":
         return POSTED_METHOD
-    return THREAD_STATE_METHOD if is_thread_state_eligible(*list(class_names)) else POSTED_METHOD
+    if has_modifiers or is_thread_state_eligible(*list(class_names)):
+        return THREAD_STATE_METHOD
+    return POSTED_METHOD
 
 
 def _key_message(target: int, spec: Any, *, is_up: bool, repeat: int, timeout_ms: int) -> None:
@@ -245,6 +260,8 @@ def send_thread_state_shortcut(
 
     attached = False
     focus_redirected = False
+    focus_redirect_failed = False
+    focus_message_sent = False
     state_applied = False
     events_sent = 0
     restore_errors: list[str] = []
@@ -258,13 +275,20 @@ def send_thread_state_shortcut(
             )
         attached = True
         if prev_focus != target:
-            if not api.set_focus(target):
-                raise ThreadStateKeyboardError(
-                    "Could not establish transient focus inside the target thread's input queue.",
-                    reason="set_focus_failed",
-                    details={"target_hwnd": target, "target_thread": target_tid},
+            if api.set_focus(target):
+                focus_redirected = True
+            else:
+                # Best-effort focus redirect: apps that read GetKeyState inside
+                # their own message loop (Qt/WeChat etc.) do not need transient
+                # focus; deliver the sequence without it and report honestly.
+                # Some Qt windows refuse SetFocus from the attached background
+                # thread but still honor a synthetic WM_SETFOCUS message for
+                # their internal focus widget (verified on WeChat Ctrl+A/C/V).
+                focus_redirect_failed = True
+                focus_message_sent = (
+                    api.send_message_timeout(target, api.WM_SETFOCUS, 0, 0, timeout_ms=send_timeout_ms)
+                    is not None
                 )
-            focus_redirected = True
         if spec.modifiers:
             if not api.set_keyboard_state(desired_state):
                 raise ThreadStateKeyboardError(
@@ -354,6 +378,8 @@ def send_thread_state_shortcut(
         "keyboard_state_applied": bool(state_applied),
         "keyboard_state_restored": True,
         "focus_redirected": bool(focus_redirected),
+        "focus_redirect_failed": bool(focus_redirect_failed),
+        "focus_message_sent": bool(focus_message_sent),
         "focus_restored": bool(focus_restored),
         "focus_restore_errors": list(restore_errors),
         "events_sent": int(events_sent),

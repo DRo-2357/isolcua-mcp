@@ -124,17 +124,25 @@ it at any time, and AI yields automatically as soon as the user touches it.
   (per-session private in-memory clipboard by default, never touching the system
   clipboard; explicit opt-in `use_system_clipboard=True` temporarily
   saves/pastes/restores system clipboard text). `Shortcut(target='vdd')` adds
-  `method='auto'|'thread_state'|'posted'` (default `auto`): for verified
-  Chromium/Edge (`Chrome_*`) and standard EDIT/RichEdit targets with
-  `action='press'`, `thread_state` transiently attaches to the authorized VDD
-  target thread, focuses the target inside that thread's input queue (never
+  `method='auto'|'thread_state'|'posted'` (default `auto`): for `action='press'`
+  shortcuts that carry modifiers (Ctrl/Shift/Alt/Win) on any target, or for
+  verified Chromium/Edge (`Chrome_*`) and standard EDIT/RichEdit targets,
+  `thread_state` transiently attaches to the authorized VDD target thread,
+  best-effort focuses the target inside that thread's input queue (never
   `SetForegroundWindow`), sets modifier high bits in the thread keyboard state
   with `SetKeyboardState`, sends the VK/scan-code sequence synchronously with
-  `SendMessageTimeoutW`, then restores keyboard state/focus and detaches; no
-  physical input, system clipboard, UIA write or physical foreground activation
-  is used. It refuses shell/controller windows and target/same-process
-  foreground or recent physical input (`WINDOW_YIELDED`), and `method='posted'`
-  remains available for the legacy posted behavior/diagnostics. The entire virtual monitor is captured full-screen with WGC
+  `SendMessageTimeoutW`, then restores keyboard state/focus and detaches; if
+  `SetFocus` cannot be established a synthetic `WM_SETFOCUS` message is sent to
+  the target window before the key sequence (verified on Qt/WeChat: Ctrl+A/C/V
+  work without foreground activation; reported as `focus_redirect_failed=true`,
+  `focus_message_sent=true`), and if the
+  `thread_state` attempt fails (other than `WINDOW_YIELDED`) `auto` falls back to
+  `posted` and reports `fallback_reason`. Plain keys on other controls and
+  `action='down'/'up'` stay on `posted`. No physical input, system clipboard, UIA
+  write or physical foreground activation is used. It refuses shell/controller
+  windows and target/same-process foreground or recent physical input
+  (`WINDOW_YIELDED`), and `method='posted'` remains available for the legacy
+  posted behavior/diagnostics. The entire virtual monitor is captured full-screen with WGC
   monitor capture: same-app popups/menus/dialogs rendered as separate HWNDs on
   that display are part of the picture and clickable, newly opened same-app
   windows on the physical desktop are auto-moved there, migrated windows that

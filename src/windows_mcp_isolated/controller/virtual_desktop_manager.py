@@ -4078,20 +4078,47 @@ class VirtualDesktopManager:
                     requested_method,
                     action=action,
                     class_names=[cls, root_class],
+                    has_modifiers=bool(spec.modifiers),
                 )
             except ValueError as exc:
                 raise WMISError(INVALID_ARGUMENT, str(exc)) from exc
             meta: dict[str, Any] = {}
-            pressed = self._send_shortcut_locked(
-                session,
-                target,
-                spec,
-                action=action,
-                repeat=repeat_int,
-                hold_ms=hold_int,
-                method=actual_method,
-                meta=meta,
-            )
+            fallback_reason: str | None = None
+            try:
+                pressed = self._send_shortcut_locked(
+                    session,
+                    target,
+                    spec,
+                    action=action,
+                    repeat=repeat_int,
+                    hold_ms=hold_int,
+                    method=actual_method,
+                    meta=meta,
+                )
+            except WMISError as exc:
+                # auto tries thread_state first; on a real failure fall back to
+                # posted and report it honestly. WINDOW_YIELDED must propagate.
+                if (
+                    requested_method == vdd_keyboard.AUTO_METHOD
+                    and actual_method == vdd_keyboard.THREAD_STATE_METHOD
+                    and exc.code != WINDOW_YIELDED
+                ):
+                    detail_reason = str((exc.details or {}).get("reason") or "")
+                    fallback_reason = f"{exc.code}:{detail_reason}" if detail_reason else str(exc.code)
+                    actual_method = vdd_keyboard.POSTED_METHOD
+                    meta = {}
+                    pressed = self._send_shortcut_locked(
+                        session,
+                        target,
+                        spec,
+                        action=action,
+                        repeat=repeat_int,
+                        hold_ms=hold_int,
+                        method=actual_method,
+                        meta=meta,
+                    )
+                else:
+                    raise
             after = self._after_action(session)
             if actual_method == vdd_keyboard.THREAD_STATE_METHOD:
                 note = (
@@ -4105,7 +4132,31 @@ class VirtualDesktopManager:
                 )
                 if not meta.get("focus_restored", True):
                     note += " Warning: the target thread's previous focus/active window could not be fully restored."
+                if meta.get("focus_redirect_failed"):
+                    if meta.get("focus_message_sent"):
+                        note += (
+                            " Win32 transient focus could not be established in the target thread, so a synthetic "
+                            "WM_SETFOCUS message was delivered to the target window before the key sequence (works for "
+                            "Qt-style message-loop widgets such as WeChat; foreground is not activated)."
+                        )
+                    else:
+                        note += (
+                            " Transient focus could not be established in the target thread, so the shortcut was delivered "
+                            "without focus redirection (works for apps that read GetKeyState in their own message loop, "
+                            "such as Qt; apps requiring focus may ignore the sequence)."
+                        )
                 limitations = list(vdd_keyboard.THREAD_STATE_KEY_LIMITATIONS)
+                if meta.get("focus_redirect_failed"):
+                    if meta.get("focus_message_sent"):
+                        limitations.append(
+                            "transient target focus could not be established via SetFocus; a synthetic WM_SETFOCUS "
+                            "message was delivered so message-loop widgets may honor the shortcut (result remains unverified)"
+                        )
+                    else:
+                        limitations.append(
+                            "transient target focus could not be established; delivered without focus redirection "
+                            "(apps that require focus may ignore the shortcut)"
+                        )
                 if meta.get("text_select_all_fallback"):
                     note += (
                         " The target is a standard EDIT/RichEdit control: after the transient Ctrl+A delivery "
@@ -4126,6 +4177,9 @@ class VirtualDesktopManager:
                     "DirectInput/Raw Input/games/anti-cheat programs may ignore posted key messages and are not supported."
                 )
                 limitations = list(vdd_input.POSTED_KEY_LIMITATIONS)
+                if fallback_reason:
+                    note += f" Auto fell back from thread_state to posted ({fallback_reason})."
+                    limitations.append(f"auto fell back from thread_state to posted: {fallback_reason}")
                 input_model = vdd_keyboard.POSTED_INPUT_MODEL
             if action == "up":
                 note += " Tolerant action='up': key-up messages were posted even if the key was not recorded as pressed."
@@ -4133,12 +4187,15 @@ class VirtualDesktopManager:
                 "ok": True,
                 "method": actual_method,
                 "requested_method": requested_method,
+                "fallback_reason": fallback_reason,
                 "transport": "send_message_timeout" if actual_method == vdd_keyboard.THREAD_STATE_METHOD else vdd_keyboard.POSTED_TRANSPORT,
                 "verified": "unverified",
                 "input_model": input_model,
                 "keyboard_state_applied": bool(meta.get("keyboard_state_applied", False)),
                 "keyboard_state_restored": bool(meta.get("keyboard_state_restored", False)),
                 "focus_redirected": bool(meta.get("focus_redirected", False)),
+                "focus_redirect_failed": bool(meta.get("focus_redirect_failed", False)),
+                "focus_message_sent": bool(meta.get("focus_message_sent", False)),
                 "focus_restored": bool(meta.get("focus_restored", False)) if actual_method == vdd_keyboard.THREAD_STATE_METHOD else True,
                 "text_select_all_fallback": bool(meta.get("text_select_all_fallback", False)),
                 "text_select_all_verified": meta.get("text_select_all_verified"),

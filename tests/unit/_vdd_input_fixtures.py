@@ -75,6 +75,7 @@ class FakeInput:
         self.fail_key_send_after: int | None = None
         self.thread_state_ctrl_a_selects = True
         self.fail_clear_focus = False
+        self.fail_set_focus = False
 
     def install(self, monkeypatch) -> None:
         api = vdm.api
@@ -247,6 +248,8 @@ class FakeInput:
             for state in self.focus_state.values():
                 state["focus_hwnd"] = 0
             return True
+        if self.fail_set_focus:
+            return False
         tid = self.get_window_thread_id(target)
         state = self.focus_state.setdefault(tid, {"active_hwnd": 0, "focus_hwnd": 0})
         state["focus_hwnd"] = target
